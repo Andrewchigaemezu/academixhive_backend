@@ -138,9 +138,8 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         for sch in [cls.school_a, cls.school_b]:
             cfg = SchoolResultConfiguration(
                 school_id=sch.id,
-                ca_weight=30,
-                test_weight=20,
-                exam_weight=50,
+                ca_weight=40,
+                exam_weight=60,
             )
             band = ResultGradingBand(
                 school_id=sch.id,
@@ -560,13 +559,11 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=25,
-            test_score=15,
+            ca_score=40,
             exam_score=45,
         )
         self.assertIsNotNone(score.id)
-        self.assertEqual(score.ca_score, 25)
-        self.assertEqual(score.test_score, 15)
+        self.assertEqual(score.ca_score, 40)
         self.assertEqual(score.exam_score, 45)
         self.assertEqual(score.entered_by, self.user_teacher_a1.id)
 
@@ -574,8 +571,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         audit = StudentSubjectScoreAudit.query.filter_by(student_subject_score_id=score.id).first()
         self.assertIsNotNone(audit)
         self.assertEqual(audit.action, StudentSubjectScoreAudit.ACTION_CREATE)
-        self.assertEqual(audit.new_ca_score, 25)
-        self.assertEqual(audit.new_test_score, 15)
+        self.assertEqual(audit.new_ca_score, 40)
         self.assertEqual(audit.new_exam_score, 45)
 
     # =========================================================================
@@ -607,8 +603,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_2.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=20,
-                test_score=10,
+                ca_score=30,
                 exam_score=35,
             )
         self.assertIn("computed", str(ctx.exception).lower())
@@ -638,8 +633,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=20,
-            test_score=10,
+            ca_score=30,
             exam_score=30,
         )
         score_id = initial_score.id
@@ -703,8 +697,8 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         db.session.commit()
 
         payload = [
-            {"student_id": self.student_1.id, "ca_score": 25, "test_score": 15, "exam_score": 40},
-            {"student_id": self.student_2.id, "ca_score": 20, "test_score": 12, "exam_score": 38},
+            {"student_id": self.student_1.id, "ca_score": 40, "exam_score": 40},
+            {"student_id": self.student_2.id, "ca_score": 32, "exam_score": 38},
         ]
 
         with self.assertRaises(ValueError) as ctx:
@@ -735,8 +729,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=22,
-            test_score=14,
+            ca_score=36,
             exam_score=44,
         )
         score_id = initial_score.id
@@ -765,8 +758,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_2.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=20,
-                test_score=15,
+                ca_score=35,
                 exam_score=35,
             )
         self.assertIn("published", str(ctx_create.exception).lower())
@@ -777,15 +769,15 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             StudentSubjectScoreService.update_score(
                 calling_user=self.user_teacher_a1,
                 score_id=score_id,
-                ca_score=28,
+                ca_score=38,
             )
         self.assertIn("published", str(ctx_update.exception).lower())
         self.assertIn("locked", str(ctx_update.exception).lower())
 
         # 3. Bulk save rejected
         payload = [
-            {"student_id": self.student_1.id, "ca_score": 30, "test_score": 20, "exam_score": 50},
-            {"student_id": self.student_2.id, "ca_score": 25, "test_score": 15, "exam_score": 40},
+            {"student_id": self.student_1.id, "ca_score": 40, "exam_score": 50},
+            {"student_id": self.student_2.id, "ca_score": 35, "exam_score": 40},
         ]
         with self.assertRaises(ValueError) as ctx_bulk:
             StudentSubjectScoreService.bulk_save_scores(
@@ -796,10 +788,10 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         self.assertIn("published", str(ctx_bulk.exception).lower())
         self.assertIn("locked", str(ctx_bulk.exception).lower())
 
-        # Verify state: initial_score has ca_score=22 untouched, student_2 has no score
+        # Verify state: initial_score has ca_score=36 untouched, student_2 has no score
         db.session.expire_all()
         refreshed_score = db.session.get(StudentSubjectScore, score_id)
-        self.assertEqual(refreshed_score.ca_score, 22)
+        self.assertEqual(refreshed_score.ca_score, 36)
         student_2_score = StudentSubjectScore.query.filter_by(
             student_id=self.student_2.id,
             class_subject_offering_id=self.offering_a1_mth.id,
@@ -818,8 +810,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=15,
-            test_score=10,
+            ca_score=25,
             exam_score=25,
         )
         score_1_id = score_1.id
@@ -843,9 +834,9 @@ class TestScoreMutationComputationLock(unittest.TestCase):
 
         # Payload: update student_1, create student_2 and student_3
         bulk_payload = [
-            {"student_id": self.student_1.id, "ca_score": 30, "test_score": 20, "exam_score": 50},
-            {"student_id": self.student_2.id, "ca_score": 22, "test_score": 18, "exam_score": 42},
-            {"student_id": self.student_3.id, "ca_score": 24, "test_score": 16, "exam_score": 44},
+            {"student_id": self.student_1.id, "ca_score": 40, "exam_score": 50},
+            {"student_id": self.student_2.id, "ca_score": 40, "exam_score": 42},
+            {"student_id": self.student_3.id, "ca_score": 40, "exam_score": 44},
         ]
 
         with self.assertRaises(ValueError):
@@ -858,8 +849,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         # Verify atomic failure:
         db.session.expire_all()
         persisted_1 = db.session.get(StudentSubjectScore, score_1_id)
-        self.assertEqual(persisted_1.ca_score, 15)
-        self.assertEqual(persisted_1.test_score, 10)
+        self.assertEqual(persisted_1.ca_score, 25)
         self.assertEqual(persisted_1.exam_score, 25)
 
         self.assertIsNone(StudentSubjectScore.query.filter_by(student_id=self.student_2.id).first())
@@ -880,8 +870,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=18,
-            test_score=12,
+            ca_score=30,
             exam_score=36,
         )
 
@@ -931,8 +920,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_2.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=26,
-            test_score=16,
+            ca_score=40,
             exam_score=42,
         )
         self.assertIsNotNone(created.id)
@@ -941,7 +929,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             class_subject_offering_id=self.offering_a1_mth.id,
             scores=[
-                {"student_id": self.student_3.id, "ca_score": 28, "test_score": 18, "exam_score": 46},
+                {"student_id": self.student_3.id, "ca_score": 40, "exam_score": 46},
             ],
         )
         self.assertEqual(len(bulk_saved), 1)
@@ -982,8 +970,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=40,
         )
 
@@ -1026,8 +1013,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_2.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=20,
-                test_score=15,
+                ca_score=35,
                 exam_score=40,
             )
         self.assertIn("computed", str(ctx_create.exception).lower())
@@ -1036,7 +1022,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             StudentSubjectScoreService.bulk_save_scores(
                 calling_user=self.user_teacher_a1,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                scores=[{"student_id": self.student_2.id, "ca_score": 20, "test_score": 15, "exam_score": 40}],
+                scores=[{"student_id": self.student_2.id, "ca_score": 35, "exam_score": 40}],
             )
         self.assertIn("computed", str(ctx_bulk.exception).lower())
 
@@ -1068,8 +1054,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a2,
             student_id=self.student_a2.id,
             class_subject_offering_id=self.offering_a2_mth.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=40,
         )
         self.assertIsNotNone(score_a2.id)
@@ -1087,8 +1072,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth_t2.id,
-            ca_score=22,
-            test_score=16,
+            ca_score=38,
             exam_score=38,
         )
         self.assertIsNotNone(score_t2.id)
@@ -1099,8 +1083,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_1.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=25,
-                test_score=15,
+                ca_score=40,
                 exam_score=45,
             )
 
@@ -1132,8 +1115,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=27,
-            test_score=18,
+            ca_score=40,
             exam_score=45,
         )
         self.assertIsNotNone(score_a.id)
@@ -1144,8 +1126,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_b,
                 student_id=self.student_1.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=20,
-                test_score=10,
+                ca_score=30,
                 exam_score=30,
             )
 
@@ -1155,8 +1136,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_b,
                 student_id=self.student_b1.id,
                 class_subject_offering_id=self.offering_b1_mth.id,
-                ca_score=20,
-                test_score=10,
+                ca_score=30,
                 exam_score=30,
             )
 
@@ -1173,8 +1153,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_unassigned,
                 student_id=self.student_1.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=25,
-                test_score=15,
+                ca_score=35,
                 exam_score=40,
             )
         self.assertIn("not the assigned teacher", str(ctx_teacher.exception))
@@ -1192,8 +1171,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_1.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=25,
-                test_score=15,
+                ca_score=35,
                 exam_score=40,
             )
         self.assertIn("suspended", str(ctx_susp.exception))
@@ -1212,11 +1190,10 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_1.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=35,  # Exceeds max 30
-                test_score=15,
+                ca_score=45,  # Exceeds max 40
                 exam_score=40,
             )
-        self.assertIn("ca_score must be between 0 and 30", str(ctx_range.exception))
+        self.assertIn("ca_score must be between 0 and 40", str(ctx_range.exception))
 
     # =========================================================================
     # Test 12: Audit Records Integrity For Successful & Rejected Mutations
@@ -1230,15 +1207,13 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1.id,
             class_subject_offering_id=self.offering_a1_mth.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=40,
         )
         audits = StudentSubjectScoreAudit.query.filter_by(student_subject_score_id=score.id).all()
         self.assertEqual(len(audits), 1)
         self.assertEqual(audits[0].action, StudentSubjectScoreAudit.ACTION_CREATE)
-        self.assertEqual(audits[0].new_ca_score, 20)
-        self.assertEqual(audits[0].new_test_score, 15)
+        self.assertEqual(audits[0].new_ca_score, 35)
         self.assertEqual(audits[0].new_exam_score, 40)
         self.assertIsNone(audits[0].old_ca_score)
         self.assertEqual(audits[0].changed_by, self.user_teacher_a1.id)
@@ -1273,8 +1248,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                 calling_user=self.user_teacher_a1,
                 student_id=self.student_2.id,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                ca_score=20,
-                test_score=15,
+                ca_score=35,
                 exam_score=40,
             )
 
@@ -1283,7 +1257,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             StudentSubjectScoreService.bulk_save_scores(
                 calling_user=self.user_teacher_a1,
                 class_subject_offering_id=self.offering_a1_mth.id,
-                scores=[{"student_id": self.student_3.id, "ca_score": 25, "test_score": 15, "exam_score": 40}],
+                scores=[{"student_id": self.student_3.id, "ca_score": 35, "exam_score": 40}],
             )
 
         # Verify no new audit records were created
@@ -1342,8 +1316,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         calling_user=self.user_teacher_a1,
                         student_id=self.student_1_id,
                         class_subject_offering_id=self.offering_a1_mth_id,
-                        ca_score=20,
-                        test_score=15,
+                        ca_score=35,
                         exam_score=40,
                     )
                 except ValueError as e:
@@ -1388,8 +1361,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1_id,
             class_subject_offering_id=self.offering_a1_mth_id,
-            ca_score=18,
-            test_score=12,
+            ca_score=30,
             exam_score=30,
         )
 
@@ -1516,8 +1488,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         calling_user=self.user_teacher_a1,
                         student_id=self.student_1_id,
                         class_subject_offering_id=self.offering_a1_mth_id,
-                        ca_score=20,
-                        test_score=15,
+                        ca_score=35,
                         exam_score=40,
                     )
                 except ValueError as e:
@@ -1581,8 +1552,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                     score = StudentSubjectScore(
                         student_id=self.student_1_id,
                         class_subject_offering_id=self.offering_a1_mth_id,
-                        ca_score=22,
-                        test_score=16,
+                        ca_score=38,
                         exam_score=44,
                         entered_by=self.user_teacher_a1.id,
                     )
@@ -1597,8 +1567,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         class_subject_offering_id=self.offering_a1_mth_id,
                         action=StudentSubjectScoreAudit.ACTION_CREATE,
                         changed_by=self.user_teacher_a1.id,
-                        new_ca_score=22,
-                        new_test_score=16,
+                        new_ca_score=38,
                         new_exam_score=44,
                         source="SINGLE_ENTRY",
                     )
@@ -1645,7 +1614,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         db.session.expire_all()
         refreshed_score = db.session.get(StudentSubjectScore, score_persisted_id[0])
         self.assertIsNotNone(refreshed_score)
-        self.assertEqual(refreshed_score.ca_score, 22)
+        self.assertEqual(refreshed_score.ca_score, 38)
         self.assertEqual(refreshed_score.exam_score, 44)
 
         audit = StudentSubjectScoreAudit.query.filter_by(student_subject_score_id=refreshed_score.id).first()
@@ -1671,8 +1640,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1_id,
             class_subject_offering_id=self.offering_a1_mth_id,
-            ca_score=18,
-            test_score=12,
+            ca_score=30,
             exam_score=30,
         )
         score_id = initial_score.id
@@ -1769,8 +1737,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             calling_user=self.user_teacher_a1,
             student_id=self.student_1_id,
             class_subject_offering_id=self.offering_a1_mth_id,
-            ca_score=18,
-            test_score=12,
+            ca_score=30,
             exam_score=30,
         )
         score_id = initial_score.id
@@ -1790,7 +1757,6 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         .first()
                     )
                     old_ca = score.ca_score
-                    old_test = score.test_score
                     old_exam = score.exam_score
                     score.exam_score = 48
                     score.updated_by = self.user_teacher_a1.id
@@ -1803,10 +1769,8 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         action=StudentSubjectScoreAudit.ACTION_UPDATE,
                         changed_by=self.user_teacher_a1.id,
                         old_ca_score=old_ca,
-                        old_test_score=old_test,
                         old_exam_score=old_exam,
                         new_ca_score=score.ca_score,
-                        new_test_score=score.test_score,
                         new_exam_score=score.exam_score,
                         source="SINGLE_ENTRY",
                     )
@@ -1914,8 +1878,8 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         calling_user=self.user_teacher_a1,
                         class_subject_offering_id=self.offering_a1_mth_id,
                         scores=[
-                            {"student_id": self.student_1_id, "ca_score": 25, "test_score": 15, "exam_score": 40},
-                            {"student_id": self.student_2_id, "ca_score": 20, "test_score": 18, "exam_score": 38},
+                            {"student_id": self.student_1_id, "ca_score": 40, "exam_score": 40},
+                            {"student_id": self.student_2_id, "ca_score": 38, "exam_score": 38},
                         ],
                     )
                 except ValueError as e:
@@ -1975,16 +1939,14 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                     s1 = StudentSubjectScore(
                         student_id=self.student_1_id,
                         class_subject_offering_id=self.offering_a1_mth_id,
-                        ca_score=24,
-                        test_score=16,
+                        ca_score=40,
                         exam_score=42,
                         entered_by=self.user_teacher_a1.id,
                     )
                     s2 = StudentSubjectScore(
                         student_id=self.student_2_id,
                         class_subject_offering_id=self.offering_a1_mth_id,
-                        ca_score=21,
-                        test_score=14,
+                        ca_score=35,
                         exam_score=39,
                         entered_by=self.user_teacher_a1.id,
                     )
@@ -1998,8 +1960,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         class_subject_offering_id=self.offering_a1_mth_id,
                         action=StudentSubjectScoreAudit.ACTION_CREATE,
                         changed_by=self.user_teacher_a1.id,
-                        new_ca_score=24,
-                        new_test_score=16,
+                        new_ca_score=40,
                         new_exam_score=42,
                         source="BULK_ENTRY",
                     )
@@ -2010,8 +1971,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
                         class_subject_offering_id=self.offering_a1_mth_id,
                         action=StudentSubjectScoreAudit.ACTION_CREATE,
                         changed_by=self.user_teacher_a1.id,
-                        new_ca_score=21,
-                        new_test_score=14,
+                        new_ca_score=35,
                         new_exam_score=39,
                         source="BULK_ENTRY",
                     )

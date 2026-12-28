@@ -11,11 +11,11 @@ from app.models.academic_term import AcademicTerm
 from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
 from app.models.school_class import SchoolClass
-from app.models.school_result_configuration import SchoolResultConfiguration
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_subject_result import StudentSubjectResult
@@ -26,8 +26,10 @@ from app.models.subject import Subject
 from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
+from app.services.result.result_configuration_service import ResultConfigurationService
 
 
 class ResultComputationService:
@@ -88,10 +90,12 @@ class ResultComputationService:
         """
         Loads the SchoolClass by ID and acquires an exclusive row-level lock (FOR UPDATE)
         to serialize concurrent computation and score mutation operations.
+        Refreshes any existing SchoolClass ORM instance in the session identity map.
         """
         school_class = (
             db.session.query(SchoolClass)
             .filter(SchoolClass.id == school_class_id)
+            .populate_existing()
             .with_for_update()
             .first()
         )
@@ -225,7 +229,7 @@ class ResultComputationService:
            - Evaluates every placed student across all active offerings:
              - Snapshots raw score or applies 0 for missing subjects (is_score_missing=True)
              - Snapshots school grading band (grade, remark) or None if score falls in a gap
-             - Snapshots assessment weights (30/20/50)
+             - Snapshots effective assessment weights (configurable CA/Exam, default 40/60)
              - Creates StudentSubjectResult
            - Calculates student total_score and average_score (quantized to 2 decimal places)
            - Sets position = None initially (ranking rules unfinalized)
@@ -255,6 +259,8 @@ class ResultComputationService:
             if term.academic_session_id != session.id:
                 raise ValueError("Academic term does not belong to the supplied academic session.")
 
+            # Acquire canonical School (SHARE) -> SchoolClass (UPDATE) lock order
+            ScoreEntryControlLockService.lock_school_shared(target_school.id)
             school_class = cls._lock_school_class(school_class_id)
             if school_class.school_id != target_school.id:
                 raise ValueError("School class does not belong to the target school.")
@@ -341,6 +347,7 @@ class ResultComputationService:
                     ResultComputationRun.academic_term_id == term.id,
                     ResultComputationRun.is_active.is_(True),
                 )
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
@@ -405,6 +412,7 @@ class ResultComputationService:
                     StudentSubjectScore.class_subject_offering_id.in_(offering_ids),
                     StudentSubjectScore.student_id.in_(student_ids),
                 )
+                .populate_existing()
                 .all()
             )
 
@@ -416,27 +424,47 @@ class ResultComputationService:
                     raise ValueError(f"Raw score ID {score.id} references offering ID {score.class_subject_offering_id} not in active offerings.")
                 scores_by_key[(score.student_id, score.class_subject_offering_id)] = score
 
-            # 8. Validate result configuration and pre-fetch grading bands for the target school
-            result_config = (
-                db.session.query(SchoolResultConfiguration)
-                .filter(SchoolResultConfiguration.school_id == target_school.id)
-                .first()
+            # 8. Resolve effective CA/Exam weights (default 40/60 when school configuration does not exist)
+            # and pre-fetch grading bands for the target school
+            eff_ca_weight, eff_exam_weight = ResultConfigurationService.get_effective_weights(
+                target_school.id
             )
-            if not result_config:
-                raise ValueError(
-                    "Cannot compute results: Result configuration has not been configured for this school."
-                )
 
             grading_bands = (
                 db.session.query(ResultGradingBand)
                 .filter(ResultGradingBand.school_id == target_school.id)
-                .order_by(ResultGradingBand.min_score.asc())
+                .order_by(
+                    ResultGradingBand.display_order.asc(),
+                    ResultGradingBand.id.asc(),
+                )
+                .populate_existing()
                 .all()
             )
             if not grading_bands:
                 raise ValueError(
                     "Cannot compute results: No grading bands have been configured for this school."
                 )
+
+            for band in grading_bands:
+                if band.school_id != target_school.id:
+                    raise ValueError(
+                        f"Grading band ID {band.id} does not belong to the target school."
+                    )
+
+            ResultConfigurationService._validate_bands_configuration(
+                [
+                    {
+                        "id": band.id,
+                        "grade": band.grade,
+                        "min_score": band.min_score,
+                        "max_score": band.max_score,
+                        "remark": band.remark,
+                        "display_order": band.display_order,
+                    }
+                    for band in grading_bands
+                ],
+                allow_ids=True,
+            )
 
             # Supersede old active run if one exists
             if active_run is not None:
@@ -460,6 +488,26 @@ class ResultComputationService:
             db.session.add(new_run)
             db.session.flush()
 
+            # Snapshot the complete, validated grading scale atomically for this run
+            snapshot_bands = [
+                ResultComputationRunGradingBand(
+                    computation_run_id=new_run.id,
+                    source_grading_band_id=band.id,
+                    grade=band.grade,
+                    min_score=band.min_score,
+                    max_score=band.max_score,
+                    remark=band.remark,
+                    display_order=band.display_order,
+                )
+                for band in grading_bands
+            ]
+            if not snapshot_bands:
+                raise ValueError(
+                    "Cannot compute results: No grading scale snapshot records could be created."
+                )
+            db.session.add_all(snapshot_bands)
+            db.session.flush()
+
             # Process every placed student
             for student, enrollment, placement in roster:
                 student_subject_results_data = []
@@ -470,9 +518,32 @@ class ResultComputationService:
 
                     if raw_score is not None:
                         ca = raw_score.ca_score
-                        test = raw_score.test_score
                         exam = raw_score.exam_score
-                        subj_total = ca + test + exam
+                        if (
+                            ca is None
+                            or isinstance(ca, bool)
+                            or not isinstance(ca, int)
+                            or ca < 0
+                            or ca > eff_ca_weight
+                        ):
+                            raise ValueError(
+                                f"Raw CA score ({ca}) for student ID {student.id} exceeds configured maximum ({eff_ca_weight})."
+                            )
+                        if (
+                            exam is None
+                            or isinstance(exam, bool)
+                            or not isinstance(exam, int)
+                            or exam < 0
+                            or exam > eff_exam_weight
+                        ):
+                            raise ValueError(
+                                f"Raw Exam score ({exam}) for student ID {student.id} exceeds configured maximum ({eff_exam_weight})."
+                            )
+                        subj_total = ca + exam
+                        if subj_total > 100:
+                            raise ValueError(
+                                f"Combined CA and Exam score ({subj_total}) exceeds 100."
+                            )
                         is_missing = False
                         raw_score_ref_id = raw_score.id
 
@@ -493,7 +564,6 @@ class ResultComputationService:
                             grading_band_ref_id = None
                     else:
                         ca = 0
-                        test = 0
                         exam = 0
                         subj_total = 0
                         is_missing = True
@@ -510,16 +580,14 @@ class ResultComputationService:
                         "subject_id": subject.id,
                         "raw_score_id": raw_score_ref_id,
                         "ca_score": ca,
-                        "test_score": test,
                         "exam_score": exam,
                         "total_score": subj_total,
                         "is_score_missing": is_missing,
                         "grade": grade_val,
                         "remark": remark_val,
                         "grading_band_id": grading_band_ref_id,
-                        "ca_weight": 30,
-                        "test_weight": 20,
-                        "exam_weight": 50,
+                        "ca_weight": eff_ca_weight,
+                        "exam_weight": eff_exam_weight,
                     })
 
                 # Explicit Decimal rounding to 2 decimal places
@@ -553,7 +621,6 @@ class ResultComputationService:
                         subject_id=subj_data["subject_id"],
                         raw_score_id=subj_data["raw_score_id"],
                         ca_score=subj_data["ca_score"],
-                        test_score=subj_data["test_score"],
                         exam_score=subj_data["exam_score"],
                         total_score=subj_data["total_score"],
                         is_score_missing=subj_data["is_score_missing"],
@@ -561,7 +628,6 @@ class ResultComputationService:
                         remark=subj_data["remark"],
                         grading_band_id=subj_data["grading_band_id"],
                         ca_weight=subj_data["ca_weight"],
-                        test_weight=subj_data["test_weight"],
                         exam_weight=subj_data["exam_weight"],
                     )
                     db.session.add(subj_result)
@@ -715,8 +781,7 @@ class ResultComputationService:
         - Validates unlock_reason (optional string or None)
         - Loads ResultComputationRun without FOR UPDATE to determine school and class
         - Authorizes caller against run.school_id using _authorize_resource()
-        - Acquires SchoolClass FOR UPDATE using run.school_class_id
-        - Re-loads the ResultComputationRun using FOR UPDATE by run_id
+        - Acquires canonical lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
         - Verifies that the locked SchoolClass belongs to the same school as the computation run before the run is mutated
         - Validates is_active and status on the locked, current run
         - Sets status = UNLOCKED, unlocked_at = now, unlocked_by = user.id, unlock_reason
@@ -742,13 +807,15 @@ class ResultComputationService:
                 permission_name=cls.PERMISSION_UNLOCK,
             )
 
-            # 3. Lock SchoolClass FOR UPDATE using run.school_class_id
+            # 3. Acquire School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
+            ScoreEntryControlLockService.lock_school_shared(initial_run.school_id)
             school_class = cls._lock_school_class(initial_run.school_class_id)
 
             # 4. Re-load the ResultComputationRun using FOR UPDATE by run_id
             run = (
                 db.session.query(ResultComputationRun)
                 .filter(ResultComputationRun.id == run_id)
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
@@ -800,8 +867,7 @@ class ResultComputationService:
         - Validates run_id as positive integer
         - Loads ResultComputationRun without FOR UPDATE to determine school and class
         - Authorizes caller with publish_results permission for the run's school
-        - Acquires row-level FOR UPDATE lock on SchoolClass (ordering: SchoolClass -> Run)
-        - Re-loads ResultComputationRun with with_for_update()
+        - Acquires canonical lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
         - Verifies that the locked SchoolClass belongs to the same school as the computation run before the run is mutated
         - Re-checks current lifecycle state on the locked run
         - Sets status = PUBLISHED, published_at = now, published_by = user.id
@@ -823,13 +889,15 @@ class ResultComputationService:
                 permission_name=cls.PERMISSION_PUBLISH,
             )
 
-            # 3. Lock SchoolClass FOR UPDATE using run.school_class_id
+            # 3. Acquire School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
+            ScoreEntryControlLockService.lock_school_shared(initial_run.school_id)
             school_class = cls._lock_school_class(initial_run.school_class_id)
 
             # 4. Re-load run FOR UPDATE
             run = (
                 db.session.query(ResultComputationRun)
                 .filter(ResultComputationRun.id == run_id)
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
@@ -855,6 +923,18 @@ class ResultComputationService:
             elif run.status != ResultComputationRun.STATUS_COMPUTED:
                 raise ValueError(f"Cannot publish computation run with status '{run.status}'.")
 
+            # 7. Verify at least one persisted historical grading-scale snapshot exists for this run
+            has_snapshot = (
+                db.session.query(ResultComputationRunGradingBand.id)
+                .filter(ResultComputationRunGradingBand.computation_run_id == run.id)
+                .first()
+                is not None
+            )
+            if not has_snapshot:
+                raise ValueError(
+                    f"Cannot publish computation run {run.id}: its historical grading scale snapshot is missing."
+                )
+
             run.status = ResultComputationRun.STATUS_PUBLISHED
             run.published_at = datetime.now(timezone.utc)
             run.published_by = user.id
@@ -879,8 +959,7 @@ class ResultComputationService:
         - Validates run_id as positive integer
         - Loads ResultComputationRun without FOR UPDATE to determine school and class
         - Authorizes caller with unpublish_results permission for the run's school
-        - Acquires row-level FOR UPDATE lock on SchoolClass (ordering: SchoolClass -> Run)
-        - Re-loads ResultComputationRun with with_for_update()
+        - Acquires canonical lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
         - Verifies that the locked SchoolClass belongs to the same school as the computation run before the run is mutated
         - Re-checks current lifecycle state on the locked run
         - Sets status = COMPUTED (does NOT clear published_at or published_by audit data)
@@ -903,13 +982,15 @@ class ResultComputationService:
                 permission_name=cls.PERMISSION_UNPUBLISH,
             )
 
-            # 3. Lock SchoolClass FOR UPDATE using run.school_class_id
+            # 3. Acquire School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> ResultComputationRun (FOR UPDATE)
+            ScoreEntryControlLockService.lock_school_shared(initial_run.school_id)
             school_class = cls._lock_school_class(initial_run.school_class_id)
 
             # 4. Re-load run FOR UPDATE
             run = (
                 db.session.query(ResultComputationRun)
                 .filter(ResultComputationRun.id == run_id)
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
@@ -1118,20 +1199,24 @@ class ResultComputationService:
         Validates whether score mutations (create, update, bulk save) are permitted
         for the given school, class, and term context:
         1. Validates input IDs as positive integers.
-        2. Acquires an exclusive row-level lock (FOR UPDATE) on SchoolClass via _lock_school_class().
+        2. Acquires canonical school-to-class lock hierarchy:
+           - ScoreEntryControlLockService.lock_school_shared(school_id) (FOR SHARE on School)
+           - cls._lock_school_class(school_class_id) (FOR UPDATE on SchoolClass)
         3. Verifies that the locked SchoolClass belongs to school_id.
         4. Validates academic term and session consistency with the locked class.
         5. Queries the applicable active ResultComputationRun under row-level lock (FOR UPDATE)
            and revalidates its current state under the transaction.
         6. Rejects score mutations when the active run is COMPUTED or PUBLISHED with an actionable
            ValueError explaining that an authorized unlock is required.
-        7. Returns the locked SchoolClass and active ResultComputationRun (if one exists).
+        7. Returns the locked SchoolClass and active ResultComputationRun (if one exists);
+           caller holds both School (FOR SHARE) and SchoolClass/Run locks until commit/rollback.
         """
         cls._validate_positive_int(school_id, "school_id")
         cls._validate_positive_int(school_class_id, "school_class_id")
         cls._validate_positive_int(academic_term_id, "academic_term_id")
 
-        # 1. Acquire exclusive row-level lock on SchoolClass (synchronization point)
+        # 1. Acquire canonical School (FOR SHARE) -> SchoolClass (FOR UPDATE) lock hierarchy
+        ScoreEntryControlLockService.lock_school_shared(school_id)
         school_class = cls._lock_school_class(school_class_id)
         if school_class.school_id != school_id:
             raise ValueError("School class does not belong to the target school.")

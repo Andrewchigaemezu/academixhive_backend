@@ -12,7 +12,6 @@ class StudentSubjectScore(db.Model):
         db.Integer, db.ForeignKey("class_subject_offerings.id"), nullable=False
     )
     ca_score = db.Column(db.Integer, nullable=False)
-    test_score = db.Column(db.Integer, nullable=False)
     exam_score = db.Column(db.Integer, nullable=False)
     entered_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
@@ -34,20 +33,20 @@ class StudentSubjectScore(db.Model):
             name="uq_student_subject_score_student_offering",
         ),
         db.CheckConstraint(
-            "ca_score >= 0 AND ca_score <= 30",
+            "ca_score >= 0 AND ca_score <= 99",
             name="ck_student_subject_score_ca_range",
         ),
         db.CheckConstraint(
-            "test_score >= 0 AND test_score <= 20",
-            name="ck_student_subject_score_test_range",
+            "exam_score >= 0 AND exam_score <= 99",
+            name="ck_student_subject_score_exam_range",
+        ),
+        db.CheckConstraint(
+            "ca_score + exam_score >= 0 AND ca_score + exam_score <= 100",
+            name="ck_student_subject_score_total_range",
         ),
         db.Index(
             "ix_student_subject_scores_class_subject_offering_id",
             "class_subject_offering_id",
-        ),
-        db.CheckConstraint(
-            "exam_score >= 0 AND exam_score <= 50",
-            name="ck_student_subject_score_exam_range",
         ),
     )
 
@@ -58,26 +57,20 @@ class StudentSubjectScore(db.Model):
 
     @validates("ca_score")
     def validate_ca_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 30:
-            raise ValueError("ca_score must be an integer between 0 and 30.")
-        return value
-
-    @validates("test_score")
-    def validate_test_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 20:
-            raise ValueError("test_score must be an integer between 0 and 20.")
+        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 99:
+            raise ValueError("ca_score must be an integer between 0 and 99.")
         return value
 
     @validates("exam_score")
     def validate_exam_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 50:
-            raise ValueError("exam_score must be an integer between 0 and 50.")
+        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 99:
+            raise ValueError("exam_score must be an integer between 0 and 99.")
         return value
 
     @property
     def total(self) -> int:
         """
         Dynamic total score computed on the fly. Not stored in database.
-        Returns ca_score + test_score + exam_score.
+        Returns ca_score + exam_score.
         """
-        return self.ca_score + self.test_score + self.exam_score
+        return self.ca_score + self.exam_score

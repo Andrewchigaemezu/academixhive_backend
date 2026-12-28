@@ -37,16 +37,44 @@ class TestCORSConfiguration(unittest.TestCase):
         self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173")
 
     def test_02_allowed_production_origin(self):
-        """GET request from production frontend origin receives Access-Control-Allow-Origin."""
-        res = self.client.get(
-            "/api/health",
-            headers={"Origin": "https://donec-frontend-xi.vercel.app"},
+        """GET request from explicitly configured production origin receives Access-Control-Allow-Origin."""
+        from app.config import Config
+
+        class ExplicitProdCorsConfig(Config):
+            ACADEMIXHIVE_ENV = "production"
+            SECRET_KEY = "x" * 32
+            JWT_SECRET_KEY = "y" * 32
+            SCRATCH_CARD_HMAC_SECRET = "z" * 32
+            SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
+            DEBUG = False
+            TESTING = False
+            CORS_ORIGINS = "https://app.academixhive.example"
+
+        prod_app = create_app(ExplicitProdCorsConfig)
+
+        @prod_app.route("/api/test-cors-prod-ping", methods=["GET"])
+        def cors_prod_ping():
+            return jsonify({"status": "ok"}), 200
+
+        prod_client = prod_app.test_client()
+
+        res = prod_client.get(
+            "/api/test-cors-prod-ping",
+            headers={"Origin": "https://app.academixhive.example"},
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(
             res.headers.get("Access-Control-Allow-Origin"),
-            "https://donec-frontend-xi.vercel.app",
+            "https://app.academixhive.example",
         )
+
+        # Unconfigured legacy origin must not be allowed implicitly
+        res_unconfigured = self.client.get(
+            "/api/health",
+            headers={"Origin": "https://donec-frontend-xi.vercel.app"},
+        )
+        self.assertEqual(res_unconfigured.status_code, 200)
+        self.assertIsNone(res_unconfigured.headers.get("Access-Control-Allow-Origin"))
 
     def test_03_preflight_options_for_schools_endpoint(self):
         """Preflight OPTIONS request for /api/schools receives valid CORS headers."""
@@ -153,6 +181,7 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = True
             EXPOSE_ERROR_DETAILS = True
+            CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ProdConfigWithInitialDebug)
         self.assertFalse(prod_app.config["DEBUG"])
@@ -163,10 +192,10 @@ class TestCORSConfiguration(unittest.TestCase):
             raise RuntimeError("Database connection string postgres://secret_db:5432/private")
 
         prod_client = prod_app.test_client()
-        # The production app allows the deployed frontend origin
-        res = prod_client.get("/api/test-prod-fail", headers={"Origin": "https://donec-frontend-xi.vercel.app"})
+        # The production app allows the configured frontend origin
+        res = prod_client.get("/api/test-prod-fail", headers={"Origin": "https://app.academixhive.example"})
         self.assertEqual(res.status_code, 500)
-        self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), "https://donec-frontend-xi.vercel.app")
+        self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), "https://app.academixhive.example")
         data = res.get_json()
         self.assertEqual(data, {"error": "Internal server error."})
         self.assertNotIn("details", data)
@@ -323,6 +352,7 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ProdWithFlag)
         self.assertFalse(prod_app.config["EXPOSE_ERROR_DETAILS"])
@@ -650,7 +680,7 @@ class TestCORSConfiguration(unittest.TestCase):
         self.assertEqual(res.get_json(), {"user": "test-cors-user"})
 
     def test_30_production_allows_deployed_origin_and_denies_localhost(self):
-        """In production environment, deployed frontend origin is allowed and localhost is denied."""
+        """In production environment, configured frontend origin is allowed and localhost/unapproved origins are denied."""
         from app.config import Config
 
         class ValidProdConfig(Config):
@@ -661,6 +691,7 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ValidProdConfig)
 
@@ -673,13 +704,21 @@ class TestCORSConfiguration(unittest.TestCase):
         # Allowed deployed origin
         res_deployed = prod_client.get(
             "/api/test-prod-ping",
-            headers={"Origin": "https://donec-frontend-xi.vercel.app"},
+            headers={"Origin": "https://app.academixhive.example"},
         )
         self.assertEqual(res_deployed.status_code, 200)
         self.assertEqual(
             res_deployed.headers.get("Access-Control-Allow-Origin"),
-            "https://donec-frontend-xi.vercel.app",
+            "https://app.academixhive.example",
         )
+
+        # Denied unauthorized origin
+        res_unauthorized = prod_client.get(
+            "/api/test-prod-ping",
+            headers={"Origin": "https://unauthorized.example.com"},
+        )
+        self.assertEqual(res_unauthorized.status_code, 200)
+        self.assertIsNone(res_unauthorized.headers.get("Access-Control-Allow-Origin"))
 
         # Denied localhost origin
         res_local = prod_client.get(
@@ -1075,11 +1114,13 @@ class TestCORSConfiguration(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), origin)
 
-    def test_42_production_default_when_cors_origins_unset_succeeds(self):
-        """When CORS_ORIGINS is unset in production, it safely defaults to DEFAULT_PROD_CORS_ORIGINS."""
+    def test_42_production_default_when_cors_origins_unset_rejected(self):
+        """When CORS_ORIGINS is unset in production, startup fails closed with ConfigurationError."""
         import os
         from unittest.mock import patch
-        from app.config import Config, DEFAULT_PROD_CORS_ORIGINS
+        from app.config import Config, ConfigurationError, DEFAULT_PROD_CORS_ORIGINS
+
+        self.assertEqual(DEFAULT_PROD_CORS_ORIGINS, "")
 
         with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "production"}, clear=False):
             # Ensure CORS_ORIGINS is not in os.environ
@@ -1095,8 +1136,9 @@ class TestCORSConfiguration(unittest.TestCase):
                 TESTING = False
                 CORS_ORIGINS = None  # Force resolution from environment defaults
 
-            prod_app = create_app(DefaultProdConfig)
-            self.assertEqual(prod_app.config["CORS_ORIGINS"], DEFAULT_PROD_CORS_ORIGINS)
+            with self.assertRaises(ConfigurationError) as ctx:
+                create_app(DefaultProdConfig)
+            self.assertIn("CORS_ORIGINS must be set and non-empty in production", str(ctx.exception))
 
     def test_43_academixhive_env_resolution_and_validation(self):
         """ACADEMIXHIVE_ENV is resolved as the sole application environment selector."""

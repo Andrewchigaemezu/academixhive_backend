@@ -6,9 +6,8 @@ from app.extensions import db
 class StudentSubjectResult(db.Model):
     __tablename__ = "student_subject_results"
 
-    DEFAULT_CA_WEIGHT: int = 30
-    DEFAULT_TEST_WEIGHT: int = 20
-    DEFAULT_EXAM_WEIGHT: int = 50
+    DEFAULT_CA_WEIGHT: int = 40
+    DEFAULT_EXAM_WEIGHT: int = 60
 
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     student_term_result_id = db.Column(
@@ -32,7 +31,6 @@ class StudentSubjectResult(db.Model):
         nullable=True,
     )
     ca_score = db.Column(db.Integer, nullable=False)
-    test_score = db.Column(db.Integer, nullable=False)
     exam_score = db.Column(db.Integer, nullable=False)
     total_score = db.Column(db.Integer, nullable=False)
     is_score_missing = db.Column(db.Boolean, default=False, nullable=False)
@@ -44,7 +42,6 @@ class StudentSubjectResult(db.Model):
         nullable=True,
     )
     ca_weight = db.Column(db.Integer, default=DEFAULT_CA_WEIGHT, nullable=False)
-    test_weight = db.Column(db.Integer, default=DEFAULT_TEST_WEIGHT, nullable=False)
     exam_weight = db.Column(db.Integer, default=DEFAULT_EXAM_WEIGHT, nullable=False)
     created_at = db.Column(
         db.DateTime(timezone=True),
@@ -59,15 +56,23 @@ class StudentSubjectResult(db.Model):
             name="uq_student_subject_result_term_offering",
         ),
         db.CheckConstraint(
-            "ca_score >= 0 AND ca_score <= 30",
+            "ca_weight >= 1 AND ca_weight <= 99",
+            name="ck_student_subject_result_ca_weight_range",
+        ),
+        db.CheckConstraint(
+            "exam_weight >= 1 AND exam_weight <= 99",
+            name="ck_student_subject_result_exam_weight_range",
+        ),
+        db.CheckConstraint(
+            "ca_weight + exam_weight = 100",
+            name="ck_student_subject_result_weight_sum",
+        ),
+        db.CheckConstraint(
+            "ca_score >= 0 AND ca_score <= ca_weight",
             name="ck_student_subject_result_ca_range",
         ),
         db.CheckConstraint(
-            "test_score >= 0 AND test_score <= 20",
-            name="ck_student_subject_result_test_range",
-        ),
-        db.CheckConstraint(
-            "exam_score >= 0 AND exam_score <= 50",
+            "exam_score >= 0 AND exam_score <= exam_weight",
             name="ck_student_subject_result_exam_range",
         ),
         db.CheckConstraint(
@@ -75,20 +80,8 @@ class StudentSubjectResult(db.Model):
             name="ck_student_subject_result_total_range",
         ),
         db.CheckConstraint(
-            "total_score = ca_score + test_score + exam_score",
+            "total_score = ca_score + exam_score",
             name="ck_student_subject_result_total_sum",
-        ),
-        db.CheckConstraint(
-            f"ca_weight = {DEFAULT_CA_WEIGHT}",
-            name="ck_student_subject_result_ca_weight_fixed",
-        ),
-        db.CheckConstraint(
-            f"test_weight = {DEFAULT_TEST_WEIGHT}",
-            name="ck_student_subject_result_test_weight_fixed",
-        ),
-        db.CheckConstraint(
-            f"exam_weight = {DEFAULT_EXAM_WEIGHT}",
-            name="ck_student_subject_result_exam_weight_fixed",
         ),
         db.Index(
             "ix_student_subject_results_computation_run_id",
@@ -118,20 +111,20 @@ class StudentSubjectResult(db.Model):
 
     @validates("ca_score")
     def validate_ca_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 30:
-            raise ValueError("ca_score must be an integer between 0 and 30.")
-        return value
-
-    @validates("test_score")
-    def validate_test_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 20:
-            raise ValueError("test_score must be an integer between 0 and 20.")
+        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 99:
+            raise ValueError("ca_score must be an integer between 0 and 99.")
         return value
 
     @validates("exam_score")
     def validate_exam_score(self, key, value):
-        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 50:
-            raise ValueError("exam_score must be an integer between 0 and 50.")
+        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 99:
+            raise ValueError("exam_score must be an integer between 0 and 99.")
+        return value
+
+    @validates("ca_weight", "exam_weight")
+    def validate_weights(self, key, value):
+        if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 99:
+            raise ValueError(f"{key} must be an integer between 1 and 99.")
         return value
 
     @validates("total_score")

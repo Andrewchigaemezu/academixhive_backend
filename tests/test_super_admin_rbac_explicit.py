@@ -15,6 +15,7 @@ from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.permission import Permission
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.role_permission import RolePermission
@@ -362,8 +363,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
         cls.score_a = StudentSubjectScore(
             class_subject_offering_id=cls.offering_a.id,
             student_id=cls.student_a.id,
-            ca_score=18,
-            test_score=15,
+            ca_score=33,
             exam_score=45,
             entered_by=cls.user_teacher_a.id,
         )
@@ -378,8 +378,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 student_id=cls.student_a.id,
                 class_subject_offering_id=cls.offering_a.id,
                 action=StudentSubjectScoreAudit.ACTION_CREATE,
-                new_ca_score=18,
-                new_test_score=15,
+                new_ca_score=33,
                 new_exam_score=45,
                 changed_by=cls.user_teacher_a.id,
             )
@@ -388,13 +387,12 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
         # Result Configuration & Grading Bands for School Alpha
         cls.config_a = SchoolResultConfiguration(
             school_id=cls.school_a.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add(cls.config_a)
 
-        db.session.add_all([
+        cls.bands_a = [
             ResultGradingBand(
                 school_id=cls.school_a.id,
                 grade="A",
@@ -427,7 +425,9 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 remark="Fail",
                 display_order=4,
             ),
-        ])
+        ]
+        db.session.add_all(cls.bands_a)
+        db.session.flush()
 
         # Psychomotor Skill in School Alpha
         cls.skill_a = PsychomotorSkill(
@@ -437,7 +437,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
         )
         db.session.add(cls.skill_a)
 
-        # Computation Run in School Alpha (COMPUTED status)
+        # Computation Run in School Alpha (COMPUTED status) with persisted grading scale snapshots
         cls.run_a = ResultComputationRun(
             school_id=cls.school_a.id,
             academic_session_id=cls.session_a.id,
@@ -451,6 +451,20 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             computed_by=cls.user_principal_a.id,
         )
         db.session.add(cls.run_a)
+        db.session.flush()
+
+        db.session.add_all([
+            ResultComputationRunGradingBand(
+                computation_run_id=cls.run_a.id,
+                source_grading_band_id=band.id,
+                grade=band.grade,
+                min_score=band.min_score,
+                max_score=band.max_score,
+                remark=band.remark,
+                display_order=band.display_order,
+            )
+            for band in cls.bands_a
+        ])
 
         # 5. Academic Structure for School Beta (for tenant isolation tests)
         cls.session_b = AcademicSession(
@@ -539,8 +553,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
         cls.score_b = StudentSubjectScore(
             class_subject_offering_id=cls.offering_b.id,
             student_id=cls.student_b.id,
-            ca_score=20,
-            test_score=18,
+            ca_score=38,
             exam_score=48,
             entered_by=cls.user_principal_b.id,
         )
@@ -554,8 +567,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 student_id=cls.student_b.id,
                 class_subject_offering_id=cls.offering_b.id,
                 action=StudentSubjectScoreAudit.ACTION_CREATE,
-                new_ca_score=20,
-                new_test_score=18,
+                new_ca_score=38,
                 new_exam_score=48,
                 changed_by=cls.user_principal_b.id,
             )
@@ -563,9 +575,8 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
 
         cls.config_b = SchoolResultConfiguration(
             school_id=cls.school_b.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add(cls.config_b)
 
@@ -1195,8 +1206,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 calling_user=self.user_super_admin,
                 student_id=self.student_a.id,
                 class_subject_offering_id=self.offering_a.id,
-                ca_score=10,
-                test_score=10,
+                ca_score=20,
                 exam_score=30,
             )
 
@@ -1519,8 +1529,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 student_id=self.student_a.id,
                 class_subject_offering_id=self.offering_a.id,
                 subject_id=self.subject_a.id,
-                ca_score=25,
-                test_score=15,
+                ca_score=40,
                 exam_score=45,
                 total_score=85,
                 is_score_missing=False,

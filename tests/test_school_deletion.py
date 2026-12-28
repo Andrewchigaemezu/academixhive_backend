@@ -15,6 +15,7 @@ from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.permission import Permission
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.role_permission import RolePermission
@@ -153,9 +154,8 @@ class TestSchoolDeletion(unittest.TestCase):
         # 2. Config & Grading Band & Psychomotor Skill
         cfg = SchoolResultConfiguration(
             school_id=school.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         band = ResultGradingBand(
             school_id=school.id,
@@ -319,9 +319,8 @@ class TestSchoolDeletion(unittest.TestCase):
         score = StudentSubjectScore(
             student_id=student.id,
             class_subject_offering_id=offering.id,
-            ca_score=25,
-            test_score=18,
-            exam_score=45,
+            ca_score=38,
+            exam_score=50,
             entered_by=user_t.id,
         )
         db.session.add(score)
@@ -333,9 +332,8 @@ class TestSchoolDeletion(unittest.TestCase):
             student_id=student.id,
             class_subject_offering_id=offering.id,
             action=StudentSubjectScoreAudit.ACTION_CREATE,
-            new_ca_score=25,
-            new_test_score=18,
-            new_exam_score=45,
+            new_ca_score=38,
+            new_exam_score=50,
             changed_by=user_t.id,
             source="manual",
         )
@@ -397,6 +395,18 @@ class TestSchoolDeletion(unittest.TestCase):
         db.session.add(run)
         db.session.flush()
 
+        run_band = ResultComputationRunGradingBand(
+            computation_run_id=run.id,
+            source_grading_band_id=band.id,
+            grade=band.grade,
+            min_score=band.min_score,
+            max_score=band.max_score,
+            remark=band.remark,
+            display_order=band.display_order,
+        )
+        db.session.add(run_band)
+        db.session.flush()
+
         term_result = StudentTermResult(
             computation_run_id=run.id,
             student_id=student.id,
@@ -418,9 +428,8 @@ class TestSchoolDeletion(unittest.TestCase):
             class_subject_offering_id=offering.id,
             subject_id=subject.id,
             raw_score_id=score.id,
-            ca_score=25,
-            test_score=18,
-            exam_score=45,
+            ca_score=38,
+            exam_score=50,
             total_score=88,
             is_score_missing=False,
             grade="A",
@@ -1039,7 +1048,6 @@ class TestSchoolDeletion(unittest.TestCase):
                 subject_id=extra_sub.id,
                 raw_score_id=None,
                 ca_score=0,
-                test_score=0,
                 exam_score=0,
                 total_score=0,
                 is_score_missing=True,
@@ -1179,12 +1187,10 @@ class TestSchoolDeletion(unittest.TestCase):
             student_id=tgt["student_id"],
             class_subject_offering_id=oth["offering_id"],
             action=StudentSubjectScoreAudit.ACTION_UPDATE,
-            old_ca_score=20,
-            old_test_score=15,
+            old_ca_score=35,
             old_exam_score=40,
-            new_ca_score=25,
-            new_test_score=18,
-            new_exam_score=45,
+            new_ca_score=38,
+            new_exam_score=50,
             changed_by=oth["user_ids"][2],
             source="manual",
         )
@@ -1214,12 +1220,10 @@ class TestSchoolDeletion(unittest.TestCase):
             student_id=oth["student_id"],
             class_subject_offering_id=tgt["offering_id"],
             action=StudentSubjectScoreAudit.ACTION_UPDATE,
-            old_ca_score=20,
-            old_test_score=15,
+            old_ca_score=35,
             old_exam_score=40,
-            new_ca_score=25,
-            new_test_score=18,
-            new_exam_score=45,
+            new_ca_score=38,
+            new_exam_score=50,
             changed_by=oth["user_ids"][2],
             source="manual",
         )
@@ -1247,12 +1251,10 @@ class TestSchoolDeletion(unittest.TestCase):
             student_id=oth["student_id"],
             class_subject_offering_id=oth["offering_id"],
             action=StudentSubjectScoreAudit.ACTION_UPDATE,
-            old_ca_score=20,
-            old_test_score=15,
+            old_ca_score=35,
             old_exam_score=40,
-            new_ca_score=25,
-            new_test_score=18,
-            new_exam_score=45,
+            new_ca_score=38,
+            new_exam_score=50,
             changed_by=tgt["user_ids"][2],
             source="manual",
         )
@@ -1763,12 +1765,10 @@ class TestSchoolDeletion(unittest.TestCase):
             student_id=oth["student_id"],
             class_subject_offering_id=oth["offering_id"],
             action=StudentSubjectScoreAudit.ACTION_UPDATE,
-            old_ca_score=20,
-            old_test_score=15,
+            old_ca_score=35,
             old_exam_score=40,
-            new_ca_score=25,
-            new_test_score=18,
-            new_exam_score=45,
+            new_ca_score=38,
+            new_exam_score=50,
             changed_by=oth["user_ids"][0],
             source="manual",
         )
@@ -1790,6 +1790,90 @@ class TestSchoolDeletion(unittest.TestCase):
         finally:
             if db.session.get(StudentSubjectScoreAudit, bad_audit_id):
                 db.session.delete(bad_audit)
+                db.session.commit()
+
+            if db.session.get(School, tgt["school_id"]):
+                SchoolService.delete_school(self.user_super_admin, tgt["school_id"], tgt["school_name"])
+            if db.session.get(School, oth["school_id"]):
+                SchoolService.delete_school(self.user_super_admin, oth["school_id"], oth["school_name"])
+
+    def test_36_snapshot_referencing_external_grading_band_fails_safely_and_rolls_back(self):
+        """Target run snapshot referencing another school's grading band triggers safe rejection and rollback."""
+        tgt = self._create_populated_test_school("snap_ext_tgt")
+        oth = self._create_populated_test_school("snap_ext_oth")
+
+        tgt_run = ResultComputationRun.query.filter_by(school_id=tgt["school_id"]).first()
+        oth_band = ResultGradingBand.query.filter_by(school_id=oth["school_id"]).first()
+
+        bad_snap = ResultComputationRunGradingBand(
+            computation_run_id=tgt_run.id,
+            source_grading_band_id=oth_band.id,
+            grade="X",
+            min_score=0,
+            max_score=0,
+            remark="Corrupt",
+            display_order=2,
+        )
+        db.session.add(bad_snap)
+        db.session.commit()
+        bad_snap_id = bad_snap.id
+
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolService.delete_school(self.user_super_admin, tgt["school_id"], tgt["school_name"])
+            self.assertIn("Data integrity error", str(ctx.exception))
+            self.assertIn("ResultComputationRunGradingBand", str(ctx.exception))
+
+            db.session.expire_all()
+            self.assertIsNotNone(db.session.get(School, tgt["school_id"]))
+            self.assertIsNotNone(db.session.get(ResultComputationRunGradingBand, bad_snap_id))
+        finally:
+            if db.session.get(ResultComputationRunGradingBand, bad_snap_id):
+                db.session.query(ResultComputationRunGradingBand).filter_by(id=bad_snap_id).delete(
+                    synchronize_session=False
+                )
+                db.session.commit()
+
+            if db.session.get(School, tgt["school_id"]):
+                SchoolService.delete_school(self.user_super_admin, tgt["school_id"], tgt["school_name"])
+            if db.session.get(School, oth["school_id"]):
+                SchoolService.delete_school(self.user_super_admin, oth["school_id"], oth["school_name"])
+
+    def test_37_external_snapshot_referencing_target_grading_band_fails_safely_and_rolls_back(self):
+        """External run snapshot referencing target school's grading band triggers safe rejection and rollback."""
+        tgt = self._create_populated_test_school("ext_snap_tgt")
+        oth = self._create_populated_test_school("ext_snap_oth")
+
+        oth_run = ResultComputationRun.query.filter_by(school_id=oth["school_id"]).first()
+        tgt_band = ResultGradingBand.query.filter_by(school_id=tgt["school_id"]).first()
+
+        bad_snap = ResultComputationRunGradingBand(
+            computation_run_id=oth_run.id,
+            source_grading_band_id=tgt_band.id,
+            grade="Y",
+            min_score=0,
+            max_score=0,
+            remark="External Corrupt",
+            display_order=2,
+        )
+        db.session.add(bad_snap)
+        db.session.commit()
+        bad_snap_id = bad_snap.id
+
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolService.delete_school(self.user_super_admin, tgt["school_id"], tgt["school_name"])
+            self.assertIn("Data integrity error", str(ctx.exception))
+            self.assertIn("ResultComputationRunGradingBand", str(ctx.exception))
+
+            db.session.expire_all()
+            self.assertIsNotNone(db.session.get(School, tgt["school_id"]))
+            self.assertIsNotNone(db.session.get(ResultComputationRunGradingBand, bad_snap_id))
+        finally:
+            if db.session.get(ResultComputationRunGradingBand, bad_snap_id):
+                db.session.query(ResultComputationRunGradingBand).filter_by(id=bad_snap_id).delete(
+                    synchronize_session=False
+                )
                 db.session.commit()
 
             if db.session.get(School, tgt["school_id"]):

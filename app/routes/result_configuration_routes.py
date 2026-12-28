@@ -57,14 +57,11 @@ def serialize_result_configuration(
         "is_configured": is_configured,
         "id": config.id if config is not None else None,
         "school_id": target_school_id,
-        "ca_weight": config.ca_weight if config is not None else SchoolResultConfiguration.FIXED_CA_WEIGHT,
-        "test_weight": config.test_weight if config is not None else SchoolResultConfiguration.FIXED_TEST_WEIGHT,
-        "exam_weight": config.exam_weight if config is not None else SchoolResultConfiguration.FIXED_EXAM_WEIGHT,
-        "total_weight": config.total_weight if config is not None else (
-            SchoolResultConfiguration.FIXED_CA_WEIGHT
-            + SchoolResultConfiguration.FIXED_TEST_WEIGHT
-            + SchoolResultConfiguration.FIXED_EXAM_WEIGHT
-        ),
+        "ca_weight": config.ca_weight if config is not None else SchoolResultConfiguration.DEFAULT_CA_WEIGHT,
+        "exam_weight": config.exam_weight if config is not None else SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT,
+        "total_weight": config.total_weight if config is not None else SchoolResultConfiguration.TOTAL_WEIGHT,
+        "weight_source": "school" if config is not None else "system_default",
+        "is_using_default_weights": config is None,
         "created_at": (
             config.created_at.isoformat()
             if config is not None and hasattr(config.created_at, "isoformat")
@@ -133,20 +130,30 @@ def create_result_configuration():
     if data is None or not isinstance(data, dict):
         return jsonify({"error": "Request body must be a valid JSON object."}), 400
 
-    allowed_fields = {"bands"}
+    allowed_fields = {"bands", "ca_weight", "exam_weight"}
     disallowed_keys = [k for k in data if k not in allowed_fields]
     if disallowed_keys:
         return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
 
-    if "bands" not in data or not isinstance(data.get("bands"), list) or len(data.get("bands")) == 0:
-        return jsonify({"error": "bands is required and must be a non-empty list."}), 400
+    bands = None
+    if "bands" in data:
+        if not isinstance(data.get("bands"), list) or len(data.get("bands")) == 0:
+            return jsonify({"error": "bands must be a non-empty list when provided."}), 400
+        bands = data["bands"]
+
+    weight_kwargs = {}
+    if "ca_weight" in data:
+        weight_kwargs["ca_weight"] = data["ca_weight"]
+    if "exam_weight" in data:
+        weight_kwargs["exam_weight"] = data["exam_weight"]
 
     try:
         target_school = _resolve_target_school()
         config, created_bands = ResultConfigurationService.create_initial_configuration(
             calling_user=g.current_user,
             school_id=target_school.id,
-            bands=data.get("bands"),
+            bands=bands,
+            **weight_kwargs,
         )
         return jsonify(serialize_result_configuration(config, created_bands, school_id=target_school.id)), 201
     except PermissionError as e:
@@ -162,7 +169,7 @@ def sync_result_configuration():
     if data is None or not isinstance(data, dict):
         return jsonify({"error": "Request body must be a valid JSON object."}), 400
 
-    allowed_fields = {"bands"}
+    allowed_fields = {"bands", "ca_weight", "exam_weight"}
     disallowed_keys = [k for k in data if k not in allowed_fields]
     if disallowed_keys:
         return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
@@ -170,12 +177,19 @@ def sync_result_configuration():
     if "bands" not in data or not isinstance(data.get("bands"), list) or len(data.get("bands")) == 0:
         return jsonify({"error": "bands is required and must be a non-empty list."}), 400
 
+    weight_kwargs = {}
+    if "ca_weight" in data:
+        weight_kwargs["ca_weight"] = data["ca_weight"]
+    if "exam_weight" in data:
+        weight_kwargs["exam_weight"] = data["exam_weight"]
+
     try:
         target_school = _resolve_target_school()
         config, synced_bands = ResultConfigurationService.sync_result_configuration(
             calling_user=g.current_user,
             school_id=target_school.id,
             bands=data["bands"],
+            **weight_kwargs,
         )
         return jsonify(serialize_result_configuration(config, synced_bands, school_id=target_school.id)), 200
     except PermissionError as e:

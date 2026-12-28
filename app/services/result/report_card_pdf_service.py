@@ -169,10 +169,17 @@ class ReportCardPdfService:
             if "is_score_missing" not in subj or not isinstance(subj["is_score_missing"], bool):
                 raise ValueError(f"is_score_missing boolean is required for subject at index {idx}.")
 
-            for score_field in ("ca_score", "test_score", "exam_score", "total_score", "ca_weight", "test_weight", "exam_weight"):
+            for score_field in ("ca_score", "exam_score", "total_score", "ca_weight", "exam_weight"):
                 s_val = subj.get(score_field)
                 if s_val is None or isinstance(s_val, bool) or not isinstance(s_val, int) or s_val < 0:
                     raise ValueError(f"{score_field} must be a non-negative integer for subject at index {idx}.")
+
+            if subj["ca_weight"] < 1 or subj["ca_weight"] > 99:
+                raise ValueError(f"ca_weight must be between 1 and 99 for subject at index {idx}.")
+            if subj["exam_weight"] < 1 or subj["exam_weight"] > 99:
+                raise ValueError(f"exam_weight must be between 1 and 99 for subject at index {idx}.")
+            if subj["ca_weight"] + subj["exam_weight"] != 100:
+                raise ValueError(f"ca_weight + exam_weight must equal 100 for subject at index {idx}.")
 
             for bench_field in ("class_highest", "class_lowest"):
                 b_val = subj.get(bench_field)
@@ -525,11 +532,13 @@ class ReportCardPdfService:
         # =====================================================================
         story.append(Paragraph("SUBJECT ASSESSMENT & COHORT BENCHMARKS", styles["SectionHeading"]))
 
+        ca_weight_hdr = subjects_data[0].get("ca_weight", 40) if subjects_data else 40
+        exam_weight_hdr = subjects_data[0].get("exam_weight", 60) if subjects_data else 60
+
         subj_headers = [
             Paragraph("SUBJECT", styles["TableHeader"]),
-            Paragraph("CA<br/>(30)", styles["TableHeader"]),
-            Paragraph("TEST<br/>(20)", styles["TableHeader"]),
-            Paragraph("EXAM<br/>(50)", styles["TableHeader"]),
+            Paragraph(f"CA<br/>({ca_weight_hdr})", styles["TableHeader"]),
+            Paragraph(f"EXAM<br/>({exam_weight_hdr})", styles["TableHeader"]),
             Paragraph("TOTAL<br/>(100)", styles["TableHeader"]),
             Paragraph("GRADE", styles["TableHeader"]),
             Paragraph("REMARK", styles["TableHeader"]),
@@ -545,14 +554,12 @@ class ReportCardPdfService:
 
             if is_missing:
                 ca_str = "—"
-                test_str = "—"
                 exam_str = "—"
                 tot_str = "—"
                 grade_str = cls._esc(sr.get("grade")) if sr.get("grade") else "—"
                 remark_str = cls._esc(sr.get("remark")) if sr.get("remark") else "Missing"
             else:
                 ca_str = str(sr.get("ca_score", 0))
-                test_str = str(sr.get("test_score", 0))
                 exam_str = str(sr.get("exam_score", 0))
                 tot_str = str(sr.get("total_score", 0))
                 grade_str = cls._esc(sr.get("grade", "—"))
@@ -565,7 +572,6 @@ class ReportCardPdfService:
             subj_rows.append([
                 Paragraph(s_name, styles["TableCell"]),
                 Paragraph(ca_str, styles["TableCellCenter"]),
-                Paragraph(test_str, styles["TableCellCenter"]),
                 Paragraph(exam_str, styles["TableCellCenter"]),
                 Paragraph(tot_str, styles["TableCellBoldCenter"]),
                 Paragraph(grade_str, styles["TableCellBoldCenter"]),
@@ -586,18 +592,16 @@ class ReportCardPdfService:
                 Paragraph("—", styles["TableCellCenter"]),
                 Paragraph("—", styles["TableCellCenter"]),
                 Paragraph("—", styles["TableCellCenter"]),
-                Paragraph("—", styles["TableCellCenter"]),
             ])
 
         # Width distribution across 527.27 pt total
         subj_col_widths = [
-            135 * scale_factor,  # Subject
-            35 * scale_factor,   # CA
-            35 * scale_factor,   # Test
-            35 * scale_factor,   # Exam
-            40 * scale_factor,   # Total
-            35 * scale_factor,   # Grade
-            72 * scale_factor,   # Remark
+            148 * scale_factor,  # Subject
+            42 * scale_factor,   # CA
+            42 * scale_factor,   # Exam
+            42 * scale_factor,   # Total
+            36 * scale_factor,   # Grade
+            77 * scale_factor,   # Remark
             45 * scale_factor,   # High
             45 * scale_factor,   # Low
             50 * scale_factor,   # Avg

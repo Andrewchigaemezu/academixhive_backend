@@ -2,10 +2,15 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from sqlalchemy import func
 
 from app.extensions import db
+from app.models.class_subject_offering import ClassSubjectOffering
+from app.models.result_computation_run import ResultComputationRun
 from app.models.result_grading_band import ResultGradingBand
 from app.models.school import School
+from app.models.school_class import SchoolClass
 from app.models.school_result_configuration import SchoolResultConfiguration
+from app.models.student_subject_score import StudentSubjectScore
 from app.models.user import User
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 
@@ -38,16 +43,138 @@ class ResultConfigurationService:
         return user
 
     @classmethod
-    def _validate_assessment_structure(cls) -> Tuple[int, int, int]:
+    def get_effective_weights(cls, school_id: int) -> Tuple[int, int]:
         """
-        Returns the authoritative fixed assessment structure (CA=30, Test=20, Exam=50).
-        The assessment structure is fixed by client specification and is not school-configurable.
+        Returns the effective (ca_weight, exam_weight) for a school:
+        - Returns the saved SchoolResultConfiguration weights if present.
+        - Automatically falls back to system defaults (CA=40, Exam=60) otherwise.
         """
-        return (
-            SchoolResultConfiguration.FIXED_CA_WEIGHT,
-            SchoolResultConfiguration.FIXED_TEST_WEIGHT,
-            SchoolResultConfiguration.FIXED_EXAM_WEIGHT,
+        if not school_id or not isinstance(school_id, int) or isinstance(school_id, bool) or school_id <= 0:
+            raise ValueError("Valid school ID is required.")
+
+        config = (
+            SchoolResultConfiguration.query.filter_by(school_id=school_id)
+            .populate_existing()
+            .first()
         )
+        if config is not None:
+            return config.ca_weight, config.exam_weight
+
+        return (
+            SchoolResultConfiguration.DEFAULT_CA_WEIGHT,
+            SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT,
+        )
+
+    @classmethod
+    def _validate_weight_value(cls, value: Any, name: str) -> int:
+        if value is None:
+            raise ValueError(f"{name} is required.")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{name} must be an integer between "
+                f"{SchoolResultConfiguration.MIN_COMPONENT_WEIGHT} and "
+                f"{SchoolResultConfiguration.MAX_COMPONENT_WEIGHT}."
+            )
+        if (
+            value < SchoolResultConfiguration.MIN_COMPONENT_WEIGHT
+            or value > SchoolResultConfiguration.MAX_COMPONENT_WEIGHT
+        ):
+            raise ValueError(
+                f"{name} must be between "
+                f"{SchoolResultConfiguration.MIN_COMPONENT_WEIGHT} and "
+                f"{SchoolResultConfiguration.MAX_COMPONENT_WEIGHT}."
+            )
+        return value
+
+    @classmethod
+    def _validate_assessment_weights(
+        cls,
+        ca_weight: Any = _UNSET,
+        exam_weight: Any = _UNSET,
+        default_ca: int = SchoolResultConfiguration.DEFAULT_CA_WEIGHT,
+        default_exam: int = SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT,
+    ) -> Tuple[int, int]:
+        """
+        Validates school-configurable (ca_weight, exam_weight):
+        - If both are omitted (_UNSET), returns (default_ca, default_exam).
+        - If only one is omitted, rejects with ValueError.
+        - Enforces non-bool integer in [1, 99] and exact sum == 100.
+        """
+        if ca_weight is _UNSET and exam_weight is _UNSET:
+            return default_ca, default_exam
+
+        if ca_weight is _UNSET or exam_weight is _UNSET:
+            raise ValueError("Both ca_weight and exam_weight must be supplied together.")
+
+        c_ca = cls._validate_weight_value(ca_weight, "ca_weight")
+        c_exam = cls._validate_weight_value(exam_weight, "exam_weight")
+
+        if c_ca + c_exam != SchoolResultConfiguration.TOTAL_WEIGHT:
+            raise ValueError(
+                f"ca_weight and exam_weight must add up to {SchoolResultConfiguration.TOTAL_WEIGHT} "
+                f"(received {c_ca} + {c_exam} = {c_ca + c_exam})."
+            )
+
+        return c_ca, c_exam
+
+    @classmethod
+    def _validate_no_conflicting_raw_scores_for_weights(
+        cls,
+        school_id: int,
+        new_ca_weight: int,
+        new_exam_weight: int,
+    ) -> None:
+        """
+        Prevents reducing CA/Exam caps below existing unfinalized raw scores for the school.
+        Raw scores belonging to class-terms with an active COMPUTED or PUBLISHED computation run
+        are already snapshotted and finalized, so they do not block weight updates.
+        Scores in class-terms with NO active run, UNLOCKED active runs, or only SUPERSEDED
+        historical runs remain unfinalized for future computation and must stay valid.
+        """
+        finalized_run_exists = (
+            db.session.query(ResultComputationRun.id)
+            .filter(
+                ResultComputationRun.school_id == school_id,
+                ResultComputationRun.school_class_id == ClassSubjectOffering.school_class_id,
+                ResultComputationRun.academic_term_id == ClassSubjectOffering.academic_term_id,
+                ResultComputationRun.is_active.is_(True),
+                ResultComputationRun.status.in_(
+                    (
+                        ResultComputationRun.STATUS_COMPUTED,
+                        ResultComputationRun.STATUS_PUBLISHED,
+                    )
+                ),
+            )
+            .exists()
+        )
+
+        conflict = (
+            db.session.query(
+                StudentSubjectScore.ca_score,
+                StudentSubjectScore.exam_score,
+            )
+            .join(
+                ClassSubjectOffering,
+                ClassSubjectOffering.id == StudentSubjectScore.class_subject_offering_id,
+            )
+            .join(SchoolClass, SchoolClass.id == ClassSubjectOffering.school_class_id)
+            .filter(
+                SchoolClass.school_id == school_id,
+                db.or_(
+                    StudentSubjectScore.ca_score > new_ca_weight,
+                    StudentSubjectScore.exam_score > new_exam_weight,
+                ),
+                ~finalized_run_exists,
+            )
+            .first()
+        )
+
+        if conflict is not None:
+            ca_val, exam_val = conflict
+            raise ValueError(
+                f"Cannot set assessment weights to CA={new_ca_weight}/Exam={new_exam_weight}: "
+                f"existing unfinalized student scores (e.g., CA={ca_val}, Exam={exam_val}) exceed these limits."
+            )
 
     @classmethod
     def _validate_grade(cls, grade: Any) -> str:
@@ -225,16 +352,25 @@ class ResultConfigurationService:
         cls,
         calling_user: Union[User, int],
         school_id: int,
-        bands: List[Dict[str, Any]],
+        bands: Optional[List[Dict[str, Any]]] = None,
+        ca_weight: Any = _UNSET,
+        exam_weight: Any = _UNSET,
     ) -> Tuple[SchoolResultConfiguration, List[ResultGradingBand]]:
         """
-        Creates the initial result configuration for a school:
+        Creates the initial assessment weight configuration for a school (optionally with initial grading bands):
         - Validates calling user and enforces manage_result_settings permission
         - Verifies the school exists
-        - Rejects duplicate configuration if already exists for this school
-        - Enforces fixed assessment weights: CA=30, Test=20, Exam=50
-        - Requires initial grading bands (bands cannot be empty; IDs rejected as new records)
-        - Commits configuration and bands atomically once and returns (config, bands)
+        - Acquires exclusive school lock via ScoreEntryControlLockService
+        - Rejects duplicate configuration if SchoolResultConfiguration already exists for this school
+        - Validates configurable assessment weights (defaulting to CA=40, Exam=60 when omitted)
+        - Verifies no existing unfinalized raw scores exceed the configured caps
+        - When bands is None (omitted):
+          * initializes SchoolResultConfiguration without creating, duplicating, or deleting existing grading bands
+          * works both when the school has 0 grading bands and when grading bands were already created independently
+        - When bands is supplied:
+          * validates non-empty grading bands (IDs rejected as new records)
+          * rejects if grading bands already exist for this school to prevent duplicate/conflicting bands
+        - Commits atomically once and returns (config, school_grading_bands)
         """
         cls._require_permission(calling_user, school_id)
 
@@ -242,35 +378,53 @@ class ResultConfigurationService:
         if not school:
             raise ValueError(f"School with ID {school_id} not found.")
 
-        existing_config = SchoolResultConfiguration.query.filter_by(school_id=school_id).first()
-        if existing_config:
-            raise ValueError(f"Result configuration already exists for school with ID {school_id}.")
+        c_ca, c_exam = cls._validate_assessment_weights(ca_weight, exam_weight)
 
-        if bands is None or not isinstance(bands, list) or len(bands) == 0:
-            raise ValueError("Grading bands are required for initial result configuration.")
-
-        c_ca, c_test, c_exam = cls._validate_assessment_structure()
-        cleaned_bands = cls._validate_bands_configuration(bands, allow_ids=False)
+        cleaned_bands = None
+        if bands is not None:
+            if not isinstance(bands, list) or len(bands) == 0:
+                raise ValueError("bands must be a non-empty list when provided.")
+            cleaned_bands = cls._validate_bands_configuration(bands, allow_ids=False)
 
         try:
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            existing_config = (
+                SchoolResultConfiguration.query.filter_by(school_id=school_id)
+                .populate_existing()
+                .first()
+            )
+            if existing_config:
+                raise ValueError(f"Result configuration already exists for school with ID {school_id}.")
+
+            if cleaned_bands is not None:
+                existing_bands_count = ResultGradingBand.query.filter_by(school_id=school_id).count()
+                if existing_bands_count > 0:
+                    raise ValueError(
+                        "Grading bands already exist for this school. "
+                        "Omit bands when initializing assessment weights, or use configuration sync after initialization."
+                    )
+
+            cls._validate_no_conflicting_raw_scores_for_weights(school_id, c_ca, c_exam)
+
             config = SchoolResultConfiguration(
                 school_id=school_id,
                 ca_weight=c_ca,
-                test_weight=c_test,
                 exam_weight=c_exam,
             )
             db.session.add(config)
 
-            for b in cleaned_bands:
-                band = ResultGradingBand(
-                    school_id=school_id,
-                    grade=b["grade"],
-                    min_score=b["min_score"],
-                    max_score=b["max_score"],
-                    remark=b["remark"],
-                    display_order=b["display_order"],
-                )
-                db.session.add(band)
+            if cleaned_bands is not None:
+                for b in cleaned_bands:
+                    band = ResultGradingBand(
+                        school_id=school_id,
+                        grade=b["grade"],
+                        min_score=b["min_score"],
+                        max_score=b["max_score"],
+                        remark=b["remark"],
+                        display_order=b["display_order"],
+                    )
+                    db.session.add(band)
 
             db.session.commit()
         except ValueError:
@@ -294,23 +448,19 @@ class ResultConfigurationService:
         calling_user: Union[User, int],
         school_id: int,
         bands: List[Dict[str, Any]],
+        ca_weight: Any = _UNSET,
+        exam_weight: Any = _UNSET,
     ) -> Tuple[SchoolResultConfiguration, List[ResultGradingBand]]:
         """
         Canonical full result configuration synchronization for an initialized school:
         - Validates calling user and enforces manage_result_settings permission
-        - Verifies school exists
+        - Verifies school exists and acquires exclusive school lock
         - Requires that the school has already been initialized with a result configuration
-        - Enforces fixed assessment weights: CA=30, Test=20, Exam=50
+        - Validates configurable assessment weights (preserving existing weights if omitted)
+        - Rejects weight changes that invalidate existing unfinalized raw scores
         - Validates complete submitted grading band configuration
         - Verifies any submitted band IDs belong to this school
-        - In a single atomic transaction:
-          * ensures SchoolResultConfiguration has fixed weights (30/20/50)
-          * removes omitted existing grading bands
-          * safely swaps grades using temporary placeholders to satisfy unique constraints
-          * updates existing grading bands
-          * creates newly submitted grading bands
-          * commits once on success; rolls back completely on any failure
-        - Returns (SchoolResultConfiguration, List[ResultGradingBand])
+        - Commits configuration and grading bands atomically
         """
         cls._require_permission(calling_user, school_id)
 
@@ -318,38 +468,55 @@ class ResultConfigurationService:
         if not school:
             raise ValueError(f"School with ID {school_id} not found.")
 
-        config = SchoolResultConfiguration.query.filter_by(school_id=school_id).first()
-        if not config:
-            raise ValueError(
-                f"Result configuration has not been initialized for school with ID {school_id}. "
-                "Please perform initial configuration before synchronizing."
-            )
-
-        c_ca, c_test, c_exam = cls._validate_assessment_structure()
         cleaned_bands = cls._validate_bands_configuration(bands, allow_ids=True)
 
         submitted_ids = [b["id"] for b in cleaned_bands if b.get("id") is not None]
         if len(submitted_ids) != len(set(submitted_ids)):
             raise ValueError("Duplicate grading band IDs submitted in configuration.")
 
-        existing_bands_for_school = {
-            b.id: b for b in ResultGradingBand.query.filter_by(school_id=school_id).all()
-        }
-
-        # Verify all supplied IDs belong to this school
-        for s_id in submitted_ids:
-            if s_id not in existing_bands_for_school:
-                other_band = db.session.get(ResultGradingBand, s_id)
-                if other_band:
-                    raise ValueError(f"Grading band with ID {s_id} does not belong to this school.")
-                raise ValueError(f"Grading band with ID {s_id} not found.")
-
-        submitted_id_set = set(submitted_ids)
-
         try:
-            # 1. Ensure SchoolResultConfiguration has fixed weights (30/20/50)
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            config = (
+                SchoolResultConfiguration.query.filter_by(school_id=school_id)
+                .populate_existing()
+                .first()
+            )
+            if not config:
+                raise ValueError(
+                    f"Result configuration has not been initialized for school with ID {school_id}. "
+                    "Please perform initial configuration before synchronizing."
+                )
+
+            c_ca, c_exam = cls._validate_assessment_weights(
+                ca_weight,
+                exam_weight,
+                default_ca=config.ca_weight,
+                default_exam=config.exam_weight,
+            )
+
+            if (c_ca, c_exam) != (config.ca_weight, config.exam_weight):
+                cls._validate_no_conflicting_raw_scores_for_weights(school_id, c_ca, c_exam)
+
+            existing_bands_for_school = {
+                b.id: b
+                for b in ResultGradingBand.query.filter_by(school_id=school_id)
+                .populate_existing()
+                .all()
+            }
+
+            # Verify all supplied IDs belong to this school
+            for s_id in submitted_ids:
+                if s_id not in existing_bands_for_school:
+                    other_band = db.session.get(ResultGradingBand, s_id)
+                    if other_band:
+                        raise ValueError(f"Grading band with ID {s_id} does not belong to this school.")
+                    raise ValueError(f"Grading band with ID {s_id} not found.")
+
+            submitted_id_set = set(submitted_ids)
+
+            # 1. Update SchoolResultConfiguration weights
             config.ca_weight = c_ca
-            config.test_weight = c_test
             config.exam_weight = c_exam
 
             # 2. Remove existing bands whose IDs are not present in the submitted configuration
@@ -441,6 +608,7 @@ class ResultConfigurationService:
                 ResultGradingBand.display_order >= position,
             )
             .order_by(ResultGradingBand.display_order.desc())
+            .populate_existing()
             .all()
         )
         for band in bands:
@@ -471,6 +639,7 @@ class ResultConfigurationService:
                     ResultGradingBand.display_order <= old_order - 1,
                 )
                 .order_by(ResultGradingBand.display_order.desc())
+                .populate_existing()
                 .all()
             )
             for band in bands:
@@ -484,6 +653,7 @@ class ResultConfigurationService:
                     ResultGradingBand.display_order <= new_order,
                 )
                 .order_by(ResultGradingBand.display_order.asc())
+                .populate_existing()
                 .all()
             )
             for band in bands:
@@ -503,6 +673,7 @@ class ResultConfigurationService:
                 ResultGradingBand.display_order > deleted_order,
             )
             .order_by(ResultGradingBand.display_order.asc())
+            .populate_existing()
             .all()
         )
         for band in bands:
@@ -523,28 +694,22 @@ class ResultConfigurationService:
         """
         Creates a single grading band for a school:
         - Validates calling user and enforces manage_result_settings permission
-        - Verifies school exists
+        - Verifies school exists (does not require a saved SchoolResultConfiguration)
         - Validates fields: scores within 0–100, min_score <= max_score, display_order > 0, non-empty grade and remark
+        - Acquires exclusive school lock via ScoreEntryControlLockService before authoritative reads and writes
         - Validates display_order insertion position:
           * if no bands exist, must be 1
           * if N bands exist, valid range is 1..N+1
         - Shifts existing bands at >= display_order upward by 1 to maintain contiguous sequence
         - Prevents duplicate grade names within the school (case-insensitively)
         - Prevents overlapping score ranges with existing grading bands in the school
-        - Commits once and returns the created ResultGradingBand
+        - Commits once (or rolls back on failure) and returns the created ResultGradingBand
         """
         cls._require_permission(calling_user, school_id)
 
         school = db.session.get(School, school_id)
         if not school:
             raise ValueError(f"School with ID {school_id} not found.")
-
-        config = SchoolResultConfiguration.query.filter_by(school_id=school_id).first()
-        if not config:
-            raise ValueError(
-                f"Result configuration has not been initialized for school with ID {school_id}. "
-                "Please initialize result configuration before adding individual grading bands."
-            )
 
         c_grade = cls._validate_grade(grade)
         c_min = cls._validate_score(min_score, "min_score")
@@ -555,37 +720,47 @@ class ResultConfigurationService:
         if c_min > c_max:
             raise ValueError(f"min_score ({c_min}) cannot be greater than max_score ({c_max}).")
 
-        current_count = ResultGradingBand.query.filter_by(school_id=school_id).count()
-        if current_count == 0:
-            if c_display_order != 1:
-                raise ValueError("display_order must be 1 when no grading bands exist for this school.")
-        else:
-            if c_display_order < 1 or c_display_order > current_count + 1:
+        try:
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            current_count = ResultGradingBand.query.filter_by(school_id=school_id).count()
+            if current_count == 0:
+                if c_display_order != 1:
+                    raise ValueError("display_order must be 1 when no grading bands exist for this school.")
+            else:
+                if c_display_order < 1 or c_display_order > current_count + 1:
+                    raise ValueError(
+                        f"display_order must be between 1 and {current_count + 1} (received {c_display_order})."
+                    )
+
+            # Duplicate grade check within school
+            duplicate_grade = (
+                ResultGradingBand.query.filter(
+                    ResultGradingBand.school_id == school_id,
+                    func.lower(ResultGradingBand.grade) == c_grade.lower(),
+                )
+                .populate_existing()
+                .first()
+            )
+            if duplicate_grade:
+                raise ValueError(f"A grading band with grade '{c_grade}' already exists for this school.")
+
+            # Range overlap check against existing bands in school
+            overlapping_band = (
+                ResultGradingBand.query.filter(
+                    ResultGradingBand.school_id == school_id,
+                    ResultGradingBand.min_score <= c_max,
+                    c_min <= ResultGradingBand.max_score,
+                )
+                .populate_existing()
+                .first()
+            )
+            if overlapping_band:
                 raise ValueError(
-                    f"display_order must be between 1 and {current_count + 1} (received {c_display_order})."
+                    f"Score range {c_min}–{c_max} overlaps with existing grade '{overlapping_band.grade}' "
+                    f"({overlapping_band.min_score}–{overlapping_band.max_score})."
                 )
 
-        # Duplicate grade check within school
-        duplicate_grade = ResultGradingBand.query.filter(
-            ResultGradingBand.school_id == school_id,
-            func.lower(ResultGradingBand.grade) == c_grade.lower(),
-        ).first()
-        if duplicate_grade:
-            raise ValueError(f"A grading band with grade '{c_grade}' already exists for this school.")
-
-        # Range overlap check against existing bands in school
-        overlapping_band = ResultGradingBand.query.filter(
-            ResultGradingBand.school_id == school_id,
-            ResultGradingBand.min_score <= c_max,
-            c_min <= ResultGradingBand.max_score,
-        ).first()
-        if overlapping_band:
-            raise ValueError(
-                f"Score range {c_min}–{c_max} overlaps with existing grade '{overlapping_band.grade}' "
-                f"({overlapping_band.min_score}–{overlapping_band.max_score})."
-            )
-
-        try:
             if c_display_order <= current_count:
                 cls._shift_display_orders_for_insert(school_id, c_display_order)
 
@@ -623,13 +798,15 @@ class ResultConfigurationService:
         Updates an individual grading band:
         - Rejects unknown fields via kwargs
         - Verifies grading band exists and enforces manage_result_settings permission for the band's school
-        - Validates supplied fields
+        - Does not require a saved SchoolResultConfiguration
+        - Pre-validates supplied field types/ranges
+        - Acquires exclusive school lock via ScoreEntryControlLockService and refreshes target band
         - Checks for duplicate grade name excluding this band
         - If display_order is updated:
           * verifies requested order is between 1 and total count N
           * automatically reorders other bands to preserve contiguous 1..N sequence
         - Checks for overlapping score ranges against other grading bands in the school
-        - Commits once and returns updated ResultGradingBand
+        - Commits once (or rolls back on failure) and returns updated ResultGradingBand
         """
         if not calling_user:
             raise ValueError("Calling user is required.")
@@ -654,67 +831,86 @@ class ResultConfigurationService:
             raise ValueError(f"Grading band with ID {band_id} not found.")
 
         cls._require_permission(calling_user, band.school_id)
+        school_id = band.school_id
 
-        config = SchoolResultConfiguration.query.filter_by(school_id=band.school_id).first()
-        if not config:
-            raise ValueError(
-                f"Result configuration has not been initialized for school with ID {band.school_id}."
-            )
-
-        eff_grade = cls._validate_grade(grade) if grade is not _UNSET else band.grade
-        eff_min = cls._validate_score(min_score, "min_score") if min_score is not _UNSET else band.min_score
-        eff_max = cls._validate_score(max_score, "max_score") if max_score is not _UNSET else band.max_score
-        eff_remark = cls._validate_remark(remark) if remark is not _UNSET else band.remark
-        eff_display_order = (
-            cls._validate_display_order(display_order) if display_order is not _UNSET else band.display_order
+        parsed_grade = cls._validate_grade(grade) if grade is not _UNSET else _UNSET
+        parsed_min = cls._validate_score(min_score, "min_score") if min_score is not _UNSET else _UNSET
+        parsed_max = cls._validate_score(max_score, "max_score") if max_score is not _UNSET else _UNSET
+        parsed_remark = cls._validate_remark(remark) if remark is not _UNSET else _UNSET
+        parsed_order = (
+            cls._validate_display_order(display_order) if display_order is not _UNSET else _UNSET
         )
 
-        if eff_min > eff_max:
-            raise ValueError(f"min_score ({eff_min}) cannot be greater than max_score ({eff_max}).")
-
-        if display_order is not _UNSET:
-            current_count = ResultGradingBand.query.filter_by(school_id=band.school_id).count()
-            if eff_display_order < 1 or eff_display_order > current_count:
-                raise ValueError(
-                    f"display_order must be between 1 and {current_count} (received {eff_display_order})."
-                )
-
-        # Check duplicate grade within school excluding this band
-        if grade is not _UNSET:
-            duplicate_grade = ResultGradingBand.query.filter(
-                ResultGradingBand.school_id == band.school_id,
-                ResultGradingBand.id != band.id,
-                func.lower(ResultGradingBand.grade) == eff_grade.lower(),
-            ).first()
-            if duplicate_grade:
-                raise ValueError(f"A grading band with grade '{eff_grade}' already exists for this school.")
-
-        # Check range overlap against other bands in this school
-        if min_score is not _UNSET or max_score is not _UNSET:
-            overlapping_band = ResultGradingBand.query.filter(
-                ResultGradingBand.school_id == band.school_id,
-                ResultGradingBand.id != band.id,
-                ResultGradingBand.min_score <= eff_max,
-                eff_min <= ResultGradingBand.max_score,
-            ).first()
-            if overlapping_band:
-                raise ValueError(
-                    f"Score range {eff_min}–{eff_max} overlaps with existing grade '{overlapping_band.grade}' "
-                    f"({overlapping_band.min_score}–{overlapping_band.max_score})."
-                )
-
         try:
-            if grade is not _UNSET:
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            band = (
+                ResultGradingBand.query.filter_by(id=band_id, school_id=school_id)
+                .populate_existing()
+                .first()
+            )
+            if not band:
+                raise ValueError(f"Grading band with ID {band_id} not found.")
+
+            eff_grade = parsed_grade if parsed_grade is not _UNSET else band.grade
+            eff_min = parsed_min if parsed_min is not _UNSET else band.min_score
+            eff_max = parsed_max if parsed_max is not _UNSET else band.max_score
+            eff_remark = parsed_remark if parsed_remark is not _UNSET else band.remark
+            eff_display_order = parsed_order if parsed_order is not _UNSET else band.display_order
+
+            if eff_min > eff_max:
+                raise ValueError(f"min_score ({eff_min}) cannot be greater than max_score ({eff_max}).")
+
+            if parsed_order is not _UNSET:
+                current_count = ResultGradingBand.query.filter_by(school_id=school_id).count()
+                if eff_display_order < 1 or eff_display_order > current_count:
+                    raise ValueError(
+                        f"display_order must be between 1 and {current_count} (received {eff_display_order})."
+                    )
+
+            # Check duplicate grade within school excluding this band
+            if parsed_grade is not _UNSET:
+                duplicate_grade = (
+                    ResultGradingBand.query.filter(
+                        ResultGradingBand.school_id == school_id,
+                        ResultGradingBand.id != band.id,
+                        func.lower(ResultGradingBand.grade) == eff_grade.lower(),
+                    )
+                    .populate_existing()
+                    .first()
+                )
+                if duplicate_grade:
+                    raise ValueError(f"A grading band with grade '{eff_grade}' already exists for this school.")
+
+            # Check range overlap against other bands in this school
+            if parsed_min is not _UNSET or parsed_max is not _UNSET:
+                overlapping_band = (
+                    ResultGradingBand.query.filter(
+                        ResultGradingBand.school_id == school_id,
+                        ResultGradingBand.id != band.id,
+                        ResultGradingBand.min_score <= eff_max,
+                        eff_min <= ResultGradingBand.max_score,
+                    )
+                    .populate_existing()
+                    .first()
+                )
+                if overlapping_band:
+                    raise ValueError(
+                        f"Score range {eff_min}–{eff_max} overlaps with existing grade '{overlapping_band.grade}' "
+                        f"({overlapping_band.min_score}–{overlapping_band.max_score})."
+                    )
+
+            if parsed_grade is not _UNSET:
                 band.grade = eff_grade
-            if min_score is not _UNSET:
+            if parsed_min is not _UNSET:
                 band.min_score = eff_min
-            if max_score is not _UNSET:
+            if parsed_max is not _UNSET:
                 band.max_score = eff_max
-            if remark is not _UNSET:
+            if parsed_remark is not _UNSET:
                 band.remark = eff_remark
-            if display_order is not _UNSET and eff_display_order != band.display_order:
+            if parsed_order is not _UNSET and eff_display_order != band.display_order:
                 cls._reorder_display_orders_on_update(
-                    school_id=band.school_id,
+                    school_id=school_id,
                     band_id=band.id,
                     old_order=band.display_order,
                     new_order=eff_display_order,
@@ -739,8 +935,11 @@ class ResultConfigurationService:
         """
         Removes an individual grading band:
         - Verifies grading band exists and enforces manage_result_settings permission for the band's school
+        - Does not require a saved SchoolResultConfiguration
+        - Acquires exclusive school lock via ScoreEntryControlLockService and refreshes target band
+        - Prevents removing the only remaining grading band for the school
         - Deletes band and shifts subsequent bands downward by 1 to maintain contiguous 1..N order
-        - Commits once and returns True
+        - Commits once (or rolls back on failure) and returns True
         """
         if not calling_user:
             raise ValueError("Calling user is required.")
@@ -752,23 +951,26 @@ class ResultConfigurationService:
             raise ValueError(f"Grading band with ID {band_id} not found.")
 
         cls._require_permission(calling_user, band.school_id)
-
-        config = SchoolResultConfiguration.query.filter_by(school_id=band.school_id).first()
-        if not config:
-            raise ValueError(
-                f"Result configuration has not been initialized for school with ID {band.school_id}."
-            )
-
-        current_count = ResultGradingBand.query.filter_by(school_id=band.school_id).count()
-        if current_count <= 1:
-            raise ValueError(
-                "Cannot remove the only remaining grading band. A school result configuration must have at least one grading band."
-            )
-
-        deleted_order = band.display_order
         school_id = band.school_id
 
         try:
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            band = (
+                ResultGradingBand.query.filter_by(id=band_id, school_id=school_id)
+                .populate_existing()
+                .first()
+            )
+            if not band:
+                raise ValueError(f"Grading band with ID {band_id} not found.")
+
+            current_count = ResultGradingBand.query.filter_by(school_id=school_id).count()
+            if current_count <= 1:
+                raise ValueError(
+                    "Cannot remove the only remaining grading band. A school result configuration must have at least one grading band."
+                )
+
+            deleted_order = band.display_order
             db.session.delete(band)
             db.session.flush()
             cls._normalize_display_orders_after_delete(school_id, deleted_order)

@@ -55,6 +55,23 @@ def serialize_score_entry_suspension(suspension: ScoreEntrySuspension) -> dict:
     }
 
 
+def serialize_score_entry_suspension_summary(suspension: ScoreEntrySuspension) -> dict:
+    return {
+        "scope": suspension.scope,
+        "school_class_id": suspension.school_class_id,
+        "academic_term_id": suspension.academic_term_id,
+        "is_active": suspension.is_active,
+        "reason": suspension.reason,
+        "suspended_at": (
+            suspension.suspended_at.isoformat()
+            if hasattr(suspension.suspended_at, "isoformat")
+            else str(suspension.suspended_at)
+            if suspension.suspended_at
+            else None
+        ),
+    }
+
+
 # =============================================================================
 # Request Parsing Helpers
 # =============================================================================
@@ -296,22 +313,28 @@ def get_suspension_status():
             school_id=explicit_school_id,
             school_class_id=school_class_id,
             academic_term_id=academic_term_id,
+            include_auth_context=True,
+        )
+        serializer = (
+            serialize_score_entry_suspension
+            if status["can_manage"]
+            else serialize_score_entry_suspension_summary
         )
         return jsonify({
             "is_suspended": status["is_suspended"],
             "scope": status["scope"],
             "active_suspension": (
-                serialize_score_entry_suspension(status["active_suspension"])
+                serializer(status["active_suspension"])
                 if status["active_suspension"]
                 else None
             ),
             "global_suspension": (
-                serialize_score_entry_suspension(status["global_suspension"])
+                serializer(status["global_suspension"])
                 if status["global_suspension"]
                 else None
             ),
             "class_term_suspension": (
-                serialize_score_entry_suspension(status["class_term_suspension"])
+                serializer(status["class_term_suspension"])
                 if status["class_term_suspension"]
                 else None
             ),

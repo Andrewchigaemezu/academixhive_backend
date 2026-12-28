@@ -26,7 +26,6 @@ def serialize_student_subject_score(score: StudentSubjectScore) -> dict:
         "student_id": score.student_id,
         "class_subject_offering_id": score.class_subject_offering_id,
         "ca_score": score.ca_score,
-        "test_score": score.test_score,
         "exam_score": score.exam_score,
         "total": score.total,
         "entered_by": score.entered_by,
@@ -83,7 +82,6 @@ def create_student_subject_score():
         "student_id",
         "class_subject_offering_id",
         "ca_score",
-        "test_score",
         "exam_score",
     }
     disallowed_keys = [k for k in data if k not in allowed_fields]
@@ -94,7 +92,6 @@ def create_student_subject_score():
         "student_id",
         "class_subject_offering_id",
         "ca_score",
-        "test_score",
         "exam_score",
     ):
         if field not in data:
@@ -102,8 +99,6 @@ def create_student_subject_score():
 
     if data["ca_score"] is None:
         return jsonify({"error": "ca_score is required and cannot be null."}), 400
-    if data["test_score"] is None:
-        return jsonify({"error": "test_score is required and cannot be null."}), 400
     if data["exam_score"] is None:
         return jsonify({"error": "exam_score is required and cannot be null."}), 400
 
@@ -113,7 +108,6 @@ def create_student_subject_score():
             student_id=data["student_id"],
             class_subject_offering_id=data["class_subject_offering_id"],
             ca_score=data["ca_score"],
-            test_score=data["test_score"],
             exam_score=data["exam_score"],
         )
         return jsonify(serialize_student_subject_score(score)), 201
@@ -178,7 +172,7 @@ def update_student_subject_score(score_id: int):
     if data is None or not isinstance(data, dict):
         return jsonify({"error": "Request body must be a valid JSON object."}), 400
 
-    allowed_fields = {"ca_score", "test_score", "exam_score"}
+    allowed_fields = {"ca_score", "exam_score"}
     disallowed_keys = [k for k in data if k not in allowed_fields]
     if disallowed_keys:
         return (
@@ -186,12 +180,12 @@ def update_student_subject_score(score_id: int):
             400,
         )
 
-    if "ca_score" not in data and "test_score" not in data and "exam_score" not in data:
+    if "ca_score" not in data and "exam_score" not in data:
         return (
             jsonify(
                 {
                     "error": (
-                        "At least one field (ca_score, test_score, or exam_score) must be provided for update."
+                        "At least one field (ca_score or exam_score) must be provided for update."
                     )
                 }
             ),
@@ -200,16 +194,12 @@ def update_student_subject_score(score_id: int):
 
     if "ca_score" in data and data["ca_score"] is None:
         return jsonify({"error": "ca_score cannot be null."}), 400
-    if "test_score" in data and data["test_score"] is None:
-        return jsonify({"error": "test_score cannot be null."}), 400
     if "exam_score" in data and data["exam_score"] is None:
         return jsonify({"error": "exam_score cannot be null."}), 400
 
     update_kwargs = {}
     if "ca_score" in data:
         update_kwargs["ca_score"] = data["ca_score"]
-    if "test_score" in data:
-        update_kwargs["test_score"] = data["test_score"]
     if "exam_score" in data:
         update_kwargs["exam_score"] = data["exam_score"]
 

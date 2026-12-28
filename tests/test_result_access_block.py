@@ -231,15 +231,13 @@ class TestResultAccessBlock(unittest.TestCase):
         # 8. Result Configuration & Grading Bands
         config_a = SchoolResultConfiguration(
             school_id=cls.school_a.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         config_b = SchoolResultConfiguration(
             school_id=cls.school_b.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add_all([config_a, config_b])
 
@@ -361,11 +359,11 @@ class TestResultAccessBlock(unittest.TestCase):
 
         # Raw scores for Students A1 and A2
         db.session.add_all([
-            StudentSubjectScore(student_id=cls.student_a1.id, class_subject_offering_id=cls.offering_math_a.id, ca_score=25, test_score=15, exam_score=45, entered_by=cls.user_principal_a.id),
-            StudentSubjectScore(student_id=cls.student_a1.id, class_subject_offering_id=cls.offering_eng_a.id, ca_score=20, test_score=15, exam_score=40, entered_by=cls.user_principal_a.id),
-            StudentSubjectScore(student_id=cls.student_a2.id, class_subject_offering_id=cls.offering_math_a.id, ca_score=20, test_score=10, exam_score=35, entered_by=cls.user_principal_a.id),
-            StudentSubjectScore(student_id=cls.student_a2.id, class_subject_offering_id=cls.offering_eng_a.id, ca_score=15, test_score=15, exam_score=40, entered_by=cls.user_principal_a.id),
-            StudentSubjectScore(student_id=cls.student_b1.id, class_subject_offering_id=cls.offering_math_b.id, ca_score=20, test_score=15, exam_score=40, entered_by=cls.user_principal_b.id),
+            StudentSubjectScore(student_id=cls.student_a1.id, class_subject_offering_id=cls.offering_math_a.id, ca_score=40, exam_score=45, entered_by=cls.user_principal_a.id),
+            StudentSubjectScore(student_id=cls.student_a1.id, class_subject_offering_id=cls.offering_eng_a.id, ca_score=35, exam_score=40, entered_by=cls.user_principal_a.id),
+            StudentSubjectScore(student_id=cls.student_a2.id, class_subject_offering_id=cls.offering_math_a.id, ca_score=30, exam_score=35, entered_by=cls.user_principal_a.id),
+            StudentSubjectScore(student_id=cls.student_a2.id, class_subject_offering_id=cls.offering_eng_a.id, ca_score=30, exam_score=40, entered_by=cls.user_principal_a.id),
+            StudentSubjectScore(student_id=cls.student_b1.id, class_subject_offering_id=cls.offering_math_b.id, ca_score=35, exam_score=40, entered_by=cls.user_principal_b.id),
         ])
         db.session.commit()
 
@@ -962,8 +960,8 @@ class TestResultAccessBlock(unittest.TestCase):
         )
         db.session.add(place_a3)
         db.session.add_all([
-            StudentSubjectScore(student_id=self.student_a3.id, class_subject_offering_id=self.offering_math_a.id, ca_score=20, test_score=15, exam_score=40, entered_by=self.user_principal_a.id),
-            StudentSubjectScore(student_id=self.student_a3.id, class_subject_offering_id=self.offering_eng_a.id, ca_score=20, test_score=15, exam_score=40, entered_by=self.user_principal_a.id),
+            StudentSubjectScore(student_id=self.student_a3.id, class_subject_offering_id=self.offering_math_a.id, ca_score=35, exam_score=40, entered_by=self.user_principal_a.id),
+            StudentSubjectScore(student_id=self.student_a3.id, class_subject_offering_id=self.offering_eng_a.id, ca_score=35, exam_score=40, entered_by=self.user_principal_a.id),
         ])
         db.session.commit()
 

@@ -23,9 +23,9 @@ from app.models.user_role import UserRole
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.result_configuration_service import ResultConfigurationService
 from app.models.score_entry_suspension import ScoreEntrySuspension
 from app.services.academic.score_entry_suspension_service import ScoreEntrySuspensionService
-from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 
 _UNSET = object()
 
@@ -46,27 +46,19 @@ class StudentSubjectScoreService:
         return value
 
     @classmethod
-    def _validate_ca_score(cls, score: Any) -> int:
+    def _validate_ca_score(cls, score: Any, max_ca: int = 40) -> int:
         if score is None or isinstance(score, bool) or not isinstance(score, int):
-            raise ValueError("ca_score must be an integer between 0 and 30.")
-        if score < 0 or score > 30:
-            raise ValueError("ca_score must be between 0 and 30.")
+            raise ValueError(f"ca_score must be an integer between 0 and {max_ca}.")
+        if score < 0 or score > max_ca:
+            raise ValueError(f"ca_score must be between 0 and {max_ca}.")
         return score
 
     @classmethod
-    def _validate_test_score(cls, score: Any) -> int:
+    def _validate_exam_score(cls, score: Any, max_exam: int = 60) -> int:
         if score is None or isinstance(score, bool) or not isinstance(score, int):
-            raise ValueError("test_score must be an integer between 0 and 20.")
-        if score < 0 or score > 20:
-            raise ValueError("test_score must be between 0 and 20.")
-        return score
-
-    @classmethod
-    def _validate_exam_score(cls, score: Any) -> int:
-        if score is None or isinstance(score, bool) or not isinstance(score, int):
-            raise ValueError("exam_score must be an integer between 0 and 50.")
-        if score < 0 or score > 50:
-            raise ValueError("exam_score must be between 0 and 50.")
+            raise ValueError(f"exam_score must be an integer between 0 and {max_exam}.")
+        if score < 0 or score > max_exam:
+            raise ValueError(f"exam_score must be between 0 and {max_exam}.")
         return score
 
     @classmethod
@@ -346,7 +338,6 @@ class StudentSubjectScoreService:
         student_id: int,
         class_subject_offering_id: int,
         ca_score: int,
-        test_score: int,
         exam_score: int,
     ) -> StudentSubjectScore:
         """
@@ -357,9 +348,9 @@ class StudentSubjectScoreService:
         - Verifies student's current StudentTermPlacement in the offering's term belongs to the offering's class and session
         - Verifies an active SubjectTeacherAssignment exists for the offering and matches the calling user
         - Rejects unauthorized users (e.g. ICT_ADMIN, PRINCIPAL, or unassigned teachers)
-        - Validates CA score (0–30), Test score (0–20), and Exam score (0–50); all three are strictly required; rejects booleans and None
+        - Resolves effective CA/Exam weights under School shared lock (default 40/60)
+        - Validates CA score (0..ca_weight) and Exam score (0..exam_weight), total <= 100
         - Rejects duplicate score creation for the same student and class subject offering
-        - Handles concurrent duplicate races safely via unique constraint uq_student_subject_score_student_offering
         - Sets entered_by to the calling user and updated_by to NULL
         - Commits once on success and rolls back on failure
         """
@@ -368,19 +359,20 @@ class StudentSubjectScoreService:
             offering, school_id = cls._validate_offering(class_subject_offering_id)
             cls._validate_teacher_and_assignment(user, offering, school_id)
 
-            ScoreEntryControlLockService.lock_school_shared(school_id)
             cls._check_computation_lock(
                 school_id=school_id,
                 school_class_id=offering.school_class_id,
                 academic_term_id=offering.academic_term_id,
             )
+            ca_weight, exam_weight = ResultConfigurationService.get_effective_weights(school_id)
 
             student = cls._validate_student_placement(student_id, offering, school_id)
             cls._check_suspension(school_id, offering.school_class_id, offering.academic_term_id)
 
-            validated_ca = cls._validate_ca_score(ca_score)
-            validated_test = cls._validate_test_score(test_score)
-            validated_exam = cls._validate_exam_score(exam_score)
+            validated_ca = cls._validate_ca_score(ca_score, ca_weight)
+            validated_exam = cls._validate_exam_score(exam_score, exam_weight)
+            if validated_ca + validated_exam > 100:
+                raise ValueError("Combined CA and Exam score cannot exceed 100.")
 
             existing_score = StudentSubjectScore.query.filter_by(
                 student_id=student.id,
@@ -395,7 +387,6 @@ class StudentSubjectScoreService:
                 student_id=student.id,
                 class_subject_offering_id=offering.id,
                 ca_score=validated_ca,
-                test_score=validated_test,
                 exam_score=validated_exam,
                 entered_by=user.id,
                 updated_by=None,
@@ -410,10 +401,8 @@ class StudentSubjectScoreService:
                 class_subject_offering_id=offering.id,
                 action=StudentSubjectScoreAudit.ACTION_CREATE,
                 old_ca_score=None,
-                old_test_score=None,
                 old_exam_score=None,
                 new_ca_score=validated_ca,
-                new_test_score=validated_test,
                 new_exam_score=validated_exam,
                 changed_by=user.id,
                 source="SINGLE_ENTRY",
@@ -442,17 +431,14 @@ class StudentSubjectScoreService:
         calling_user: Union[User, int],
         score_id: int,
         ca_score: Any = _UNSET,
-        test_score: Any = _UNSET,
         exam_score: Any = _UNSET,
         **kwargs: Any,
     ) -> StudentSubjectScore:
         """
         Updates an existing student subject score:
         - Disallows changing student_id, class_subject_offering_id, or entered_by
-        - Requires at least one field (ca_score, test_score, or exam_score) to update
-        - Loads existing score record
-        - Revalidates that the calling user is still authorized (assigned active teacher with enter_scores permission)
-        - Validates new CA (0-30), Test (0-20), and Exam (0-50) ranges when supplied; no field may be set to NULL
+        - Requires at least one field (ca_score or exam_score) to update
+        - Validates updated values against effective school (ca_weight, exam_weight) under shared school lock
         - Sets updated_by to the authenticated user and updates updated_at
         - Commits once on success and rolls back on failure
         """
@@ -464,8 +450,8 @@ class StudentSubjectScoreService:
                 disallowed = ", ".join(sorted(kwargs.keys()))
                 raise ValueError(f"Fields not allowed to change: {disallowed}")
 
-            if ca_score is _UNSET and test_score is _UNSET and exam_score is _UNSET:
-                raise ValueError("At least one field (ca_score, test_score, or exam_score) must be provided for update.")
+            if ca_score is _UNSET and exam_score is _UNSET:
+                raise ValueError("At least one field (ca_score or exam_score) must be provided for update.")
 
             score = db.session.get(StudentSubjectScore, score_id)
             if not score:
@@ -475,12 +461,12 @@ class StudentSubjectScoreService:
             cls._validate_teacher_and_assignment(user, offering, school_id)
 
             # 1. Lock School (SHARE) -> SchoolClass (UPDATE) -> ResultComputationRun (UPDATE)
-            ScoreEntryControlLockService.lock_school_shared(school_id)
             cls._check_computation_lock(
                 school_id=school_id,
                 school_class_id=offering.school_class_id,
                 academic_term_id=offering.academic_term_id,
             )
+            ca_weight, exam_weight = ResultConfigurationService.get_effective_weights(school_id)
 
             # 2. Reload and lock the score row with row-level lock (FOR UPDATE) after class lock
             locked_score = (
@@ -495,7 +481,6 @@ class StudentSubjectScoreService:
             score = locked_score
 
             old_ca = score.ca_score
-            old_test = score.test_score
             old_exam = score.exam_score
 
             student = db.session.get(Student, score.student_id)
@@ -505,24 +490,28 @@ class StudentSubjectScoreService:
             cls._check_suspension(school_id, offering.school_class_id, offering.academic_term_id)
 
             if ca_score is not _UNSET:
-                score.ca_score = cls._validate_ca_score(ca_score)
-
-            if test_score is not _UNSET:
-                score.test_score = cls._validate_test_score(test_score)
+                new_ca = cls._validate_ca_score(ca_score, ca_weight)
+            else:
+                new_ca = old_ca
 
             if exam_score is not _UNSET:
-                score.exam_score = cls._validate_exam_score(exam_score)
+                new_exam = cls._validate_exam_score(exam_score, exam_weight)
+            else:
+                new_exam = old_exam
 
-            score.updated_by = user.id
-            score.updated_at = datetime.now(timezone.utc)
+            if new_ca + new_exam > 100:
+                raise ValueError("Combined CA and Exam score cannot exceed 100.")
 
             is_no_op = (
-                old_ca == score.ca_score
-                and old_test == score.test_score
-                and old_exam == score.exam_score
+                old_ca == new_ca
+                and old_exam == new_exam
             )
 
             if not is_no_op:
+                score.ca_score = new_ca
+                score.exam_score = new_exam
+                score.updated_by = user.id
+                score.updated_at = datetime.now(timezone.utc)
                 audit = StudentSubjectScoreAudit(
                     school_id=school_id,
                     student_subject_score_id=score.id,
@@ -530,11 +519,9 @@ class StudentSubjectScoreService:
                     class_subject_offering_id=offering.id,
                     action=StudentSubjectScoreAudit.ACTION_UPDATE,
                     old_ca_score=old_ca,
-                    old_test_score=old_test,
                     old_exam_score=old_exam,
-                    new_ca_score=score.ca_score,
-                    new_test_score=score.test_score,
-                    new_exam_score=score.exam_score,
+                    new_ca_score=new_ca,
+                    new_exam_score=new_exam,
                     changed_by=user.id,
                     source="SINGLE_ENTRY",
                 )
@@ -866,17 +853,17 @@ class StudentSubjectScoreService:
         - Validates class_subject_offering_id and offering components (subject, class, term, session)
         - Pre-validation before lock:
           - Validates payload structure: non-empty list of JSON objects (dicts)
-          - Validates allowed fields (student_id, ca_score, test_score, exam_score)
+          - Validates allowed fields (student_id, ca_score, exam_score)
           - Validates required fields are present and non-null
           - Rejects duplicate student IDs in the payload
           - Validates student ID format (positive integer)
-          - Validates CA (0-30), Test (0-20), and Exam (0-50) score ranges; booleans, None, and out-of-range values rejected
+          - Validates CA and Exam score types and non-negative integer constraints before lock; effective school caps validated after lock
         - Authoritative validation after lock:
           - Acquires row-level locks in canonical sequence:
-            1. School shared lock via ScoreEntryControlLockService.lock_school_shared()
-            2. SchoolClass exclusive lock through ResultComputationService.check_score_mutation_lock()
-            3. Active ResultComputationRun exclusive lock through the same helper
-            4. StudentSubjectScore row locks when required by the operation
+            1. School shared lock, SchoolClass exclusive lock, and active ResultComputationRun
+               exclusive lock in canonical order via ResultComputationService.check_score_mutation_lock()
+            2. Effective assessment weights resolved under lock via ResultConfigurationService
+            3. StudentSubjectScore row locks / refreshed reads when required by the operation
           - Student placement is NOT authoritative until revalidated under this lock
           - Revalidates current StudentTermPlacement (_validate_student_placement()) for EVERY submitted student under the lock
           - Checks score entry suspension under the lock
@@ -896,8 +883,17 @@ class StudentSubjectScoreService:
             if not isinstance(scores, list) or len(scores) == 0:
                 raise ValueError("scores must be a non-empty list.")
 
+            # Acquire School (SHARE) -> SchoolClass (UPDATE) -> ResultComputationRun (UPDATE) lock order first
+            # so effective assessment weights are resolved atomically alongside score checks
+            cls._check_computation_lock(
+                school_id=school_id,
+                school_class_id=offering.school_class_id,
+                academic_term_id=offering.academic_term_id,
+            )
+            ca_weight, exam_weight = ResultConfigurationService.get_effective_weights(school_id)
+
             # Pre-validate entire payload before performing any writes
-            allowed_keys = {"student_id", "ca_score", "test_score", "exam_score"}
+            allowed_keys = {"student_id", "ca_score", "exam_score"}
             seen_student_ids = set()
             validated_rows = []
 
@@ -909,7 +905,7 @@ class StudentSubjectScoreService:
                 if disallowed:
                     raise ValueError(f"Fields not allowed in score row at index {idx}: {', '.join(sorted(disallowed))}")
 
-                for field in ("student_id", "ca_score", "test_score", "exam_score"):
+                for field in ("student_id", "ca_score", "exam_score"):
                     if field not in row:
                         raise ValueError(f"{field} is required in score row at index {idx}.")
                     if row[field] is None:
@@ -920,24 +916,16 @@ class StudentSubjectScoreService:
                     raise ValueError(f"Duplicate student ID {student_id} in score sheet.")
                 seen_student_ids.add(student_id)
 
-                validated_ca = cls._validate_ca_score(row["ca_score"])
-                validated_test = cls._validate_test_score(row["test_score"])
-                validated_exam = cls._validate_exam_score(row["exam_score"])
+                validated_ca = cls._validate_ca_score(row["ca_score"], ca_weight)
+                validated_exam = cls._validate_exam_score(row["exam_score"], exam_weight)
+                if validated_ca + validated_exam > 100:
+                    raise ValueError(f"Combined CA and Exam score cannot exceed 100 in score row at index {idx}.")
 
                 validated_rows.append({
                     "student_id": student_id,
                     "ca_score": validated_ca,
-                    "test_score": validated_test,
                     "exam_score": validated_exam,
                 })
-
-            # Acquire school shared + class and computation run exclusive locks
-            ScoreEntryControlLockService.lock_school_shared(school_id)
-            cls._check_computation_lock(
-                school_id=school_id,
-                school_class_id=offering.school_class_id,
-                academic_term_id=offering.academic_term_id,
-            )
 
             # Revalidate ALL student placements under that lock
             for item in validated_rows:
@@ -951,13 +939,20 @@ class StudentSubjectScoreService:
             new_scores: List[StudentSubjectScore] = []
             audits: List[StudentSubjectScoreAudit] = []
 
-            # Query existing scores for this offering and the target students
+            # Lock and reload existing scores in deterministic ID order after parent locks
             existing_scores_map = {
                 score.student_id: score
-                for score in StudentSubjectScore.query.filter(
-                    StudentSubjectScore.class_subject_offering_id == offering.id,
-                    StudentSubjectScore.student_id.in_(list(seen_student_ids)),
-                ).all()
+                for score in (
+                    db.session.query(StudentSubjectScore)
+                    .filter(
+                        StudentSubjectScore.class_subject_offering_id == offering.id,
+                        StudentSubjectScore.student_id.in_(list(seen_student_ids)),
+                    )
+                    .order_by(StudentSubjectScore.id.asc())
+                    .populate_existing()
+                    .with_for_update()
+                    .all()
+                )
             }
 
             current_time = datetime.now(timezone.utc)
@@ -965,27 +960,24 @@ class StudentSubjectScoreService:
             for item in validated_rows:
                 s_id = item["student_id"]
                 if s_id in existing_scores_map:
-                    # Update existing score
+                    # Update existing score only when CA or Exam actually changes
                     score_rec = existing_scores_map[s_id]
 
                     old_ca_score = score_rec.ca_score
-                    old_test_score = score_rec.test_score
                     old_exam_score = score_rec.exam_score
-
-                    score_rec.ca_score = item["ca_score"]
-                    score_rec.test_score = item["test_score"]
-                    score_rec.exam_score = item["exam_score"]
-                    score_rec.updated_by = user.id
-                    score_rec.updated_at = current_time
-                    saved_scores.append(score_rec)
+                    new_ca_score = item["ca_score"]
+                    new_exam_score = item["exam_score"]
 
                     is_no_op = (
-                        old_ca_score == score_rec.ca_score
-                        and old_test_score == score_rec.test_score
-                        and old_exam_score == score_rec.exam_score
+                        old_ca_score == new_ca_score
+                        and old_exam_score == new_exam_score
                     )
 
                     if not is_no_op:
+                        score_rec.ca_score = new_ca_score
+                        score_rec.exam_score = new_exam_score
+                        score_rec.updated_by = user.id
+                        score_rec.updated_at = current_time
                         audits.append(
                             StudentSubjectScoreAudit(
                                 school_id=school_id,
@@ -994,22 +986,21 @@ class StudentSubjectScoreService:
                                 class_subject_offering_id=offering.id,
                                 action=StudentSubjectScoreAudit.ACTION_UPDATE,
                                 old_ca_score=old_ca_score,
-                                old_test_score=old_test_score,
                                 old_exam_score=old_exam_score,
-                                new_ca_score=score_rec.ca_score,
-                                new_test_score=score_rec.test_score,
-                                new_exam_score=score_rec.exam_score,
+                                new_ca_score=new_ca_score,
+                                new_exam_score=new_exam_score,
                                 changed_by=user.id,
                                 source="BULK_SHEET",
                             )
                         )
+
+                    saved_scores.append(score_rec)
                 else:
                     # Create new score
                     new_score = StudentSubjectScore(
                         student_id=s_id,
                         class_subject_offering_id=offering.id,
                         ca_score=item["ca_score"],
-                        test_score=item["test_score"],
                         exam_score=item["exam_score"],
                         entered_by=user.id,
                         updated_by=None,
@@ -1029,10 +1020,8 @@ class StudentSubjectScoreService:
                         class_subject_offering_id=offering.id,
                         action=StudentSubjectScoreAudit.ACTION_CREATE,
                         old_ca_score=None,
-                        old_test_score=None,
                         old_exam_score=None,
                         new_ca_score=new_score.ca_score,
-                        new_test_score=new_score.test_score,
                         new_exam_score=new_score.exam_score,
                         changed_by=user.id,
                         source="BULK_SHEET",
@@ -1063,13 +1052,29 @@ class StudentSubjectScoreService:
     # -------------------------------------------------------------------------
 
     @classmethod
-    def compute_total(cls, ca_score: Any, test_score: Any, exam_score: Any) -> int:
+    def compute_total(
+        cls,
+        ca_score: Any,
+        exam_score: Any,
+        ca_weight: int = 40,
+        exam_weight: int = 60,
+    ) -> int:
         """
-        Validates ca_score (0-30), test_score (0-20), and exam_score (0-50) and returns their sum.
-        All three components are strictly required. None or invalid values raise ValueError.
-        Does not calculate grade or any result metrics.
+        Validates assessment weights (integers 1..99 summing to 100), validates
+        ca_score (0..ca_weight) and exam_score (0..exam_weight), and returns their sum.
         """
-        valid_ca = cls._validate_ca_score(ca_score)
-        valid_test = cls._validate_test_score(test_score)
-        valid_exam = cls._validate_exam_score(exam_score)
-        return valid_ca + valid_test + valid_exam
+        valid_ca_weight = ResultConfigurationService._validate_weight_value(
+            ca_weight, "ca_weight"
+        )
+        valid_exam_weight = ResultConfigurationService._validate_weight_value(
+            exam_weight, "exam_weight"
+        )
+        if valid_ca_weight + valid_exam_weight != 100:
+            raise ValueError(
+                f"ca_weight and exam_weight must add up to 100 "
+                f"(received {valid_ca_weight} + {valid_exam_weight} = {valid_ca_weight + valid_exam_weight})."
+            )
+
+        valid_ca = cls._validate_ca_score(ca_score, valid_ca_weight)
+        valid_exam = cls._validate_exam_score(exam_score, valid_exam_weight)
+        return valid_ca + valid_exam

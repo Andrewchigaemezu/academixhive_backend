@@ -20,6 +20,7 @@ from app.models.result_grading_band import ResultGradingBand
 from app.models.student_subject_score import StudentSubjectScore
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.student_term_result import StudentTermResult
 from app.models.student_subject_result import StudentSubjectResult
 from app.models.score_entry_suspension import ScoreEntrySuspension

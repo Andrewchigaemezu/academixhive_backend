@@ -26,12 +26,14 @@ class ScoreEntryControlLockService:
         """
         Loads the School row and acquires a row-level shared lock (SELECT ... FOR SHARE)
         to coordinate concurrency between class-scoped operations and global operations.
+        Refreshes any existing School ORM instance in the session identity map.
         Raises ValueError if school does not exist.
         """
         cls._validate_positive_int(school_id, "school ID")
         school = (
             db.session.query(School)
             .filter(School.id == school_id)
+            .populate_existing()
             .with_for_update(read=True)
             .first()
         )
@@ -43,13 +45,15 @@ class ScoreEntryControlLockService:
     def lock_school_exclusive(cls, school_id: int) -> School:
         """
         Loads the School row and acquires a row-level exclusive lock (SELECT ... FOR UPDATE)
-        for school-wide global suspension operations.
+        for school-wide global suspension and configuration operations.
+        Refreshes any existing School ORM instance in the session identity map.
         Raises ValueError if school does not exist.
         """
         cls._validate_positive_int(school_id, "school ID")
         school = (
             db.session.query(School)
             .filter(School.id == school_id)
+            .populate_existing()
             .with_for_update()
             .first()
         )
@@ -60,20 +64,23 @@ class ScoreEntryControlLockService:
     @classmethod
     def lock_school_and_class(cls, school_id: int, school_class_id: int) -> SchoolClass:
         """
-        Acquires row-level locks in canonical order:
+        Validates both IDs before acquiring locks, then acquires row-level locks in canonical order:
         1. School -> FOR SHARE
         2. SchoolClass -> FOR UPDATE
-        Validates existence and verifies school ownership.
-        Returns the locked SchoolClass.
+        Refreshes existing ORM instances in the session identity map and verifies school ownership.
+        Returns the refreshed, locked SchoolClass.
         """
+        cls._validate_positive_int(school_id, "school ID")
+        cls._validate_positive_int(school_class_id, "school class ID")
+
         # 1. School shared lock first
         cls.lock_school_shared(school_id)
 
         # 2. SchoolClass exclusive lock second
-        cls._validate_positive_int(school_class_id, "school class ID")
         school_class = (
             db.session.query(SchoolClass)
             .filter(SchoolClass.id == school_class_id)
+            .populate_existing()
             .with_for_update()
             .first()
         )

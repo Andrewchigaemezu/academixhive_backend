@@ -219,9 +219,8 @@ class TestStudentLifecycle(unittest.TestCase):
         # Result Configuration and Grading Bands for School A
         cls.config_a = SchoolResultConfiguration(
             school_id=cls.school_a.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add(cls.config_a)
         db.session.add_all([
@@ -582,7 +581,6 @@ class TestStudentLifecycle(unittest.TestCase):
                     student_id=self.student_3.id,
                     class_subject_offering_id=self.offering_math.id,
                     ca_score=20,
-                    test_score=15,
                     exam_score=40,
                 )
             self.assertIn("inactive student", str(ctx.exception).lower())
@@ -595,7 +593,6 @@ class TestStudentLifecycle(unittest.TestCase):
                     scores=[{
                         "student_id": self.student_3.id,
                         "ca_score": 20,
-                        "test_score": 15,
                         "exam_score": 40,
                     }],
                 )
@@ -625,8 +622,8 @@ class TestStudentLifecycle(unittest.TestCase):
             calling_user=self.user_teacher_a,
             class_subject_offering_id=self.offering_math.id,
             scores=[
-                {"student_id": self.student_1.id, "ca_score": 25, "test_score": 15, "exam_score": 45},
-                {"student_id": self.student_2.id, "ca_score": 20, "test_score": 10, "exam_score": 35},
+                {"student_id": self.student_1.id, "ca_score": 40, "exam_score": 45},
+                {"student_id": self.student_2.id, "ca_score": 30, "exam_score": 35},
             ],
         )
 

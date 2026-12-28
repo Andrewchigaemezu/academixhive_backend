@@ -19,6 +19,7 @@ from app.models.user_role import UserRole
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.result_configuration_service import ResultConfigurationService
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,20 @@ class MasterSheetService:
                     )
 
                 for sr in subj_list:
+                    if (
+                        not cls._is_valid_numeric_score(sr.ca_weight)
+                        or not cls._is_valid_numeric_score(sr.exam_weight)
+                        or sr.ca_weight < 1
+                        or sr.ca_weight > 99
+                        or sr.exam_weight < 1
+                        or sr.exam_weight > 99
+                        or (sr.ca_weight + sr.exam_weight) != 100
+                    ):
+                        raise ValueError(
+                            f"Inconsistent computation data: Subject result for Student ID {tr.student_id}, "
+                            f"Offering ID {sr.class_subject_offering_id} has invalid assessment weights "
+                            f"(CA weight={sr.ca_weight}, Exam weight={sr.exam_weight})."
+                        )
                     if not sr.is_score_missing:
                         if (
                             not cls._is_valid_numeric_score(sr.total_score)
@@ -362,20 +377,36 @@ class MasterSheetService:
                             or sr.total_score > 100
                             or not cls._is_valid_numeric_score(sr.ca_score)
                             or sr.ca_score < 0
-                            or sr.ca_score > 30
-                            or not cls._is_valid_numeric_score(sr.test_score)
-                            or sr.test_score < 0
-                            or sr.test_score > 20
+                            or sr.ca_score > sr.ca_weight
                             or not cls._is_valid_numeric_score(sr.exam_score)
                             or sr.exam_score < 0
-                            or sr.exam_score > 50
-                            or sr.total_score != (sr.ca_score + sr.test_score + sr.exam_score)
+                            or sr.exam_score > sr.exam_weight
+                            or sr.total_score != (sr.ca_score + sr.exam_score)
                         ):
                             raise ValueError(
                                 f"Inconsistent computation data: Non-missing subject result for Student ID {tr.student_id}, "
                                 f"Offering ID {sr.class_subject_offering_id} has invalid score values "
-                                f"(CA={sr.ca_score}, Test={sr.test_score}, Exam={sr.exam_score}, Total={sr.total_score})."
+                                f"(CA={sr.ca_score}/{sr.ca_weight}, Exam={sr.exam_score}/{sr.exam_weight}, Total={sr.total_score})."
                             )
+
+            distinct_weight_pairs = {
+                (sr.ca_weight, sr.exam_weight)
+                for _tr, subj_list in results_data
+                for sr in subj_list
+            }
+            if len(distinct_weight_pairs) > 1:
+                sorted_pairs = sorted(distinct_weight_pairs)
+                raise ValueError(
+                    f"Inconsistent computation data: Run ID {run.id} contains multiple CA/Exam "
+                    f"assessment weight pairs: {sorted_pairs}."
+                )
+
+            if len(distinct_weight_pairs) == 1:
+                run_ca_weight, run_exam_weight = next(iter(distinct_weight_pairs))
+            else:
+                run_ca_weight, run_exam_weight = ResultConfigurationService.get_effective_weights(
+                    target_school.id
+                )
 
             # Subject-level statistics derived only from non-missing scores
             subject_scores_map: Dict[int, List[Union[int, float, Decimal]]] = {}
@@ -438,9 +469,10 @@ class MasterSheetService:
                             "subject_name": off.subject.name if off.subject else "",
                             "subject_code": off.subject.code if off.subject else None,
                             "ca_score": None,
-                            "test_score": None,
                             "exam_score": None,
                             "total_score": None,
+                            "ca_weight": sr.ca_weight if sr is not None else run_ca_weight,
+                            "exam_weight": sr.exam_weight if sr is not None else run_exam_weight,
                             "grade": None,
                             "remark": None,
                             "is_score_missing": True,
@@ -452,9 +484,10 @@ class MasterSheetService:
                             "subject_name": off.subject.name if off.subject else "",
                             "subject_code": off.subject.code if off.subject else None,
                             "ca_score": cls._format_score(sr.ca_score),
-                            "test_score": cls._format_score(sr.test_score),
                             "exam_score": cls._format_score(sr.exam_score),
                             "total_score": cls._format_score(sr.total_score),
+                            "ca_weight": sr.ca_weight,
+                            "exam_weight": sr.exam_weight,
                             "grade": sr.grade,
                             "remark": sr.remark,
                             "is_score_missing": False,
@@ -511,6 +544,8 @@ class MasterSheetService:
                     "is_active": run.is_active,
                     "divisor": run.divisor,
                     "student_count": run.student_count,
+                    "ca_weight": run_ca_weight,
+                    "exam_weight": run_exam_weight,
                     "computed_by": run.computed_by,
                     "created_at": (
                         run.created_at.isoformat()

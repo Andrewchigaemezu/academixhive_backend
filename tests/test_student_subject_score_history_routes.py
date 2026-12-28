@@ -434,13 +434,12 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
     def _auth_header(self, token: str) -> dict:
         return {"Authorization": f"Bearer {token}"}
 
-    def _create_score_a(self, ca=20, test=15, exam=40) -> StudentSubjectScore:
+    def _create_score_a(self, ca=35, exam=40) -> StudentSubjectScore:
         return StudentSubjectScoreService.create_score(
             calling_user=self.user_teacher_a,
             student_id=self.student_a1.id,
             class_subject_offering_id=self.offering_math_a1.id,
             ca_score=ca,
-            test_score=test,
             exam_score=exam,
         )
 
@@ -550,8 +549,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         score = StudentSubjectScore(
             student_id=self.student_a1.id,
             class_subject_offering_id=self.offering_math_a1.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=40,
             entered_by=self.user_teacher_a.id,
         )
@@ -574,13 +572,12 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_13_create_and_update_score_generates_full_audit_history(self):
         """Creating and updating score produces CREATE and UPDATE audit records in chronological order."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
         updated_score = StudentSubjectScoreService.update_score(
             calling_user=self.user_teacher_a,
             score_id=score.id,
-            ca_score=25,
-            test_score=18,
-            exam_score=45,
+            ca_score=38,
+            exam_score=50,
         )
 
         res = self.client.get(
@@ -598,10 +595,8 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         create_audit = data["history"][0]
         self.assertEqual(create_audit["action"], "CREATE")
         self.assertIsNone(create_audit["old_ca_score"])
-        self.assertIsNone(create_audit["old_test_score"])
         self.assertIsNone(create_audit["old_exam_score"])
-        self.assertEqual(create_audit["new_ca_score"], 20)
-        self.assertEqual(create_audit["new_test_score"], 15)
+        self.assertEqual(create_audit["new_ca_score"], 35)
         self.assertEqual(create_audit["new_exam_score"], 40)
         self.assertEqual(create_audit["changed_by"], self.user_teacher_a.id)
         self.assertEqual(create_audit["source"], "SINGLE_ENTRY")
@@ -610,12 +605,10 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         # 2nd record: UPDATE
         update_audit = data["history"][1]
         self.assertEqual(update_audit["action"], "UPDATE")
-        self.assertEqual(update_audit["old_ca_score"], 20)
-        self.assertEqual(update_audit["old_test_score"], 15)
+        self.assertEqual(update_audit["old_ca_score"], 35)
         self.assertEqual(update_audit["old_exam_score"], 40)
-        self.assertEqual(update_audit["new_ca_score"], 25)
-        self.assertEqual(update_audit["new_test_score"], 18)
-        self.assertEqual(update_audit["new_exam_score"], 45)
+        self.assertEqual(update_audit["new_ca_score"], 38)
+        self.assertEqual(update_audit["new_exam_score"], 50)
         self.assertEqual(update_audit["changed_by"], self.user_teacher_a.id)
         self.assertEqual(update_audit["source"], "SINGLE_ENTRY")
         self.assertIsNotNone(update_audit["changed_at"])
@@ -629,7 +622,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_14_noop_update_creates_no_additional_audit_record(self):
         """Updating a score with identical values succeeds but produces 0 additional audit records."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         # First verify 1 record (CREATE)
         res1 = self.client.get(
@@ -643,8 +636,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         StudentSubjectScoreService.update_score(
             calling_user=self.user_teacher_a,
             score_id=score.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=40,
         )
 
@@ -662,7 +654,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_15_single_vs_bulk_source_recorded_correctly(self):
         """Single entry and bulk sheet sources are accurately recorded and exposed."""
-        score = self._create_score_a(ca=18, test=14, exam=38)
+        score = self._create_score_a(ca=32, exam=38)
 
         # Mutate via bulk save
         StudentSubjectScoreService.bulk_save_scores(
@@ -670,8 +662,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
             class_subject_offering_id=self.offering_math_a1.id,
             scores=[{
                 "student_id": self.student_a1.id,
-                "ca_score": 22,
-                "test_score": 16,
+                "ca_score": 38,
                 "exam_score": 42,
             }],
         )
@@ -692,7 +683,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_16_principal_can_view_school_score_history(self):
         """Principal has school-wide access to view score history in their school."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -709,7 +700,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_17_ict_admin_can_view_school_score_history(self):
         """ICT Admin has school-wide access to view score history in their school."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -726,7 +717,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_18_assigned_teacher_can_view_score_history(self):
         """Teacher with active SubjectTeacherAssignment for offering can view score history."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -741,7 +732,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_19_unassigned_teacher_forbidden_returns_403(self):
         """Teacher without active assignment for the specific subject offering is forbidden (403)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         # user_other_teacher_a teaches English, not Math
         res = self.client.get(
@@ -760,7 +751,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_20_form_teacher_without_subject_assignment_returns_403(self):
         """Form teacher without SubjectTeacherAssignment cannot access score history (403)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         # user_form_teacher_a is Form Teacher of Class 1A, but not Subject Teacher of Math
         res = self.client.get(
@@ -779,7 +770,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_21_super_admin_with_school_id_returns_200(self):
         """SUPER_ADMIN with explicit target school_id can view score history."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}?school_id={self.school_a.id}",
@@ -790,7 +781,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_22_super_admin_without_school_id_returns_400(self):
         """SUPER_ADMIN without explicit school_id returns 400."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -804,7 +795,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_23_super_admin_with_wrong_school_id_returns_400(self):
         """SUPER_ADMIN with different school_id returns 400 not found (privacy preserving)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}?school_id={self.school_b.id}",
@@ -822,7 +813,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_24_principal_school_b_cannot_access_school_a_score_history(self):
         """Principal from School B cannot access School A score history (403)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -836,7 +827,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_25_ict_admin_school_b_cannot_access_school_a_score_history(self):
         """ICT Admin from School B cannot access School A score history (403)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -850,7 +841,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_26_teacher_school_b_cannot_access_school_a_score_history(self):
         """Teacher from School B cannot access School A score history (403)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -868,7 +859,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_27_tenant_user_with_own_school_id_succeeds(self):
         """Tenant user providing their own school_id succeeds (200)."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}?school_id={self.school_a.id}",
@@ -878,7 +869,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_28_tenant_user_with_different_school_id_returns_403(self):
         """Tenant user providing a different school_id is rejected with 403."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}?school_id={self.school_b.id}",
@@ -896,7 +887,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_29_audit_item_contains_all_approved_fields(self):
         """Serialized audit object contains exactly the approved schema fields."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -913,10 +904,8 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
             "class_subject_offering_id",
             "action",
             "old_ca_score",
-            "old_test_score",
             "old_exam_score",
             "new_ca_score",
-            "new_test_score",
             "new_exam_score",
             "changed_by",
             "changed_by_name",
@@ -934,19 +923,17 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_30_history_ordered_chronologically(self):
         """Multiple score mutations return audit history strictly in chronological order."""
-        score = self._create_score_a(ca=10, test=10, exam=20)
+        score = self._create_score_a(ca=20, exam=20)
         StudentSubjectScoreService.update_score(
             calling_user=self.user_teacher_a,
             score_id=score.id,
-            ca_score=15,
-            test_score=12,
+            ca_score=27,
             exam_score=25,
         )
         StudentSubjectScoreService.update_score(
             calling_user=self.user_teacher_a,
             score_id=score.id,
-            ca_score=20,
-            test_score=15,
+            ca_score=35,
             exam_score=35,
         )
 
@@ -969,7 +956,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_31_score_and_audit_persisted_atomically(self):
         """Successful score mutations and audit records are persisted together in the database."""
-        score = self._create_score_a(ca=20, test=15, exam=40)
+        score = self._create_score_a(ca=35, exam=40)
 
         persisted_score = db.session.get(StudentSubjectScore, score.id)
         self.assertIsNotNone(persisted_score)
@@ -988,7 +975,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_32_audit_item_includes_actor_full_name_and_numeric_id(self):
         """History records contain the actor's full name in changed_by_name alongside changed_by numeric ID."""
-        score = self._create_score_a(ca=18, test=14, exam=38)
+        score = self._create_score_a(ca=32, exam=38)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -1005,7 +992,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_33_initial_score_entry_action_is_create(self):
         """Initial score creation serializes action as CREATE rather than INSERT."""
-        score = self._create_score_a(ca=25, test=18, exam=42)
+        score = self._create_score_a(ca=40, exam=42)
 
         res = self.client.get(
             f"/api/student-subject-score-history/{score.id}",
@@ -1018,7 +1005,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
 
     def test_34_deactivated_actor_historical_name_is_preserved(self):
         """A deactivated staff actor's historical name remains accessible and correctly attributed."""
-        score = self._create_score_a(ca=22, test=16, exam=44)
+        score = self._create_score_a(ca=38, exam=44)
 
         # Deactivate teacher
         teacher = db.session.get(User, self.user_teacher_a.id)
@@ -1046,7 +1033,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         """When an audit record has no resolvable user relationship, serializer outputs fallback 'Unknown Staff'."""
         from app.routes.student_subject_score_history_routes import _serialize_audit
 
-        score = self._create_score_a(ca=15, test=10, exam=30)
+        score = self._create_score_a(ca=25, exam=30)
         audit = StudentSubjectScoreAudit.query.filter_by(student_subject_score_id=score.id).first()
 
         # Mock audit object without changed_by_user relationship
@@ -1058,10 +1045,8 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
             class_subject_offering_id = 1
             action = "CREATE"
             old_ca_score = None
-            old_test_score = None
             old_exam_score = None
-            new_ca_score = 15
-            new_test_score = 10
+            new_ca_score = 25
             new_exam_score = 30
             changed_by = 999999  # non-existent user ID
             changed_by_user = None
@@ -1076,13 +1061,12 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         """Querying score history with multiple records uses joinedload to avoid N+1 query loop."""
         from sqlalchemy import event
 
-        score = self._create_score_a(ca=10, test=10, exam=20)
+        score = self._create_score_a(ca=20, exam=20)
         for i in range(1, 4):
             StudentSubjectScoreService.update_score(
                 calling_user=self.user_teacher_a,
                 score_id=score.id,
-                ca_score=10 + i,
-                test_score=10 + i,
+                ca_score=20 + i,
                 exam_score=20 + i,
             )
 

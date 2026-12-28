@@ -8,6 +8,7 @@ from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
@@ -952,6 +953,78 @@ class SchoolService:
             else:
                 school_subject_result_ids = []
 
+            # 10b. ResultComputationRunGradingBand <-> Run, Source Grading Band
+            run_band_any_target = []
+            if school_run_ids:
+                run_band_any_target.append(
+                    ResultComputationRunGradingBand.computation_run_id.in_(school_run_ids)
+                )
+            if school_grading_band_ids:
+                run_band_any_target.append(
+                    ResultComputationRunGradingBand.source_grading_band_id.in_(
+                        school_grading_band_ids
+                    )
+                )
+
+            if run_band_any_target:
+                if not school_run_ids:
+                    inconsistent_run_band = db.session.query(
+                        ResultComputationRunGradingBand
+                    ).filter(or_(*run_band_any_target)).first()
+                else:
+                    bad_source_cond = (
+                        ResultComputationRunGradingBand.source_grading_band_id.isnot(None)
+                        & ~ResultComputationRunGradingBand.source_grading_band_id.in_(
+                            school_grading_band_ids
+                        )
+                    ) if school_grading_band_ids else (
+                        ResultComputationRunGradingBand.source_grading_band_id.isnot(None)
+                    )
+
+                    inconsistent_run_band = db.session.query(
+                        ResultComputationRunGradingBand
+                    ).filter(
+                        or_(*run_band_any_target),
+                        or_(
+                            ResultComputationRunGradingBand.computation_run_id.is_(None),
+                            ~ResultComputationRunGradingBand.computation_run_id.in_(
+                                school_run_ids
+                            ),
+                            bad_source_cond,
+                        ),
+                    ).first()
+
+                if inconsistent_run_band:
+                    raise ValueError(
+                        f"Data integrity error: ResultComputationRunGradingBand "
+                        f"(ID {inconsistent_run_band.id}) has mismatched cross-school references."
+                    )
+
+            if school_run_ids:
+                source_cond = (
+                    (
+                        ResultComputationRunGradingBand.source_grading_band_id.is_(None)
+                        | ResultComputationRunGradingBand.source_grading_band_id.in_(
+                            school_grading_band_ids
+                        )
+                    )
+                    if school_grading_band_ids
+                    else ResultComputationRunGradingBand.source_grading_band_id.is_(None)
+                )
+                school_run_grading_band_ids = [
+                    rbg_id
+                    for (rbg_id,) in db.session.query(ResultComputationRunGradingBand.id)
+                    .filter(
+                        ResultComputationRunGradingBand.computation_run_id.in_(
+                            school_run_ids
+                        ),
+                        source_cond,
+                    )
+                    .all()
+                ]
+            else:
+                school_run_grading_band_ids = []
+
             # 11. ScratchCard <-> Student, Session, Term, User
             card_any_target = [ScratchCard.school_id == target_school_id]
             if school_student_ids:
@@ -1348,7 +1421,7 @@ class SchoolService:
             # STEP D: Delete in strict reverse dependency order
             # (Strictly target-owned validated IDs from Step B)
             # -------------------------------------------------------------
-            # Level 1: Results
+            # Level 1: Results & Run Grading Scale Snapshots
             if school_subject_result_ids:
                 db.session.query(StudentSubjectResult).filter(
                     StudentSubjectResult.id.in_(school_subject_result_ids)
@@ -1357,6 +1430,11 @@ class SchoolService:
             if school_term_result_ids:
                 db.session.query(StudentTermResult).filter(
                     StudentTermResult.id.in_(school_term_result_ids)
+                ).delete(synchronize_session=False)
+
+            if school_run_grading_band_ids:
+                db.session.query(ResultComputationRunGradingBand).filter(
+                    ResultComputationRunGradingBand.id.in_(school_run_grading_band_ids)
                 ).delete(synchronize_session=False)
 
             # Level 2: Score Audits & Raw Scores

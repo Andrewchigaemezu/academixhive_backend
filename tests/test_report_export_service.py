@@ -77,9 +77,8 @@ class TestReportExportService(unittest.TestCase):
                     "subject_results": [
                         {
                             "subject_id": 101,
-                            "ca_score": 25.0,
-                            "test_score": 18.0,
-                            "exam_score": 45.0,
+                            "ca_score": 38.0,
+                            "exam_score": 50.0,
                             "total_score": 88.0,
                             "grade": "A1",
                             "remark": "EXCELLENT",
@@ -87,8 +86,7 @@ class TestReportExportService(unittest.TestCase):
                         },
                         {
                             "subject_id": 102,
-                            "ca_score": 20.5,
-                            "test_score": 14.0,
+                            "ca_score": 34.5,
                             "exam_score": 40.0,
                             "total_score": 74.5,
                             "grade": "B2",
@@ -110,7 +108,6 @@ class TestReportExportService(unittest.TestCase):
                         {
                             "subject_id": 101,
                             "ca_score": 0.0,
-                            "test_score": 0.0,
                             "exam_score": 0.0,
                             "total_score": 0.0,
                             "grade": "F9",
@@ -120,7 +117,6 @@ class TestReportExportService(unittest.TestCase):
                         {
                             "subject_id": 102,
                             "ca_score": None,
-                            "test_score": None,
                             "exam_score": None,
                             "total_score": None,
                             "grade": None,
@@ -142,7 +138,6 @@ class TestReportExportService(unittest.TestCase):
                         {
                             "subject_id": 101,
                             "ca_score": None,
-                            "test_score": None,
                             "exam_score": None,
                             "total_score": None,
                             "grade": "=1+1",
@@ -151,8 +146,7 @@ class TestReportExportService(unittest.TestCase):
                         },
                         {
                             "subject_id": 102,
-                            "ca_score": 15.0,
-                            "test_score": 10.0,
+                            "ca_score": 25.0,
                             "exam_score": 30.0,
                             "total_score": 55.0,
                             "grade": "C4",
@@ -276,40 +270,34 @@ class TestReportExportService(unittest.TestCase):
         # Synthetic Broadsheet Report Data (Full)
         self.broadsheet_full_sample = copy.deepcopy(self.broadsheet_summary_sample)
         self.broadsheet_full_sample["detail_level"] = "full"
-        # In full detail, each scores entry includes ca_score, test_score, exam_score, total_score, grade, remark
+        # In full detail, each scores entry includes ca_score, exam_score, total_score, grade, remark
         self.broadsheet_full_sample["rows"][0]["scores"]["101"].update({
-            "ca_score": 25.0,
-            "test_score": 18.0,
-            "exam_score": 45.0,
+            "ca_score": 38.0,
+            "exam_score": 50.0,
             "remark": "EXCELLENT",
         })
         self.broadsheet_full_sample["rows"][0]["scores"]["102"].update({
-            "ca_score": 20.5,
-            "test_score": 14.0,
+            "ca_score": 34.5,
             "exam_score": 40.0,
             "remark": "VERY GOOD",
         })
         self.broadsheet_full_sample["rows"][1]["scores"]["101"].update({
             "ca_score": 0.0,
-            "test_score": 0.0,
             "exam_score": 0.0,
             "remark": "FAIL",
         })
         self.broadsheet_full_sample["rows"][1]["scores"]["102"].update({
             "ca_score": None,
-            "test_score": None,
             "exam_score": None,
             "remark": None,
         })
         self.broadsheet_full_sample["rows"][2]["scores"]["101"].update({
             "ca_score": None,
-            "test_score": None,
             "exam_score": None,
             "remark": "@Malicious",
         })
         self.broadsheet_full_sample["rows"][2]["scores"]["102"].update({
-            "ca_score": 15.0,
-            "test_score": 10.0,
+            "ca_score": 25.0,
             "exam_score": 30.0,
             "remark": "CREDIT",
         })
@@ -375,8 +363,8 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(header[:4], ["S/N", "Registration Number", "Full Name", "Gender"])
 
         # Mathematics is order 1, English Language is order 2
-        mth_idx = header.index("Mathematics (MTH) CA")
-        eng_idx = header.index("English Language (ENG) CA")
+        mth_idx = header.index("Mathematics (MTH) CA (40)")
+        eng_idx = header.index("English Language (ENG) CA (40)")
         self.assertLess(mth_idx, eng_idx, "Mathematics must precede English Language")
 
         # Check summary suffix columns
@@ -406,11 +394,10 @@ class TestReportExportService(unittest.TestCase):
         rows = [r for r in reader if r and not r[0].startswith("#")]
         header = rows[0]
 
-        # Check that Mathematics has all 6 components
+        # Check that Mathematics has all 5 components
         expected_mth = [
-            "Mathematics (MTH) CA",
-            "Mathematics (MTH) Test",
-            "Mathematics (MTH) Exam",
+            "Mathematics (MTH) CA (40)",
+            "Mathematics (MTH) Exam (60)",
             "Mathematics (MTH) Total",
             "Mathematics (MTH) Grade",
             "Mathematics (MTH) Remark",
@@ -425,16 +412,15 @@ class TestReportExportService(unittest.TestCase):
         header_sum = r_sum[0]
         self.assertIn("Mathematics (MTH) Total", header_sum)
         self.assertIn("Mathematics (MTH) Grade", header_sum)
-        self.assertNotIn("Mathematics (MTH) CA", header_sum)
-        self.assertNotIn("Mathematics (MTH) Exam", header_sum)
+        self.assertNotIn("Mathematics (MTH) CA (40)", header_sum)
+        self.assertNotIn("Mathematics (MTH) Exam (60)", header_sum)
 
         # Full
         full_csv = ReportExportService.generate_broadsheet_csv(self.broadsheet_full_sample).decode("utf-8-sig")
         r_full = [r for r in csv.reader(io.StringIO(full_csv)) if r and not r[0].startswith("#")]
         header_full = r_full[0]
-        self.assertIn("Mathematics (MTH) CA", header_full)
-        self.assertIn("Mathematics (MTH) Test", header_full)
-        self.assertIn("Mathematics (MTH) Exam", header_full)
+        self.assertIn("Mathematics (MTH) CA (40)", header_full)
+        self.assertIn("Mathematics (MTH) Exam (60)", header_full)
         self.assertIn("Mathematics (MTH) Total", header_full)
         self.assertIn("Mathematics (MTH) Grade", header_full)
         self.assertIn("Mathematics (MTH) Remark", header_full)
@@ -453,21 +439,19 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(stu2_row[2], "Fatima Zainab Al-Hassan")
 
         # Student 2 has 0.0 in Mathematics (genuine zero score)
-        # Header: S/N(0), Reg(1), Name(2), Gender(3), MTH CA(4), Test(5), Exam(6), Total(7), Grade(8), Remark(9)
+        # Header: S/N(0), Reg(1), Name(2), Gender(3), MTH CA(4), Exam(5), Total(6), Grade(7), Remark(8)
         self.assertEqual(stu2_row[4], "0.0")  # CA
-        self.assertEqual(stu2_row[5], "0.0")  # Test
-        self.assertEqual(stu2_row[6], "0.0")  # Exam
-        self.assertEqual(stu2_row[7], "0.0")  # Total
-        self.assertEqual(stu2_row[8], "F9")
+        self.assertEqual(stu2_row[5], "0.0")  # Exam
+        self.assertEqual(stu2_row[6], "0.0")  # Total
+        self.assertEqual(stu2_row[7], "F9")
 
         # Student 2 has missing score in English Language
-        # ENG CA(10), Test(11), Exam(12), Total(13), Grade(14), Remark(15)
-        self.assertEqual(stu2_row[10], "", "Missing score CA must be blank")
-        self.assertEqual(stu2_row[11], "", "Missing score Test must be blank")
-        self.assertEqual(stu2_row[12], "", "Missing score Exam must be blank")
-        self.assertEqual(stu2_row[13], "", "Missing score Total must be blank")
-        self.assertEqual(stu2_row[14], "", "Missing score Grade must be blank")
-        self.assertEqual(stu2_row[15], "", "Missing score Remark must be blank")
+        # ENG CA(9), Exam(10), Total(11), Grade(12), Remark(13)
+        self.assertEqual(stu2_row[9], "", "Missing score CA must be blank")
+        self.assertEqual(stu2_row[10], "", "Missing score Exam must be blank")
+        self.assertEqual(stu2_row[11], "", "Missing score Total must be blank")
+        self.assertEqual(stu2_row[12], "", "Missing score Grade must be blank")
+        self.assertEqual(stu2_row[13], "", "Missing score Remark must be blank")
 
     def test_missing_score_versus_genuine_zero_xlsx(self):
         raw_bytes = ReportExportService.generate_master_sheet_xlsx(self.master_sheet_sample)
@@ -475,13 +459,13 @@ class TestReportExportService(unittest.TestCase):
         ws = wb["Master Sheet"]
 
         # Row 8 is student 1, Row 9 is student 2
-        # Student 2 Mathematics (col 5 CA, col 6 Test, col 7 Exam, col 8 Total)
+        # Student 2 Mathematics (col 5 CA, col 6 Exam, col 7 Total)
         self.assertEqual(ws.cell(row=9, column=5).value, 0.0)
-        self.assertEqual(ws.cell(row=9, column=8).value, 0.0)
+        self.assertEqual(ws.cell(row=9, column=7).value, 0.0)
 
-        # Student 2 English Language (col 11 CA, col 12 Test, col 13 Exam, col 14 Total)
-        self.assertIsNone(ws.cell(row=9, column=11).value, "Missing score CA must be None in openpyxl")
-        self.assertIsNone(ws.cell(row=9, column=14).value, "Missing score Total must be None in openpyxl")
+        # Student 2 English Language (col 10 CA, col 11 Exam, col 12 Total)
+        self.assertIsNone(ws.cell(row=9, column=10).value, "Missing score CA must be None in openpyxl")
+        self.assertIsNone(ws.cell(row=9, column=12).value, "Missing score Total must be None in openpyxl")
 
     # =========================================================================
     # 6. Null Final Average and null position preservation
@@ -504,10 +488,10 @@ class TestReportExportService(unittest.TestCase):
         wb = openpyxl.load_workbook(io.BytesIO(raw_bytes))
         ws = wb["Master Sheet"]
         # Row 10 is student 3
-        # Summary cols: Total (col 17), Divisor (col 18), Final Avg (col 19), Position (col 20)
+        # Summary cols: Total (col 15), Divisor (col 16), Final Avg (col 17), Position (col 18)
+        self.assertIsNone(ws.cell(row=10, column=16).value)
+        self.assertIsNone(ws.cell(row=10, column=17).value)
         self.assertIsNone(ws.cell(row=10, column=18).value)
-        self.assertIsNone(ws.cell(row=10, column=19).value)
-        self.assertIsNone(ws.cell(row=10, column=20).value)
 
     # =========================================================================
     # 7. Stored positions are not recalculated
@@ -534,11 +518,10 @@ class TestReportExportService(unittest.TestCase):
         wb = openpyxl.load_workbook(io.BytesIO(raw_bytes))
         ws = wb["Master Sheet"]
 
-        # Check sub-headers on row 7 for subject 1 (cols 5 to 10)
-        self.assertEqual(ws.cell(row=7, column=5).value, "CA (30)")
-        self.assertEqual(ws.cell(row=7, column=6).value, "Test (20)")
-        self.assertEqual(ws.cell(row=7, column=7).value, "Exam (50)")
-        self.assertEqual(ws.cell(row=7, column=8).value, "Total (100)")
+        # Check sub-headers on row 7 for subject 1 (cols 5 to 9)
+        self.assertEqual(ws.cell(row=7, column=5).value, "CA (40)")
+        self.assertEqual(ws.cell(row=7, column=6).value, "Exam (60)")
+        self.assertEqual(ws.cell(row=7, column=7).value, "Total (100)")
 
     # =========================================================================
     # 9. Formula-injection protection for CSV text
@@ -559,8 +542,8 @@ class TestReportExportService(unittest.TestCase):
         # remark was "@Malicious" -> escaped to "'@Malicious"
         self.assertIn("'@Malicious", stu3_row)
 
-        # Legitimate numeric scores must NOT be quote-escaped
-        self.assertEqual(stu3_row[16], "55.0")  # Total score
+        # Legitimate numeric scores must NOT be quote-escaped (Total Score at idx -4 = 14)
+        self.assertEqual(stu3_row[14], "55.0")  # Total score
         self.assertNotIn("'55.0", stu3_row)
 
     # =========================================================================
@@ -749,8 +732,8 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(cell_subj1.data_type, "s", "Header cell must be string type")
         self.assertTrue(cell_subj1.value.startswith("'="), "Header must be prepended with quote")
 
-        # Subject 2 header is at row 6, col 11
-        cell_subj2 = ws.cell(row=6, column=11)
+        # Subject 2 header is at row 6, col 10
+        cell_subj2 = ws.cell(row=6, column=10)
         self.assertNotEqual(cell_subj2.data_type, "f")
         self.assertEqual(cell_subj2.data_type, "s")
         self.assertTrue(cell_subj2.value.startswith("'+") or cell_subj2.value.startswith("'  +"))
@@ -818,20 +801,20 @@ class TestReportExportService(unittest.TestCase):
         row_highest = ms_rows[4]
         self.assertEqual(row_highest[0], "", "S/N must be empty in summary row")
         self.assertEqual(row_highest[2], "Subject Highest")
-        # In subject 1 (MTH, cols 4-9: CA, Test, Exam, Total, Grade, Remark), Total is at col 7
-        self.assertEqual(row_highest[7], "88.0")
-        # In subject 2 (ENG, cols 10-15), Total is at col 13
-        self.assertEqual(row_highest[13], "74.5")
+        # In subject 1 (MTH, cols 4-8: CA, Exam, Total, Grade, Remark), Total is at col 6
+        self.assertEqual(row_highest[6], "88.0")
+        # In subject 2 (ENG, cols 9-13), Total is at col 11
+        self.assertEqual(row_highest[11], "74.5")
 
         row_lowest = ms_rows[5]
         self.assertEqual(row_lowest[2], "Subject Lowest")
-        self.assertEqual(row_lowest[7], "0.0")
-        self.assertEqual(row_lowest[13], "55.0")
+        self.assertEqual(row_lowest[6], "0.0")
+        self.assertEqual(row_lowest[11], "55.0")
 
         row_avg = ms_rows[6]
         self.assertEqual(row_avg[2], "Subject Average")
-        self.assertEqual(row_avg[7], "44.00")
-        self.assertEqual(row_avg[13], "64.75")
+        self.assertEqual(row_avg[6], "44.00")
+        self.assertEqual(row_avg[11], "64.75")
 
         # 2. Broadsheet Summary CSV (Total, Grade)
         bs_sum_csv = ReportExportService.generate_broadsheet_csv(self.broadsheet_summary_sample).decode("utf-8-sig")
@@ -862,13 +845,13 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(bs_sum_rows[7][2], "Cohort Class Average")
         self.assertEqual(bs_sum_rows[7][-2], "40.63")
 
-        # 3. Broadsheet Full Detail CSV (CA, Test, Exam, Total, Grade, Remark)
+        # 3. Broadsheet Full Detail CSV (CA, Exam, Total, Grade, Remark)
         bs_full_csv = ReportExportService.generate_broadsheet_csv(self.broadsheet_full_sample).decode("utf-8-sig")
         bs_full_rows = [r for r in csv.reader(io.StringIO(bs_full_csv)) if r and not r[0].startswith("#")]
         self.assertEqual(len(bs_full_rows), 8)
-        # In full detail: Subject 1 Total is at col 7, Subject 2 Total is at col 13
-        self.assertEqual(bs_full_rows[4][7], "88.0")
-        self.assertEqual(bs_full_rows[4][13], "74.5")
+        # In full detail: Subject 1 Total is at col 6, Subject 2 Total is at col 11
+        self.assertEqual(bs_full_rows[4][6], "88.0")
+        self.assertEqual(bs_full_rows[4][11], "74.5")
         self.assertEqual(bs_full_rows[7][-2], "40.63")
 
     # =========================================================================
@@ -886,11 +869,11 @@ class TestReportExportService(unittest.TestCase):
         # row 0 is header, rows 1, 2, 3 are Subject Highest, Lowest, Average with empty stats
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[1][2], "Subject Highest")
-        self.assertEqual(rows[1][7], "")
+        self.assertEqual(rows[1][6], "")
         self.assertEqual(rows[2][2], "Subject Lowest")
-        self.assertEqual(rows[2][7], "")
+        self.assertEqual(rows[2][6], "")
         self.assertEqual(rows[3][2], "Subject Average")
-        self.assertEqual(rows[3][7], "")
+        self.assertEqual(rows[3][6], "")
 
     # =========================================================================
     # 21. Metadata Normalization Helper
@@ -999,8 +982,8 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(len(student_row), expected_col_count)
         self.assertEqual(student_row[1], "REG,2024/001")
         self.assertEqual(student_row[2], 'Doe, John "The Scholar"')
-        # Remark is at col 9 (S/N, Reg, Name, Gender, CA, Test, Exam, Total, Grade, Remark)
-        self.assertEqual(student_row[9], "Pass with credit,\nHighly Recommended")
+        # Remark is at col 8 (S/N, Reg, Name, Gender, CA, Exam, Total, Grade, Remark)
+        self.assertEqual(student_row[8], "Pass with credit,\nHighly Recommended")
 
     # =========================================================================
     # 24. Excel Numeric Averages Retain Two-Decimal Number Format (0.00)
@@ -1019,8 +1002,8 @@ class TestReportExportService(unittest.TestCase):
         self.assertEqual(cell_avg1.number_format, "0.00")
         self.assertEqual(cell_avg1.value, 81.25)
 
-        # Subject Average row (row 13) for subject 1 (MTH Total col = 8)
-        cell_stat_avg = ws.cell(row=13, column=8)
+        # Subject Average row (row 13) for subject 1 (MTH Total col = 7)
+        cell_stat_avg = ws.cell(row=13, column=7)
         self.assertEqual(cell_stat_avg.number_format, "0.00")
         self.assertEqual(cell_stat_avg.value, 44.0)
 

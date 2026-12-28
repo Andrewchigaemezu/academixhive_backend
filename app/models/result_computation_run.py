@@ -98,6 +98,13 @@ class ResultComputationRun(db.Model):
         back_populates="computation_run",
         cascade="all, delete-orphan",
     )
+    grading_bands = db.relationship(
+        "ResultComputationRunGradingBand",
+        back_populates="computation_run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ResultComputationRunGradingBand.display_order",
+    )
 
     @validates("status")
     def validate_status(self, key, value):

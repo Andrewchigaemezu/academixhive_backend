@@ -11,6 +11,7 @@ from app.models.academic_term import AcademicTerm
 from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
@@ -191,9 +192,8 @@ class TestSchoolLifecycle(unittest.TestCase):
         # Result configuration & grading bands
         cls.result_config = SchoolResultConfiguration(
             school_id=cls.school_target.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add(cls.result_config)
         cls.created_config_ids.append(cls.school_target.id)
@@ -316,6 +316,20 @@ class TestSchoolLifecycle(unittest.TestCase):
         db.session.flush()
         cls.created_run_ids.extend([cls.run_published.id, cls.run_unpublished.id])
 
+        for b in bands:
+            db.session.add(
+                ResultComputationRunGradingBand(
+                    computation_run_id=cls.run_published.id,
+                    source_grading_band_id=b.id,
+                    grade=b.grade,
+                    min_score=b.min_score,
+                    max_score=b.max_score,
+                    remark=b.remark,
+                    display_order=b.display_order,
+                )
+            )
+        db.session.flush()
+
         cls.term_result_target = StudentTermResult(
             computation_run_id=cls.run_published.id,
             student_id=cls.student_target.id,
@@ -337,13 +351,11 @@ class TestSchoolLifecycle(unittest.TestCase):
             student_id=cls.student_target.id,
             class_subject_offering_id=cls.offering_target.id,
             subject_id=cls.subject_target.id,
-            ca_score=25,
-            test_score=18,
-            exam_score=42,
+            ca_score=35,
+            exam_score=50,
             total_score=85,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
             grade="A1",
             remark="Excellent",
         )

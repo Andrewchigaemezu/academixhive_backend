@@ -6,10 +6,13 @@ from sqlalchemy.exc import IntegrityError
 from app.extensions import db
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
+from app.models.role import Role
 from app.models.school import School
 from app.models.school_class import SchoolClass
 from app.models.score_entry_suspension import ScoreEntrySuspension
+from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.user import User
+from app.models.user_role import UserRole
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
@@ -47,6 +50,7 @@ class SuspensionCheckResult:
 
 class ScoreEntrySuspensionService:
     PERMISSION_NAME: str = "manage_score_entry_suspension"
+    TEACHER_STATUS_PERMISSION: str = "enter_scores"
 
     # -------------------------------------------------------------------------
     # Internal Validation & Authorization Helpers
@@ -104,6 +108,112 @@ class ScoreEntrySuspensionService:
             )
 
         return user, target_school
+
+    @classmethod
+    def _authorize_status_check(
+        cls,
+        calling_user: Union[User, int],
+        school_id: Optional[int] = None,
+        school_class_id: Optional[int] = None,
+        academic_term_id: Optional[int] = None,
+    ) -> Tuple[User, School, bool, Optional[SchoolClass], Optional[AcademicTerm]]:
+        """
+        Authorizes read-only suspension status inspection:
+        - Resolves calling user and authoritative target school via TargetSchoolResolver.
+        - Validates paired school_class_id and academic_term_id parameters.
+        - Users with manage_score_entry_suspension retain school-wide and class-term access.
+        - Users without manage_score_entry_suspension must hold enter_scores and an active
+          TEACHER role for the target school, must provide both school_class_id and
+          academic_term_id belonging to that school, and must hold an active
+          SubjectTeacherAssignment for that exact class and term.
+        """
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
+        if school_id is not None:
+            cls._validate_positive_int(school_id, "school_id")
+            explicit_school_id = school_id
+        else:
+            explicit_school_id = None
+
+        target_school = TargetSchoolResolver.resolve_target_school(
+            calling_user=user,
+            explicit_school_id=explicit_school_id,
+        )
+
+        has_class = school_class_id is not None
+        has_term = academic_term_id is not None
+        if has_class != has_term:
+            raise ValueError(
+                "Both school_class_id and academic_term_id must be supplied together."
+            )
+
+        has_manage_permission = AuthorizationService.has_permission_for_school(
+            user=user,
+            permission_name=cls.PERMISSION_NAME,
+            school_id=target_school.id,
+        )
+
+        school_class = None
+        academic_term = None
+
+        if has_manage_permission:
+            if has_class and has_term:
+                school_class, academic_term = cls._validate_class_term_scope(
+                    school_class_id=school_class_id,
+                    academic_term_id=academic_term_id,
+                    expected_school_id=target_school.id,
+                    school_label="target school",
+                )
+            return user, target_school, True, school_class, academic_term
+
+        has_teacher_role = (
+            db.session.query(UserRole.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .filter(
+                UserRole.user_id == user.id,
+                Role.name == "TEACHER",
+                UserRole.school_id == target_school.id,
+            )
+            .first()
+            is not None
+        )
+        if not has_teacher_role or not AuthorizationService.has_permission_for_school(
+            user=user,
+            permission_name=cls.TEACHER_STATUS_PERMISSION,
+            school_id=target_school.id,
+        ):
+            raise PermissionError(
+                "User does not have permission to view score entry suspension status for this school."
+            )
+
+        if not (has_class and has_term):
+            raise PermissionError(
+                "Both school_class_id and academic_term_id are required to check score entry suspension status."
+            )
+
+        school_class, academic_term = cls._validate_class_term_scope(
+            school_class_id=school_class_id,
+            academic_term_id=academic_term_id,
+            expected_school_id=target_school.id,
+            school_label="target school",
+        )
+
+        assigned = (
+            db.session.query(SubjectTeacherAssignment.id)
+            .filter(
+                SubjectTeacherAssignment.teacher_id == user.id,
+                SubjectTeacherAssignment.school_class_id == school_class.id,
+                SubjectTeacherAssignment.academic_term_id == academic_term.id,
+                SubjectTeacherAssignment.is_active.is_(True),
+            )
+            .first()
+            is not None
+        )
+        if not assigned:
+            raise PermissionError(
+                "Authenticated teacher does not have an active subject teacher assignment for this class and term."
+            )
+
+        return user, target_school, False, school_class, academic_term
 
     @classmethod
     def _validate_class_term_scope(
@@ -177,58 +287,26 @@ class ScoreEntrySuspensionService:
         - Idempotent: if an active suspension already exists, updates reason (if provided) and returns it
         - Returns active ScoreEntrySuspension
         """
-        cleaned_reason = cls._validate_reason(reason)
-        explicit_school_id = school_id if school_id is not None else None
-        user, target_school = cls._require_permission(
-            calling_user=calling_user,
-            school_id=explicit_school_id,
-        )
-
-        school_class, academic_term = cls._validate_class_term_scope(
-            school_class_id=school_class_id,
-            academic_term_id=academic_term_id,
-            expected_school_id=target_school.id,
-            school_label="target school",
-        )
-
-        ScoreEntryControlLockService.lock_school_and_class(target_school.id, school_class.id)
-
-        active_suspension = (
-            db.session.query(ScoreEntrySuspension)
-            .filter(
-                ScoreEntrySuspension.school_id == target_school.id,
-                ScoreEntrySuspension.school_class_id == school_class.id,
-                ScoreEntrySuspension.academic_term_id == academic_term.id,
-                ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_CLASS_TERM,
-                ScoreEntrySuspension.is_active.is_(True),
-            )
-            .first()
-        )
-        if active_suspension:
-            if cleaned_reason is not None and cleaned_reason != active_suspension.reason:
-                active_suspension.reason = cleaned_reason
-                active_suspension.updated_at = datetime.now(timezone.utc)
-                db.session.commit()
-            return active_suspension
-
         try:
-            suspension = ScoreEntrySuspension(
-                school_id=target_school.id,
-                scope=ScoreEntrySuspension.SCOPE_CLASS_TERM,
-                school_class_id=school_class.id,
-                academic_term_id=academic_term.id,
-                is_active=True,
-                reason=cleaned_reason,
-                suspended_by=user.id,
-                suspended_at=datetime.now(timezone.utc),
+            cleaned_reason = cls._validate_reason(reason)
+            explicit_school_id = school_id if school_id is not None else None
+            user, target_school = cls._require_permission(
+                calling_user=calling_user,
+                school_id=explicit_school_id,
             )
-            db.session.add(suspension)
-            db.session.commit()
-            return suspension
-        except IntegrityError:
-            db.session.rollback()
-            existing = (
+
+            school_class, academic_term = cls._validate_class_term_scope(
+                school_class_id=school_class_id,
+                academic_term_id=academic_term_id,
+                expected_school_id=target_school.id,
+                school_label="target school",
+            )
+
+            ScoreEntryControlLockService.lock_school_and_class(target_school.id, school_class.id)
+
+            active_suspension = (
                 db.session.query(ScoreEntrySuspension)
+                .populate_existing()
                 .filter(
                     ScoreEntrySuspension.school_id == target_school.id,
                     ScoreEntrySuspension.school_class_id == school_class.id,
@@ -238,8 +316,47 @@ class ScoreEntrySuspensionService:
                 )
                 .first()
             )
-            if existing:
-                return existing
+            if active_suspension:
+                if cleaned_reason is not None and cleaned_reason != active_suspension.reason:
+                    active_suspension.reason = cleaned_reason
+                    active_suspension.updated_at = datetime.now(timezone.utc)
+                db.session.commit()
+                return active_suspension
+
+            try:
+                suspension = ScoreEntrySuspension(
+                    school_id=target_school.id,
+                    scope=ScoreEntrySuspension.SCOPE_CLASS_TERM,
+                    school_class_id=school_class.id,
+                    academic_term_id=academic_term.id,
+                    is_active=True,
+                    reason=cleaned_reason,
+                    suspended_by=user.id,
+                    suspended_at=datetime.now(timezone.utc),
+                )
+                db.session.add(suspension)
+                db.session.commit()
+                return suspension
+            except IntegrityError:
+                db.session.rollback()
+                existing = (
+                    db.session.query(ScoreEntrySuspension)
+                    .populate_existing()
+                    .filter(
+                        ScoreEntrySuspension.school_id == target_school.id,
+                        ScoreEntrySuspension.school_class_id == school_class.id,
+                        ScoreEntrySuspension.academic_term_id == academic_term.id,
+                        ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_CLASS_TERM,
+                        ScoreEntrySuspension.is_active.is_(True),
+                    )
+                    .first()
+                )
+                if existing:
+                    db.session.commit()
+                    return existing
+                raise
+        except Exception:
+            db.session.rollback()
             raise
 
     @classmethod
@@ -260,41 +377,47 @@ class ScoreEntrySuspensionService:
         - Records lifted_by and lifted_at
         - Returns updated ScoreEntrySuspension
         """
-        explicit_school_id = school_id if school_id is not None else None
-        user, target_school = cls._require_permission(
-            calling_user=calling_user,
-            school_id=explicit_school_id,
-        )
-
-        school_class, academic_term = cls._validate_class_term_scope(
-            school_class_id=school_class_id,
-            academic_term_id=academic_term_id,
-            expected_school_id=target_school.id,
-            school_label="target school",
-        )
-
-        ScoreEntryControlLockService.lock_school_and_class(target_school.id, school_class.id)
-
-        active_suspension = (
-            db.session.query(ScoreEntrySuspension)
-            .filter(
-                ScoreEntrySuspension.school_id == target_school.id,
-                ScoreEntrySuspension.school_class_id == school_class.id,
-                ScoreEntrySuspension.academic_term_id == academic_term.id,
-                ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_CLASS_TERM,
-                ScoreEntrySuspension.is_active.is_(True),
+        try:
+            explicit_school_id = school_id if school_id is not None else None
+            user, target_school = cls._require_permission(
+                calling_user=calling_user,
+                school_id=explicit_school_id,
             )
-            .first()
-        )
-        if not active_suspension:
-            raise ValueError("No active score entry suspension found for this class and term.")
 
-        active_suspension.is_active = False
-        active_suspension.lifted_by = user.id
-        active_suspension.lifted_at = datetime.now(timezone.utc)
-        active_suspension.updated_at = datetime.now(timezone.utc)
-        db.session.commit()
-        return active_suspension
+            school_class, academic_term = cls._validate_class_term_scope(
+                school_class_id=school_class_id,
+                academic_term_id=academic_term_id,
+                expected_school_id=target_school.id,
+                school_label="target school",
+            )
+
+            ScoreEntryControlLockService.lock_school_and_class(target_school.id, school_class.id)
+
+            active_suspension = (
+                db.session.query(ScoreEntrySuspension)
+                .populate_existing()
+                .filter(
+                    ScoreEntrySuspension.school_id == target_school.id,
+                    ScoreEntrySuspension.school_class_id == school_class.id,
+                    ScoreEntrySuspension.academic_term_id == academic_term.id,
+                    ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_CLASS_TERM,
+                    ScoreEntrySuspension.is_active.is_(True),
+                )
+                .first()
+            )
+            if not active_suspension:
+                raise ValueError("No active score entry suspension found for this class and term.")
+
+            now = datetime.now(timezone.utc)
+            active_suspension.is_active = False
+            active_suspension.lifted_by = user.id
+            active_suspension.lifted_at = now
+            active_suspension.updated_at = now
+            db.session.commit()
+            return active_suspension
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def suspend_global(
@@ -310,46 +433,16 @@ class ScoreEntrySuspensionService:
         - Idempotent: if active global suspension exists, updates reason (if provided) and returns it
         - Returns active ScoreEntrySuspension
         """
-        cleaned_reason = cls._validate_reason(reason)
-        explicit_school_id = school_id if school_id is not None else None
-        user, target_school = cls._require_permission(calling_user, explicit_school_id)
-
-        ScoreEntryControlLockService.lock_school_exclusive(target_school.id)
-
-        active_global = (
-            db.session.query(ScoreEntrySuspension)
-            .filter(
-                ScoreEntrySuspension.school_id == target_school.id,
-                ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_GLOBAL,
-                ScoreEntrySuspension.is_active.is_(True),
-            )
-            .first()
-        )
-        if active_global:
-            if cleaned_reason is not None and cleaned_reason != active_global.reason:
-                active_global.reason = cleaned_reason
-                active_global.updated_at = datetime.now(timezone.utc)
-                db.session.commit()
-            return active_global
-
         try:
-            suspension = ScoreEntrySuspension(
-                school_id=target_school.id,
-                scope=ScoreEntrySuspension.SCOPE_GLOBAL,
-                school_class_id=None,
-                academic_term_id=None,
-                is_active=True,
-                reason=cleaned_reason,
-                suspended_by=user.id,
-                suspended_at=datetime.now(timezone.utc),
-            )
-            db.session.add(suspension)
-            db.session.commit()
-            return suspension
-        except IntegrityError:
-            db.session.rollback()
-            existing = (
+            cleaned_reason = cls._validate_reason(reason)
+            explicit_school_id = school_id if school_id is not None else None
+            user, target_school = cls._require_permission(calling_user, explicit_school_id)
+
+            ScoreEntryControlLockService.lock_school_exclusive(target_school.id)
+
+            active_global = (
                 db.session.query(ScoreEntrySuspension)
+                .populate_existing()
                 .filter(
                     ScoreEntrySuspension.school_id == target_school.id,
                     ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_GLOBAL,
@@ -357,8 +450,45 @@ class ScoreEntrySuspensionService:
                 )
                 .first()
             )
-            if existing:
-                return existing
+            if active_global:
+                if cleaned_reason is not None and cleaned_reason != active_global.reason:
+                    active_global.reason = cleaned_reason
+                    active_global.updated_at = datetime.now(timezone.utc)
+                db.session.commit()
+                return active_global
+
+            try:
+                suspension = ScoreEntrySuspension(
+                    school_id=target_school.id,
+                    scope=ScoreEntrySuspension.SCOPE_GLOBAL,
+                    school_class_id=None,
+                    academic_term_id=None,
+                    is_active=True,
+                    reason=cleaned_reason,
+                    suspended_by=user.id,
+                    suspended_at=datetime.now(timezone.utc),
+                )
+                db.session.add(suspension)
+                db.session.commit()
+                return suspension
+            except IntegrityError:
+                db.session.rollback()
+                existing = (
+                    db.session.query(ScoreEntrySuspension)
+                    .populate_existing()
+                    .filter(
+                        ScoreEntrySuspension.school_id == target_school.id,
+                        ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_GLOBAL,
+                        ScoreEntrySuspension.is_active.is_(True),
+                    )
+                    .first()
+                )
+                if existing:
+                    db.session.commit()
+                    return existing
+                raise
+        except Exception:
+            db.session.rollback()
             raise
 
     @classmethod
@@ -373,29 +503,35 @@ class ScoreEntrySuspensionService:
         - Marks active global record inactive, recording lifted_by and lifted_at
         - Returns updated ScoreEntrySuspension
         """
-        explicit_school_id = school_id if school_id is not None else None
-        user, target_school = cls._require_permission(calling_user, explicit_school_id)
+        try:
+            explicit_school_id = school_id if school_id is not None else None
+            user, target_school = cls._require_permission(calling_user, explicit_school_id)
 
-        ScoreEntryControlLockService.lock_school_exclusive(target_school.id)
+            ScoreEntryControlLockService.lock_school_exclusive(target_school.id)
 
-        active_global = (
-            db.session.query(ScoreEntrySuspension)
-            .filter(
-                ScoreEntrySuspension.school_id == target_school.id,
-                ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_GLOBAL,
-                ScoreEntrySuspension.is_active.is_(True),
+            active_global = (
+                db.session.query(ScoreEntrySuspension)
+                .populate_existing()
+                .filter(
+                    ScoreEntrySuspension.school_id == target_school.id,
+                    ScoreEntrySuspension.scope == ScoreEntrySuspension.SCOPE_GLOBAL,
+                    ScoreEntrySuspension.is_active.is_(True),
+                )
+                .first()
             )
-            .first()
-        )
-        if not active_global:
-            raise ValueError("No active global score entry suspension found for this school.")
+            if not active_global:
+                raise ValueError("No active global score entry suspension found for this school.")
 
-        active_global.is_active = False
-        active_global.lifted_by = user.id
-        active_global.lifted_at = datetime.now(timezone.utc)
-        active_global.updated_at = datetime.now(timezone.utc)
-        db.session.commit()
-        return active_global
+            now = datetime.now(timezone.utc)
+            active_global.is_active = False
+            active_global.lifted_by = user.id
+            active_global.lifted_at = now
+            active_global.updated_at = now
+            db.session.commit()
+            return active_global
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def get_suspension_status(
@@ -404,6 +540,7 @@ class ScoreEntrySuspensionService:
         school_id: Optional[int] = None,
         school_class_id: Optional[int] = None,
         academic_term_id: Optional[int] = None,
+        include_auth_context: bool = False,
     ) -> dict:
         """
         Retrieves current suspension status for a school, with optional class and term context:
@@ -414,14 +551,12 @@ class ScoreEntrySuspensionService:
         - When exactly one of school_class_id or academic_term_id is supplied, raises ValueError.
         """
         explicit_school_id = school_id if school_id is not None else None
-        user, target_school = cls._require_permission(calling_user, explicit_school_id)
-
-        has_class = school_class_id is not None
-        has_term = academic_term_id is not None
-        if has_class != has_term:
-            raise ValueError(
-                "Both school_class_id and academic_term_id must be supplied together."
-            )
+        _user, target_school, can_manage, school_class, academic_term = cls._authorize_status_check(
+            calling_user=calling_user,
+            school_id=explicit_school_id,
+            school_class_id=school_class_id,
+            academic_term_id=academic_term_id,
+        )
 
         global_suspension = (
             db.session.query(ScoreEntrySuspension)
@@ -434,14 +569,7 @@ class ScoreEntrySuspensionService:
         )
 
         class_term_suspension = None
-        if has_class and has_term:
-            school_class, academic_term = cls._validate_class_term_scope(
-                school_class_id=school_class_id,
-                academic_term_id=academic_term_id,
-                expected_school_id=target_school.id,
-                school_label="target school",
-            )
-
+        if school_class is not None and academic_term is not None:
             class_term_suspension = (
                 db.session.query(ScoreEntrySuspension)
                 .filter(
@@ -462,13 +590,17 @@ class ScoreEntrySuspensionService:
         )
         active_suspension = global_suspension or class_term_suspension
 
-        return {
+        result = {
             "is_suspended": is_suspended,
             "scope": effective_scope,
             "active_suspension": active_suspension,
             "global_suspension": global_suspension,
             "class_term_suspension": class_term_suspension,
         }
+        if include_auth_context:
+            result["target_school_id"] = target_school.id
+            result["can_manage"] = can_manage
+        return result
 
     @classmethod
     def list_suspensions(

@@ -166,6 +166,28 @@ class ReportExportService:
         cleaned = re.sub(r" {2,}", " ", cleaned).strip()
         return cleaned or default
 
+    @classmethod
+    def _resolve_weights(cls, report_data: Dict[str, Any]) -> Tuple[int, int]:
+        """
+        Extracts stored CA and Exam weight snapshots from report_data
+        (falling back to system defaults 40/60 only when absent).
+        """
+        run = report_data.get("run") or {}
+        if run.get("ca_weight") is not None and run.get("exam_weight") is not None:
+            return int(run["ca_weight"]), int(run["exam_weight"])
+
+        for stu in report_data.get("students", []):
+            for sr in stu.get("subject_results", []):
+                if sr.get("ca_weight") is not None and sr.get("exam_weight") is not None:
+                    return int(sr["ca_weight"]), int(sr["exam_weight"])
+
+        for row in report_data.get("rows", []):
+            for entry in (row.get("scores") or {}).values():
+                if entry.get("ca_weight") is not None and entry.get("exam_weight") is not None:
+                    return int(entry["ca_weight"]), int(entry["exam_weight"])
+
+        return 40, 60
+
     # =========================================================================
     # Master Sheet — Excel (.xlsx)
     # =========================================================================
@@ -222,6 +244,7 @@ class ReportExportService:
         run_status = cls._normalize_metadata_str(run.get("status"), default="")
         run_version = cls._normalize_metadata_str(run.get("computation_version"), default="")
         divisor = run.get("divisor", 1)
+        ca_weight, exam_weight = cls._resolve_weights(report_data)
 
         # Header Banner
         cls._write_excel_cell(ws, 1, 1, school_name.upper(), font=font_title, is_text=True)
@@ -262,21 +285,20 @@ class ReportExportService:
             header_label = f"{s_name} ({s_code})" if s_code else s_name
 
             start_c = current_col
-            end_c = current_col + 5
+            end_c = current_col + 4
             ws.merge_cells(start_row=6, start_column=start_c, end_row=6, end_column=end_c)
             cls._write_excel_cell(ws, 6, start_c, header_label, font=font_header_white, fill=fill_subject_group, alignment=align_center, is_text=True)
             for c in range(start_c + 1, end_c + 1):
                 cls._write_excel_cell(ws, 6, c, None, fill=fill_subject_group)
 
-            cls._write_excel_cell(ws, 7, start_c, "CA (30)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-            cls._write_excel_cell(ws, 7, start_c + 1, "Test (20)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-            cls._write_excel_cell(ws, 7, start_c + 2, "Exam (50)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-            cls._write_excel_cell(ws, 7, start_c + 3, "Total (100)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-            cls._write_excel_cell(ws, 7, start_c + 4, "Grade", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-            cls._write_excel_cell(ws, 7, start_c + 5, "Remark", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+            cls._write_excel_cell(ws, 7, start_c, f"CA ({ca_weight})", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+            cls._write_excel_cell(ws, 7, start_c + 1, f"Exam ({exam_weight})", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+            cls._write_excel_cell(ws, 7, start_c + 2, "Total (100)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+            cls._write_excel_cell(ws, 7, start_c + 3, "Grade", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+            cls._write_excel_cell(ws, 7, start_c + 4, "Remark", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
 
             subject_col_map[subj["subject_id"]] = start_c
-            current_col += 6
+            current_col += 5
 
         # Summary Group
         summary_start_col = current_col
@@ -310,15 +332,14 @@ class ReportExportService:
 
                 if sr is None or sr.get("is_score_missing", False):
                     # Missing scores are blank cells, never numeric 0
-                    for c_off in range(6):
+                    for c_off in range(5):
                         cls._write_excel_cell(ws, row_num, c_idx + c_off, None, font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
                 else:
                     cls._write_excel_cell(ws, row_num, c_idx, sr.get("ca_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                    cls._write_excel_cell(ws, row_num, c_idx + 1, sr.get("test_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                    cls._write_excel_cell(ws, row_num, c_idx + 2, sr.get("exam_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                    cls._write_excel_cell(ws, row_num, c_idx + 3, sr.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
-                    cls._write_excel_cell(ws, row_num, c_idx + 4, sr.get("grade") or "", font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
-                    cls._write_excel_cell(ws, row_num, c_idx + 5, sr.get("remark") or "", font=font_data, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
+                    cls._write_excel_cell(ws, row_num, c_idx + 1, sr.get("exam_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
+                    cls._write_excel_cell(ws, row_num, c_idx + 2, sr.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
+                    cls._write_excel_cell(ws, row_num, c_idx + 3, sr.get("grade") or "", font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
+                    cls._write_excel_cell(ws, row_num, c_idx + 4, sr.get("remark") or "", font=font_data, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
 
             # Student totals
             cls._write_excel_cell(ws, row_num, summary_start_col, stu.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
@@ -339,7 +360,7 @@ class ReportExportService:
                 c_idx = subject_col_map[subj["subject_id"]]
                 stat_val = subj.get("stats", {}).get(stat_key)
                 num_fmt = "0.00" if stat_key == "average" else None
-                cls._write_excel_cell(ws, current_stat_row, c_idx + 3, stat_val, font=font_data_bold, alignment=align_center, border=cell_border, number_format=num_fmt)
+                cls._write_excel_cell(ws, current_stat_row, c_idx + 2, stat_val, font=font_data_bold, alignment=align_center, border=cell_border, number_format=num_fmt)
             current_stat_row += 1
 
         # Adjust column widths
@@ -409,7 +430,8 @@ class ReportExportService:
         class_name = cls._normalize_metadata_str(raw_class, default="")
         run_status = cls._normalize_metadata_str(run.get("status"), default="")
         run_version = cls._normalize_metadata_str(run.get("computation_version"), default="")
-        cols_per_subject = 6 if is_full else 2
+        cols_per_subject = 5 if is_full else 2
+        ca_weight, exam_weight = cls._resolve_weights(report_data)
 
         # Header Banner
         cls._write_excel_cell(ws, 1, 1, school_name.upper(), font=font_title, is_text=True)
@@ -461,12 +483,11 @@ class ReportExportService:
                 cls._write_excel_cell(ws, 6, c, None, fill=fill_subject_group)
 
             if is_full:
-                cls._write_excel_cell(ws, 7, start_c, "CA (30)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-                cls._write_excel_cell(ws, 7, start_c + 1, "Test (20)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-                cls._write_excel_cell(ws, 7, start_c + 2, "Exam (50)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-                cls._write_excel_cell(ws, 7, start_c + 3, "Total (100)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-                cls._write_excel_cell(ws, 7, start_c + 4, "Grade", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
-                cls._write_excel_cell(ws, 7, start_c + 5, "Remark", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+                cls._write_excel_cell(ws, 7, start_c, f"CA ({ca_weight})", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+                cls._write_excel_cell(ws, 7, start_c + 1, f"Exam ({exam_weight})", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+                cls._write_excel_cell(ws, 7, start_c + 2, "Total (100)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+                cls._write_excel_cell(ws, 7, start_c + 3, "Grade", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
+                cls._write_excel_cell(ws, 7, start_c + 4, "Remark", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
             else:
                 cls._write_excel_cell(ws, 7, start_c, "Total (100)", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
                 cls._write_excel_cell(ws, 7, start_c + 1, "Grade", font=font_sub_header, fill=fill_sub_header, alignment=align_center, border=cell_border, is_text=True)
@@ -509,11 +530,10 @@ class ReportExportService:
                 else:
                     if is_full:
                         cls._write_excel_cell(ws, row_num, c_idx, score_entry.get("ca_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                        cls._write_excel_cell(ws, row_num, c_idx + 1, score_entry.get("test_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                        cls._write_excel_cell(ws, row_num, c_idx + 2, score_entry.get("exam_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
-                        cls._write_excel_cell(ws, row_num, c_idx + 3, score_entry.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
-                        cls._write_excel_cell(ws, row_num, c_idx + 4, score_entry.get("grade") or "", font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
-                        cls._write_excel_cell(ws, row_num, c_idx + 5, score_entry.get("remark") or "", font=font_data, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
+                        cls._write_excel_cell(ws, row_num, c_idx + 1, score_entry.get("exam_score"), font=font_data, fill=row_fill, alignment=align_center, border=cell_border)
+                        cls._write_excel_cell(ws, row_num, c_idx + 2, score_entry.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
+                        cls._write_excel_cell(ws, row_num, c_idx + 3, score_entry.get("grade") or "", font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
+                        cls._write_excel_cell(ws, row_num, c_idx + 4, score_entry.get("remark") or "", font=font_data, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
                     else:
                         cls._write_excel_cell(ws, row_num, c_idx, score_entry.get("total_score"), font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border)
                         cls._write_excel_cell(ws, row_num, c_idx + 1, score_entry.get("grade") or "", font=font_data_bold, fill=row_fill, alignment=align_center, border=cell_border, is_text=True)
@@ -535,7 +555,7 @@ class ReportExportService:
             for col_def in columns:
                 c_idx = subject_col_map[col_def["subject_id"]]
                 stat_val = col_def.get("stats", {}).get(stat_key)
-                total_target_col = c_idx + 3 if is_full else c_idx
+                total_target_col = c_idx + 2 if is_full else c_idx
                 num_fmt = "0.00" if stat_key == "average" else None
                 cls._write_excel_cell(ws, current_stat_row, total_target_col, stat_val, font=font_data_bold, alignment=align_center, border=cell_border, number_format=num_fmt)
             current_stat_row += 1
@@ -580,6 +600,7 @@ class ReportExportService:
         class_name = cls._normalize_metadata_str(raw_class, default="")
         run_status = cls._normalize_metadata_str(run.get("status"), default="")
         run_version = cls._normalize_metadata_str(run.get("computation_version"), default="")
+        ca_weight, exam_weight = cls._resolve_weights(report_data)
 
         # 1. Metadata lines prefixed with #
         writer.writerow([f"# Report Type: Master Sheet"])
@@ -596,9 +617,8 @@ class ReportExportService:
             s_code = subj.get("code")
             pfx = f"{s_name} ({s_code})" if s_code else s_name
             header.extend([
-                f"{pfx} CA",
-                f"{pfx} Test",
-                f"{pfx} Exam",
+                f"{pfx} CA ({ca_weight})",
+                f"{pfx} Exam ({exam_weight})",
                 f"{pfx} Total",
                 f"{pfx} Grade",
                 f"{pfx} Remark",
@@ -619,11 +639,10 @@ class ReportExportService:
             for subj in subjects:
                 sr = sr_map.get(subj["subject_id"])
                 if sr is None or sr.get("is_score_missing", False):
-                    row.extend(["", "", "", "", "", ""])
+                    row.extend(["", "", "", "", ""])
                 else:
                     row.extend([
                         cls._format_num_for_csv(sr.get("ca_score")),
-                        cls._format_num_for_csv(sr.get("test_score")),
                         cls._format_num_for_csv(sr.get("exam_score")),
                         cls._format_num_for_csv(sr.get("total_score")),
                         cls._sanitize_csv_cell(sr.get("grade") or ""),
@@ -654,7 +673,7 @@ class ReportExportService:
                     stat_formatted = cls._format_average_for_csv(stat_val)
                 else:
                     stat_formatted = cls._format_num_for_csv(stat_val)
-                stat_row.extend(["", "", "", stat_formatted, "", ""])
+                stat_row.extend(["", "", stat_formatted, "", ""])
             stat_row.extend(["", "", "", ""])
             writer.writerow(stat_row)
 
@@ -693,6 +712,7 @@ class ReportExportService:
         class_name = cls._normalize_metadata_str(raw_class, default="")
         run_status = cls._normalize_metadata_str(run.get("status"), default="")
         run_version = cls._normalize_metadata_str(run.get("computation_version"), default="")
+        ca_weight, exam_weight = cls._resolve_weights(report_data)
 
         writer.writerow([f"# Report Type: Broadsheet ({detail_level.upper()})"])
         writer.writerow([f"# School: {school_name}"])
@@ -708,9 +728,8 @@ class ReportExportService:
             pfx = f"{s_name} ({s_code})" if s_code else s_name
             if is_full:
                 header.extend([
-                    f"{pfx} CA",
-                    f"{pfx} Test",
-                    f"{pfx} Exam",
+                    f"{pfx} CA ({ca_weight})",
+                    f"{pfx} Exam ({exam_weight})",
                     f"{pfx} Total",
                     f"{pfx} Grade",
                     f"{pfx} Remark",
@@ -737,12 +756,11 @@ class ReportExportService:
                 score_entry = score_map.get(str(s_id))
 
                 if score_entry is None or score_entry.get("is_score_missing", False):
-                    row.extend(["", "", "", "", "", ""] if is_full else ["", ""])
+                    row.extend(["", "", "", "", ""] if is_full else ["", ""])
                 else:
                     if is_full:
                         row.extend([
                             cls._format_num_for_csv(score_entry.get("ca_score")),
-                            cls._format_num_for_csv(score_entry.get("test_score")),
                             cls._format_num_for_csv(score_entry.get("exam_score")),
                             cls._format_num_for_csv(score_entry.get("total_score")),
                             cls._sanitize_csv_cell(score_entry.get("grade") or ""),
@@ -780,7 +798,7 @@ class ReportExportService:
                     stat_formatted = cls._format_num_for_csv(stat_val)
 
                 if is_full:
-                    stat_row.extend(["", "", "", stat_formatted, "", ""])
+                    stat_row.extend(["", "", stat_formatted, "", ""])
                 else:
                     stat_row.extend([stat_formatted, ""])
             stat_row.extend(["", "", "", ""])
@@ -792,7 +810,7 @@ class ReportExportService:
         class_avg_row = ["", "", "Cohort Class Average", ""]
         for col_def in columns:
             if is_full:
-                class_avg_row.extend(["", "", "", "", "", ""])
+                class_avg_row.extend(["", "", "", "", ""])
             else:
                 class_avg_row.extend(["", ""])
         class_avg_row.extend(["", "", class_avg_formatted, ""])

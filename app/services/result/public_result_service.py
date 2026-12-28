@@ -10,7 +10,7 @@ from app.models.academic_term import AcademicTerm
 from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
-from app.models.result_grading_band import ResultGradingBand
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.school import School
 from app.models.school_class import SchoolClass
 from app.models.scratch_card import ScratchCard
@@ -472,6 +472,26 @@ class PublicResultService:
             .all()
         )
 
+        # Enforce a single persisted CA/Exam assessment weight split across the entire run
+        distinct_weight_pairs = {
+            (sr.ca_weight, sr.exam_weight)
+            for sr in all_run_subject_results
+        }
+        if len(distinct_weight_pairs) > 1:
+            sorted_pairs = sorted(
+                distinct_weight_pairs,
+                key=lambda pair: (
+                    pair[0] is None,
+                    pair[0] if pair[0] is not None else 0,
+                    pair[1] is None,
+                    pair[1] if pair[1] is not None else 0,
+                ),
+            )
+            raise RuntimeError(
+                f"Inconsistent CA/Exam assessment weights detected for computation run {run.id}: "
+                f"{sorted_pairs}."
+            )
+
         subject_scores_map: Dict[int, List[int]] = {}
         for sr in all_run_subject_results:
             if not sr.is_score_missing:
@@ -532,11 +552,9 @@ class PublicResultService:
             serialized_subjects.append({
                 "subject_name": subj.name,
                 "ca_score": sr.ca_score,
-                "test_score": sr.test_score,
                 "exam_score": sr.exam_score,
                 "total_score": sr.total_score,
                 "ca_weight": sr.ca_weight,
-                "test_weight": sr.test_weight,
                 "exam_weight": sr.exam_weight,
                 "grade": sr.grade,
                 "remark": sr.remark,
@@ -577,16 +595,20 @@ class PublicResultService:
             for eval_rec, skill in psychomotor_rows
         ]
 
-        # 4. Retrieve school grading bands scale
-        grading_bands = (
-            db.session.query(ResultGradingBand)
-            .filter(ResultGradingBand.school_id == school.id)
+        # 4. Retrieve historical computation-run grading scale snapshot
+        snapshot_bands = (
+            db.session.query(ResultComputationRunGradingBand)
+            .filter(ResultComputationRunGradingBand.computation_run_id == run.id)
             .order_by(
-                ResultGradingBand.display_order.asc(),
-                ResultGradingBand.id.asc(),
+                ResultComputationRunGradingBand.display_order.asc(),
+                ResultComputationRunGradingBand.id.asc(),
             )
             .all()
         )
+        if not snapshot_bands:
+            raise RuntimeError(
+                f"Data integrity failure: Result computation run {run.id} has no grading scale snapshot records."
+            )
 
         serialized_grading_scale = [
             {
@@ -595,7 +617,7 @@ class PublicResultService:
                 "max_score": band.max_score,
                 "remark": band.remark,
             }
-            for band in grading_bands
+            for band in snapshot_bands
         ]
 
         # 5. Build final public-safe report payload

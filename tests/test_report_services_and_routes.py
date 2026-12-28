@@ -449,66 +449,66 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             sr_1_chem = StudentSubjectResult(
                 student_term_result_id=cls.tr_1.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_1.id, class_subject_offering_id=cls.off_chem.id, subject_id=cls.subj_chem.id,
-                ca_score=25, test_score=15, exam_score=45, total_score=85, is_score_missing=False, grade="A", remark="Excellent",
+                ca_score=40, exam_score=45, total_score=85, is_score_missing=False, grade="A", remark="Excellent",
             )
             sr_1_phy = StudentSubjectResult(
                 student_term_result_id=cls.tr_1.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_1.id, class_subject_offering_id=cls.off_phy.id, subject_id=cls.subj_phy.id,
-                ca_score=20, test_score=15, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Very Good",
+                ca_score=35, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Very Good",
             )
             sr_1_math = StudentSubjectResult(
                 student_term_result_id=cls.tr_1.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_1.id, class_subject_offering_id=cls.off_math.id, subject_id=cls.subj_math.id,
-                ca_score=28, test_score=18, exam_score=44, total_score=90, is_score_missing=False, grade="A", remark="Excellent",
+                ca_score=40, exam_score=50, total_score=90, is_score_missing=False, grade="A", remark="Excellent",
             )
             sr_1_eng = StudentSubjectResult(
                 student_term_result_id=cls.tr_1.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_1.id, class_subject_offering_id=cls.off_eng.id, subject_id=cls.subj_eng.id,
-                ca_score=20, test_score=10, exam_score=40, total_score=70, is_score_missing=False, grade="B", remark="Good",
+                ca_score=30, exam_score=40, total_score=70, is_score_missing=False, grade="B", remark="Good",
             )
 
             # Subject Results Student 2: CHM=70, PHY=65, MTH=75, ENG=70
             sr_2_chem = StudentSubjectResult(
                 student_term_result_id=cls.tr_2.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_2.id, class_subject_offering_id=cls.off_chem.id, subject_id=cls.subj_chem.id,
-                ca_score=20, test_score=15, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
+                ca_score=35, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
             )
             sr_2_phy = StudentSubjectResult(
                 student_term_result_id=cls.tr_2.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_2.id, class_subject_offering_id=cls.off_phy.id, subject_id=cls.subj_phy.id,
-                ca_score=18, test_score=12, exam_score=35, total_score=65, is_score_missing=False, grade="C", remark="Credit",
+                ca_score=30, exam_score=35, total_score=65, is_score_missing=False, grade="C", remark="Credit",
             )
             sr_2_math = StudentSubjectResult(
                 student_term_result_id=cls.tr_2.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_2.id, class_subject_offering_id=cls.off_math.id, subject_id=cls.subj_math.id,
-                ca_score=22, test_score=13, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
+                ca_score=35, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
             )
             sr_2_eng = StudentSubjectResult(
                 student_term_result_id=cls.tr_2.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_2.id, class_subject_offering_id=cls.off_eng.id, subject_id=cls.subj_eng.id,
-                ca_score=20, test_score=15, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
+                ca_score=35, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
             )
 
             # Subject Results Student 3: CHM=80, PHY=MISSING, MTH=70, ENG=MISSING
             sr_3_chem = StudentSubjectResult(
                 student_term_result_id=cls.tr_3.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_3.id, class_subject_offering_id=cls.off_chem.id, subject_id=cls.subj_chem.id,
-                ca_score=24, test_score=16, exam_score=40, total_score=80, is_score_missing=False, grade="A", remark="Excellent",
+                ca_score=40, exam_score=40, total_score=80, is_score_missing=False, grade="A", remark="Excellent",
             )
             sr_3_phy = StudentSubjectResult(
                 student_term_result_id=cls.tr_3.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_3.id, class_subject_offering_id=cls.off_phy.id, subject_id=cls.subj_phy.id,
-                ca_score=0, test_score=0, exam_score=0, total_score=0, is_score_missing=True, grade=None, remark=None,
+                ca_score=0, exam_score=0, total_score=0, is_score_missing=True, grade=None, remark=None,
             )
             sr_3_math = StudentSubjectResult(
                 student_term_result_id=cls.tr_3.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_3.id, class_subject_offering_id=cls.off_math.id, subject_id=cls.subj_math.id,
-                ca_score=20, test_score=15, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
+                ca_score=35, exam_score=35, total_score=70, is_score_missing=False, grade="B", remark="Good",
             )
             sr_3_eng = StudentSubjectResult(
                 student_term_result_id=cls.tr_3.id, computation_run_id=cls.run_published.id,
                 student_id=cls.stu_3.id, class_subject_offering_id=cls.off_eng.id, subject_id=cls.subj_eng.id,
-                ca_score=0, test_score=0, exam_score=0, total_score=0, is_score_missing=True, grade=None, remark=None,
+                ca_score=0, exam_score=0, total_score=0, is_score_missing=True, grade=None, remark=None,
             )
 
             subject_results = [
@@ -610,7 +610,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
     # Test 3: Summary and Full Detail Levels
     # =========================================================================
     def test_03_summary_and_full_detail_levels(self):
-        """3. Summary returns total_score & grade; Full returns CA, Test, Exam, Total, Grade, Remark."""
+        """3. Summary returns total_score & grade; Full returns CA, Exam, Total, Grade, Remark."""
         # A. Summary
         resp_sum = self.client.get(
             f"/api/reports/broadsheet?school_class_id={self.class_a1.id}&academic_term_id={self.term_a1.id}&detail_level=summary",
@@ -622,7 +622,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         self.assertIn("total_score", score_sum)
         self.assertIn("grade", score_sum)
         self.assertNotIn("ca_score", score_sum)
-        self.assertNotIn("test_score", score_sum)
         self.assertNotIn("exam_score", score_sum)
 
         # B. Full
@@ -633,8 +632,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         self.assertEqual(resp_full.status_code, 200)
         row_full = resp_full.get_json()["rows"][0]
         score_full = row_full["scores"][str(self.subj_chem.id)]
-        self.assertEqual(score_full["ca_score"], 25)
-        self.assertEqual(score_full["test_score"], 15)
+        self.assertEqual(score_full["ca_score"], 40)
         self.assertEqual(score_full["exam_score"], 45)
         self.assertEqual(score_full["total_score"], 85)
         self.assertEqual(score_full["grade"], "A")
@@ -710,7 +708,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         self.assertTrue(phy_score["is_score_missing"])
         self.assertIsNone(phy_score["total_score"])
         self.assertIsNone(phy_score["ca_score"])
-        self.assertIsNone(phy_score["test_score"])
         self.assertIsNone(phy_score["exam_score"])
         self.assertIsNone(phy_score["grade"])
 
@@ -1039,7 +1036,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             for off_idx, off in enumerate(offerings):
                 sr = StudentSubjectResult(
                     student_term_result_id=tr.id, computation_run_id=run_large.id, student_id=stu.id,
-                    class_subject_offering_id=off.id, subject_id=off.subject_id, ca_score=18, test_score=12,
+                    class_subject_offering_id=off.id, subject_id=off.subject_id, ca_score=30,
                     exam_score=30 + s_idx, total_score=60 + s_idx, is_score_missing=False, grade="B", remark="Good",
                 )
                 db.session.add(sr)
@@ -1303,8 +1300,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=conc_student.id,
             class_subject_offering_id=conc_offering.id,
             subject_id=self.subj_chem.id,
-            ca_score=25,
-            test_score=15,
+            ca_score=40,
             exam_score=45,
             total_score=85,
             is_score_missing=False,
@@ -1451,8 +1447,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=conc_student.id,
             class_subject_offering_id=conc_offering.id,
             subject_id=self.subj_chem.id,
-            ca_score=25,
-            test_score=15,
+            ca_score=40,
             exam_score=45,
             total_score=85,
             is_score_missing=False,
@@ -1674,8 +1669,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=self.stu_1.id,
             class_subject_offering_id=off_cross.id,
             subject_id=subj_b.id,
-            ca_score=15,
-            test_score=10,
+            ca_score=25,
             exam_score=25,
             total_score=50,
             is_score_missing=False,
@@ -1835,7 +1829,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             class_subject_offering_id=off_zeros.id,
             subject_id=self.subj_math.id,
             ca_score=0,
-            test_score=0,
             exam_score=0,
             total_score=0,
             is_score_missing=False,
@@ -1849,7 +1842,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             class_subject_offering_id=off_zeros.id,
             subject_id=self.subj_math.id,
             ca_score=0,
-            test_score=0,
             exam_score=0,
             total_score=0,
             is_score_missing=True,
@@ -1882,7 +1874,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_z = res_zero["subject_results"][0]
         self.assertFalse(sr_z["is_score_missing"])
         self.assertEqual(sr_z["ca_score"], 0)
-        self.assertEqual(sr_z["test_score"], 0)
         self.assertEqual(sr_z["exam_score"], 0)
         self.assertEqual(sr_z["total_score"], 0)
         self.assertEqual(sr_z["grade"], "F")
@@ -1894,7 +1885,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_m = res_missing["subject_results"][0]
         self.assertTrue(sr_m["is_score_missing"])
         self.assertIsNone(sr_m["ca_score"])
-        self.assertIsNone(sr_m["test_score"])
         self.assertIsNone(sr_m["exam_score"])
         self.assertIsNone(sr_m["total_score"])
         self.assertIsNone(sr_m["grade"])
@@ -2017,7 +2007,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=stu_incon.id,
             class_subject_offering_id=off_1.id,
             subject_id=self.subj_chem.id,
-            ca_score=20, test_score=15, exam_score=40, total_score=75,
+            ca_score=35, exam_score=40, total_score=75,
             is_score_missing=False, grade="B", remark="Good",
         )
         sr_2 = StudentSubjectResult(
@@ -2026,7 +2016,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=stu_incon.id,
             class_subject_offering_id=off_2.id,
             subject_id=self.subj_phy.id,
-            ca_score=20, test_score=15, exam_score=40, total_score=75,
+            ca_score=35, exam_score=40, total_score=75,
             is_score_missing=False, grade="B", remark="Good",
         )
         db.session.add_all([sr_1, sr_2])
@@ -2130,16 +2120,16 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         # Student 1 has results for both off_b1 and off_b2
         sr_b1_1 = StudentSubjectResult(
             student_term_result_id=tr_b1.id, computation_run_id=run_incon_b.id, student_id=stu_b1.id,
-            class_subject_offering_id=off_b1.id, subject_id=self.subj_chem.id, ca_score=20, test_score=15, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
+            class_subject_offering_id=off_b1.id, subject_id=self.subj_chem.id, ca_score=35, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
         )
         sr_b1_2 = StudentSubjectResult(
             student_term_result_id=tr_b1.id, computation_run_id=run_incon_b.id, student_id=stu_b1.id,
-            class_subject_offering_id=off_b2.id, subject_id=self.subj_phy.id, ca_score=20, test_score=15, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
+            class_subject_offering_id=off_b2.id, subject_id=self.subj_phy.id, ca_score=35, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
         )
         # Student 2 ONLY has results for off_b1 (missing off_b2!)
         sr_b2_1 = StudentSubjectResult(
             student_term_result_id=tr_b2.id, computation_run_id=run_incon_b.id, student_id=stu_b2.id,
-            class_subject_offering_id=off_b1.id, subject_id=self.subj_chem.id, ca_score=20, test_score=15, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
+            class_subject_offering_id=off_b1.id, subject_id=self.subj_chem.id, ca_score=35, exam_score=40, total_score=75, is_score_missing=False, grade="B", remark="Good",
         )
         db.session.add_all([sr_b1_1, sr_b1_2, sr_b2_1])
         db.session.flush()
@@ -2243,7 +2233,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=self.stu_1.id,
             class_subject_offering_id=off_foreign.id,
             subject_id=subj_foreign.id,
-            ca_score=20, test_score=10, exam_score=30, total_score=60,
+            ca_score=30, exam_score=30, total_score=60,
             is_score_missing=False, grade="B", remark="Good",
         )
         db.session.add(sr_for)
@@ -2420,7 +2410,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             student_id=stu_t25.id,
             class_subject_offering_id=off_t25.id,
             subject_id=self.subj_chem.id,
-            ca_score=24, test_score=16, exam_score=40, total_score=80,
+            ca_score=40, exam_score=40, total_score=80,
             is_score_missing=False, grade="A", remark="Excellent",
         )
         db.session.add(sr_t25)
@@ -2477,10 +2467,11 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_dup = MagicMock(spec=StudentSubjectResult)
         sr_dup.class_subject_offering_id = off_t25.id
         sr_dup.subject_id = self.subj_chem.id
-        sr_dup.ca_score = 24
-        sr_dup.test_score = 16
+        sr_dup.ca_score = 40
         sr_dup.exam_score = 40
         sr_dup.total_score = 80
+        sr_dup.ca_weight = 40
+        sr_dup.exam_weight = 60
         sr_dup.is_score_missing = False
 
         with patch.object(
@@ -2501,10 +2492,11 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_null_tot = MagicMock(spec=StudentSubjectResult)
         sr_null_tot.class_subject_offering_id = off_t25.id
         sr_null_tot.subject_id = self.subj_chem.id
-        sr_null_tot.ca_score = 20
-        sr_null_tot.test_score = 10
+        sr_null_tot.ca_score = 30
         sr_null_tot.exam_score = 40
         sr_null_tot.total_score = None  # INVALID
+        sr_null_tot.ca_weight = 40
+        sr_null_tot.exam_weight = 60
         sr_null_tot.is_score_missing = False
 
         with patch.object(
@@ -2520,14 +2512,15 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 )
             self.assertIn("has invalid score values", str(cm_null_tot.exception))
 
-        # Case B: total_score does not match sum of components (total != ca + test + exam)
+        # Case B: total_score does not match sum of components (total != ca + exam)
         sr_bad_sum = MagicMock(spec=StudentSubjectResult)
         sr_bad_sum.class_subject_offering_id = off_t25.id
         sr_bad_sum.subject_id = self.subj_chem.id
-        sr_bad_sum.ca_score = 20
-        sr_bad_sum.test_score = 10
+        sr_bad_sum.ca_score = 30
         sr_bad_sum.exam_score = 40
-        sr_bad_sum.total_score = 99  # INVALID: 20 + 10 + 40 = 70 != 99
+        sr_bad_sum.total_score = 99  # INVALID: 30 + 40 = 70 != 99
+        sr_bad_sum.ca_weight = 40
+        sr_bad_sum.exam_weight = 60
         sr_bad_sum.is_score_missing = False
 
         with patch.object(
@@ -2543,14 +2536,15 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 )
             self.assertIn("has invalid score values", str(cm_sum.exception))
 
-        # Case C: component score out of bounds (ca_score > 30)
+        # Case C: component score out of bounds (ca_score > ca_weight)
         sr_bad_ca = MagicMock(spec=StudentSubjectResult)
         sr_bad_ca.class_subject_offering_id = off_t25.id
         sr_bad_ca.subject_id = self.subj_chem.id
-        sr_bad_ca.ca_score = 35  # INVALID: max is 30
-        sr_bad_ca.test_score = 10
+        sr_bad_ca.ca_score = 45  # INVALID: max is 40
         sr_bad_ca.exam_score = 40
         sr_bad_ca.total_score = 85
+        sr_bad_ca.ca_weight = 40
+        sr_bad_ca.exam_weight = 60
         sr_bad_ca.is_score_missing = False
 
         with patch.object(
@@ -2577,10 +2571,11 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_dec = MagicMock(spec=StudentSubjectResult)
         sr_dec.class_subject_offering_id = self.off_chem.id
         sr_dec.subject_id = self.subj_chem.id
-        sr_dec.ca_score = Decimal("24")
-        sr_dec.test_score = Decimal("16")
+        sr_dec.ca_score = Decimal("40")
         sr_dec.exam_score = Decimal("40")
         sr_dec.total_score = Decimal("80")
+        sr_dec.ca_weight = 40
+        sr_dec.exam_weight = 60
         sr_dec.is_score_missing = False
         sr_dec.grade = "A"
         sr_dec.remark = "Excellent"
@@ -2589,9 +2584,10 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         sr_dec_missing.class_subject_offering_id = self.off_phy.id
         sr_dec_missing.subject_id = self.subj_phy.id
         sr_dec_missing.ca_score = 0
-        sr_dec_missing.test_score = 0
         sr_dec_missing.exam_score = 0
         sr_dec_missing.total_score = 0
+        sr_dec_missing.ca_weight = 40
+        sr_dec_missing.exam_weight = 60
         sr_dec_missing.is_score_missing = True
         sr_dec_missing.grade = None
         sr_dec_missing.remark = None
@@ -2635,8 +2631,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             self.assertEqual(stu["final_average"], 40.0)
 
             chem_res = next(s for s in stu["subject_results"] if s["class_subject_offering_id"] == self.off_chem.id)
-            self.assertEqual(chem_res["ca_score"], 24)
-            self.assertEqual(chem_res["test_score"], 16)
+            self.assertEqual(chem_res["ca_score"], 40)
             self.assertEqual(chem_res["exam_score"], 40)
             self.assertEqual(chem_res["total_score"], 80)
             self.assertFalse(chem_res["is_score_missing"])

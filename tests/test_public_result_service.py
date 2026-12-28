@@ -148,9 +148,8 @@ class TestPublicResultService(unittest.TestCase):
         # 6. Result Configuration & Grading Bands
         result_config = SchoolResultConfiguration(
             school_id=cls.school.id,
-            ca_weight=30,
-            test_weight=20,
-            exam_weight=50,
+            ca_weight=40,
+            exam_weight=60,
         )
         db.session.add(result_config)
 
@@ -245,10 +244,10 @@ class TestPublicResultService(unittest.TestCase):
 
         # 10. Raw Scores
         scores = [
-            StudentSubjectScore(class_subject_offering_id=cls.offering_math.id, student_id=cls.student_active.id, ca_score=25, test_score=18, exam_score=45, entered_by=cls.user_principal.id),
-            StudentSubjectScore(class_subject_offering_id=cls.offering_eng.id, student_id=cls.student_active.id, ca_score=22, test_score=15, exam_score=40, entered_by=cls.user_principal.id),
-            StudentSubjectScore(class_subject_offering_id=cls.offering_math.id, student_id=cls.student_blocked.id, ca_score=20, test_score=15, exam_score=40, entered_by=cls.user_principal.id),
-            StudentSubjectScore(class_subject_offering_id=cls.offering_eng.id, student_id=cls.student_blocked.id, ca_score=20, test_score=14, exam_score=38, entered_by=cls.user_principal.id),
+            StudentSubjectScore(class_subject_offering_id=cls.offering_math.id, student_id=cls.student_active.id, ca_score=40, exam_score=48, entered_by=cls.user_principal.id),
+            StudentSubjectScore(class_subject_offering_id=cls.offering_eng.id, student_id=cls.student_active.id, ca_score=37, exam_score=40, entered_by=cls.user_principal.id),
+            StudentSubjectScore(class_subject_offering_id=cls.offering_math.id, student_id=cls.student_blocked.id, ca_score=35, exam_score=40, entered_by=cls.user_principal.id),
+            StudentSubjectScore(class_subject_offering_id=cls.offering_eng.id, student_id=cls.student_blocked.id, ca_score=34, exam_score=38, entered_by=cls.user_principal.id),
         ]
         db.session.add_all(scores)
         db.session.flush()
