@@ -245,6 +245,11 @@ def get_score_sheet():
         )
         response_payload = {
             "class_subject_offering_id": sheet_data["class_subject_offering_id"],
+            "ca_weight": sheet_data["ca_weight"],
+            "exam_weight": sheet_data["exam_weight"],
+            "total_weight": sheet_data["total_weight"],
+            "weight_source": sheet_data["weight_source"],
+            "is_using_default_weights": sheet_data["is_using_default_weights"],
             "students": [
                 {
                     "student": serialize_score_sheet_student(item["student"]),

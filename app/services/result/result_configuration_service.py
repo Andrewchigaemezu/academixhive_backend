@@ -43,11 +43,14 @@ class ResultConfigurationService:
         return user
 
     @classmethod
-    def get_effective_weights(cls, school_id: int) -> Tuple[int, int]:
+    def get_effective_weight_metadata(cls, school_id: int) -> Dict[str, Any]:
         """
-        Returns the effective (ca_weight, exam_weight) for a school:
-        - Returns the saved SchoolResultConfiguration weights if present.
-        - Automatically falls back to system defaults (CA=40, Exam=60) otherwise.
+        Resolves effective CA/Exam weights and source metadata for a school from
+        one consistent configuration read:
+        - Returns saved SchoolResultConfiguration weights with weight_source="school"
+          and is_using_default_weights=False when a saved configuration exists.
+        - Otherwise returns system defaults (CA=40, Exam=60) with
+          weight_source="system_default" and is_using_default_weights=True.
         """
         if not school_id or not isinstance(school_id, int) or isinstance(school_id, bool) or school_id <= 0:
             raise ValueError("Valid school ID is required.")
@@ -58,12 +61,29 @@ class ResultConfigurationService:
             .first()
         )
         if config is not None:
-            return config.ca_weight, config.exam_weight
+            return {
+                "ca_weight": config.ca_weight,
+                "exam_weight": config.exam_weight,
+                "weight_source": "school",
+                "is_using_default_weights": False,
+            }
 
-        return (
-            SchoolResultConfiguration.DEFAULT_CA_WEIGHT,
-            SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT,
-        )
+        return {
+            "ca_weight": SchoolResultConfiguration.DEFAULT_CA_WEIGHT,
+            "exam_weight": SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT,
+            "weight_source": "system_default",
+            "is_using_default_weights": True,
+        }
+
+    @classmethod
+    def get_effective_weights(cls, school_id: int) -> Tuple[int, int]:
+        """
+        Returns the effective (ca_weight, exam_weight) for a school:
+        - Returns the saved SchoolResultConfiguration weights if present.
+        - Automatically falls back to system defaults (CA=40, Exam=60) otherwise.
+        """
+        metadata = cls.get_effective_weight_metadata(school_id)
+        return metadata["ca_weight"], metadata["exam_weight"]
 
     @classmethod
     def _validate_weight_value(cls, value: Any, name: str) -> int:
@@ -433,6 +453,110 @@ class ResultConfigurationService:
         except Exception:
             db.session.rollback()
             raise ValueError("Failed to create result configuration due to a database error.")
+
+        saved_bands = (
+            ResultGradingBand.query.filter_by(school_id=school_id)
+            .order_by(ResultGradingBand.display_order.asc(), ResultGradingBand.id.asc())
+            .all()
+        )
+
+        return config, saved_bands
+
+    @classmethod
+    def update_assessment_weights(
+        cls,
+        calling_user: Union[User, int],
+        school_id: int,
+        ca_weight: Any = _UNSET,
+        exam_weight: Any = _UNSET,
+        **kwargs: Any,
+    ) -> Tuple[SchoolResultConfiguration, List[ResultGradingBand]]:
+        """
+        Independently updates (or initializes) a school's CA/Exam assessment weights
+        without requiring, creating, modifying, or deleting grading bands:
+        - Enforces manage_result_settings permission and school ownership.
+        - Rejects unknown fields via kwargs.
+        - Validates any supplied ca_weight / exam_weight as strict integers in [1, 99]
+          (explicit None, booleans, floats, and strings are rejected).
+        - Acquires exclusive school lock before reading/writing SchoolResultConfiguration.
+        - If no configuration exists yet, defaults omitted component(s) to CA=40 / Exam=60
+          and creates SchoolResultConfiguration.
+        - If a configuration exists, preserves omitted component weight(s) from the saved row.
+        - Enforces ca_weight + exam_weight == 100 and verifies existing unfinalized raw scores
+          do not exceed any reduced cap.
+        - Commits atomically once (rolling back on any failure) and returns (config, bands).
+        """
+        if kwargs:
+            disallowed = ", ".join(sorted(kwargs.keys()))
+            raise ValueError(f"Fields not allowed: {disallowed}")
+
+        cls._require_permission(calling_user, school_id)
+
+        school = db.session.get(School, school_id)
+        if not school:
+            raise ValueError(f"School with ID {school_id} not found.")
+
+        parsed_ca = (
+            cls._validate_weight_value(ca_weight, "ca_weight")
+            if ca_weight is not _UNSET
+            else _UNSET
+        )
+        parsed_exam = (
+            cls._validate_weight_value(exam_weight, "exam_weight")
+            if exam_weight is not _UNSET
+            else _UNSET
+        )
+
+        try:
+            ScoreEntryControlLockService.lock_school_exclusive(school_id)
+
+            config = (
+                SchoolResultConfiguration.query.filter_by(school_id=school_id)
+                .populate_existing()
+                .first()
+            )
+
+            default_ca = (
+                config.ca_weight
+                if config is not None
+                else SchoolResultConfiguration.DEFAULT_CA_WEIGHT
+            )
+            default_exam = (
+                config.exam_weight
+                if config is not None
+                else SchoolResultConfiguration.DEFAULT_EXAM_WEIGHT
+            )
+
+            eff_ca = parsed_ca if parsed_ca is not _UNSET else default_ca
+            eff_exam = parsed_exam if parsed_exam is not _UNSET else default_exam
+
+            if eff_ca + eff_exam != SchoolResultConfiguration.TOTAL_WEIGHT:
+                raise ValueError(
+                    f"ca_weight and exam_weight must add up to {SchoolResultConfiguration.TOTAL_WEIGHT} "
+                    f"(received {eff_ca} + {eff_exam} = {eff_ca + eff_exam})."
+                )
+
+            if config is None or (eff_ca, eff_exam) != (config.ca_weight, config.exam_weight):
+                cls._validate_no_conflicting_raw_scores_for_weights(school_id, eff_ca, eff_exam)
+
+            if config is None:
+                config = SchoolResultConfiguration(
+                    school_id=school_id,
+                    ca_weight=eff_ca,
+                    exam_weight=eff_exam,
+                )
+                db.session.add(config)
+            else:
+                config.ca_weight = eff_ca
+                config.exam_weight = eff_exam
+
+            db.session.commit()
+        except ValueError:
+            db.session.rollback()
+            raise
+        except Exception:
+            db.session.rollback()
+            raise ValueError("Failed to update assessment weights due to a database error.")
 
         saved_bands = (
             ResultGradingBand.query.filter_by(school_id=school_id)

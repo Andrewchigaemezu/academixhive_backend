@@ -830,8 +830,15 @@ class StudentSubjectScoreService:
                 "score": score,
             })
 
+        weight_meta = ResultConfigurationService.get_effective_weight_metadata(school_id)
+
         return {
             "class_subject_offering_id": offering.id,
+            "ca_weight": weight_meta["ca_weight"],
+            "exam_weight": weight_meta["exam_weight"],
+            "total_weight": weight_meta["ca_weight"] + weight_meta["exam_weight"],
+            "weight_source": weight_meta["weight_source"],
+            "is_using_default_weights": weight_meta["is_using_default_weights"],
             "students": students_data,
         }
 

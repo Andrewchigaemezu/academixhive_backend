@@ -162,6 +162,38 @@ def create_result_configuration():
         return jsonify({"error": str(e)}), 400
 
 
+@result_configuration_bp.patch("/academic/result-configuration")
+@auth_required
+def update_result_configuration_weights():
+    data = request.get_json(silent=True)
+    if data is None or not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+
+    allowed_fields = {"ca_weight", "exam_weight"}
+    disallowed_keys = [k for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+
+    weight_kwargs = {}
+    if "ca_weight" in data:
+        weight_kwargs["ca_weight"] = data["ca_weight"]
+    if "exam_weight" in data:
+        weight_kwargs["exam_weight"] = data["exam_weight"]
+
+    try:
+        target_school = _resolve_target_school()
+        config, bands = ResultConfigurationService.update_assessment_weights(
+            calling_user=g.current_user,
+            school_id=target_school.id,
+            **weight_kwargs,
+        )
+        return jsonify(serialize_result_configuration(config, bands, school_id=target_school.id)), 200
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @result_configuration_bp.post("/academic/result-configuration/sync")
 @auth_required
 def sync_result_configuration():

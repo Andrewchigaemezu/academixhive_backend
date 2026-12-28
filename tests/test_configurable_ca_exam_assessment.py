@@ -2347,6 +2347,396 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         tr.join(timeout=10)
         self.assertEqual(conc_errors, [])
 
+    def test_17_score_sheet_endpoint_exposes_effective_ca_exam_weights_and_tenant_isolation(self):
+        """GET /api/student-subject-scores/score-sheet exposes effective school CA/Exam weights to authorized callers and enforces tenant isolation."""
+        # 1. Direct service contract & single-read query check for unconfigured school (40/60, system_default, True)
+        from sqlalchemy import event
+
+        self.assertEqual(
+            ResultConfigurationService.get_effective_weight_metadata(self.school_a.id),
+            {
+                "ca_weight": 40,
+                "exam_weight": 60,
+                "weight_source": "system_default",
+                "is_using_default_weights": True,
+            },
+        )
+        self.assertEqual(ResultConfigurationService.get_effective_weights(self.school_a.id), (40, 60))
+
+        # Unconfigured School A returns system default 40/60 metadata to its assigned Teacher
+        # even though Teacher lacks manage_result_settings permission on /result-configuration
+        res_cfg_forbidden = self.client.get(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_teacher_a),
+        )
+        self.assertEqual(res_cfg_forbidden.status_code, 403)
+
+        config_queries = []
+
+        def _count_cfg_queries(_conn, _cursor, statement, _params, _context, _exec):
+            if "school_result_configurations" in statement.lower():
+                config_queries.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", _count_cfg_queries)
+        try:
+            res_default = self.client.get(
+                f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_a.id}",
+                headers=self._headers(self.token_teacher_a),
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", _count_cfg_queries)
+
+        self.assertEqual(len(config_queries), 1, f"Expected single config read, saw {config_queries}")
+        self.assertEqual(res_default.status_code, 200)
+        default_data = res_default.get_json()
+        self.assertEqual(default_data["class_subject_offering_id"], self.offering_a.id)
+        self.assertEqual(default_data["ca_weight"], 40)
+        self.assertEqual(default_data["exam_weight"], 60)
+        self.assertEqual(default_data["total_weight"], 100)
+        self.assertEqual(default_data["weight_source"], "system_default")
+        self.assertTrue(default_data["is_using_default_weights"])
+        self.assertEqual(len(default_data["students"]), 2)
+
+        # 2. Configure School A with custom 30/70 weights and verify single-read metadata + get_effective_weights compatibility
+        ResultConfigurationService.create_initial_configuration(
+            calling_user=self.user_principal_a,
+            school_id=self.school_a.id,
+            ca_weight=30,
+            exam_weight=70,
+            bands=STANDARD_BANDS,
+        )
+        self.assertEqual(
+            ResultConfigurationService.get_effective_weight_metadata(self.school_a.id),
+            {
+                "ca_weight": 30,
+                "exam_weight": 70,
+                "weight_source": "school",
+                "is_using_default_weights": False,
+            },
+        )
+        self.assertEqual(ResultConfigurationService.get_effective_weights(self.school_a.id), (30, 70))
+
+        config_queries.clear()
+        event.listen(db.engine, "before_cursor_execute", _count_cfg_queries)
+        try:
+            res_custom_teacher = self.client.get(
+                f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_a.id}",
+                headers=self._headers(self.token_teacher_a),
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", _count_cfg_queries)
+
+        self.assertEqual(len(config_queries), 1, f"Expected single config read, saw {config_queries}")
+        self.assertEqual(res_custom_teacher.status_code, 200)
+        custom_data = res_custom_teacher.get_json()
+        self.assertEqual(custom_data["ca_weight"], 30)
+        self.assertEqual(custom_data["exam_weight"], 70)
+        self.assertEqual(custom_data["total_weight"], 100)
+        self.assertEqual(custom_data["weight_source"], "school")
+        self.assertFalse(custom_data["is_using_default_weights"])
+
+        res_custom_principal = self.client.get(
+            f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_a.id}",
+            headers=self._headers(self.token_principal_a),
+        )
+        self.assertEqual(res_custom_principal.status_code, 200)
+        self.assertEqual(res_custom_principal.get_json()["ca_weight"], 30)
+        self.assertEqual(res_custom_principal.get_json()["exam_weight"], 70)
+
+        # 3. Tenant isolation: School B configured with 80/20 remains isolated from School A Teacher and Principal
+        ResultConfigurationService.create_initial_configuration(
+            calling_user=self.user_principal_b,
+            school_id=self.school_b.id,
+            ca_weight=80,
+            exam_weight=20,
+            bands=STANDARD_BANDS,
+        )
+        self.assertEqual(
+            ResultConfigurationService.get_effective_weight_metadata(self.school_b.id),
+            {
+                "ca_weight": 80,
+                "exam_weight": 20,
+                "weight_source": "school",
+                "is_using_default_weights": False,
+            },
+        )
+        self.assertEqual(ResultConfigurationService.get_effective_weights(self.school_b.id), (80, 20))
+
+        res_cross_teacher = self.client.get(
+            f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_b.id}",
+            headers=self._headers(self.token_teacher_a),
+        )
+        self.assertEqual(res_cross_teacher.status_code, 403)
+
+        res_cross_principal = self.client.get(
+            f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_b.id}",
+            headers=self._headers(self.token_principal_a),
+        )
+        self.assertEqual(res_cross_principal.status_code, 403)
+
+        # 4. School B's own Teacher sees School B's 80/20 weights with total_weight=100
+        res_school_b = self.client.get(
+            f"/api/student-subject-scores/score-sheet?class_subject_offering_id={self.offering_b.id}",
+            headers=self._headers(self.token_teacher_b),
+        )
+        self.assertEqual(res_school_b.status_code, 200)
+        school_b_data = res_school_b.get_json()
+        self.assertEqual(school_b_data["ca_weight"], 80)
+        self.assertEqual(school_b_data["exam_weight"], 20)
+        self.assertEqual(school_b_data["total_weight"], 100)
+        self.assertEqual(school_b_data["weight_source"], "school")
+        self.assertFalse(school_b_data["is_using_default_weights"])
+
+    def test_18_patch_assessment_weights_independent_lifecycle_and_concurrency(self):
+        """PATCH /api/academic/result-configuration updates or initializes CA/Exam weights independently without modifying grading bands."""
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from app.models.result_grading_band import ResultGradingBand
+        from app.services.academic.score_entry_control_lock_service import (
+            ScoreEntryControlLockService,
+        )
+
+        # 1. School A has pre-existing grading bands ONLY (no SchoolResultConfiguration row)
+        band_a1 = ResultGradingBand(
+            school_id=self.school_a.id,
+            grade="A",
+            min_score=70,
+            max_score=100,
+            remark="Excellent",
+            display_order=1,
+        )
+        band_a2 = ResultGradingBand(
+            school_id=self.school_a.id,
+            grade="F",
+            min_score=0,
+            max_score=69,
+            remark="Fail",
+            display_order=2,
+        )
+        db.session.add_all([band_a1, band_a2])
+        db.session.commit()
+        orig_band_ids = [band_a1.id, band_a2.id]
+
+        # Empty PATCH {} initializes default 40/60 configuration without touching grading bands
+        res_default = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_a),
+            json={},
+        )
+        self.assertEqual(res_default.status_code, 200)
+        d_data = res_default.get_json()
+        self.assertEqual((d_data["ca_weight"], d_data["exam_weight"], d_data["total_weight"]), (40, 60, 100))
+        self.assertEqual(d_data["weight_source"], "school")
+        self.assertFalse(d_data["is_using_default_weights"])
+        self.assertEqual([b["id"] for b in d_data["grading_bands"]], orig_band_ids)
+
+        # 2. Update existing school weights to 30/70 without submitting grading bands
+        res_upd = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_a),
+            json={"ca_weight": 30, "exam_weight": 70},
+        )
+        self.assertEqual(res_upd.status_code, 200)
+        u_data = res_upd.get_json()
+        self.assertEqual((u_data["ca_weight"], u_data["exam_weight"], u_data["total_weight"]), (30, 70, 100))
+        self.assertEqual([b["id"] for b in u_data["grading_bands"]], orig_band_ids)
+
+        # 3. Partial update preserves omitted weight:
+        #    omitting exam_weight keeps 70 (30 + 70 = 100 succeeds; 40 + 70 = 110 fails)
+        res_partial_ok = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_a),
+            json={"ca_weight": 30},
+        )
+        self.assertEqual(res_partial_ok.status_code, 200)
+        self.assertEqual(
+            (res_partial_ok.get_json()["ca_weight"], res_partial_ok.get_json()["exam_weight"]),
+            (30, 70),
+        )
+
+        res_partial_bad_sum = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_a),
+            json={"ca_weight": 40},
+        )
+        self.assertEqual(res_partial_bad_sum.status_code, 400)
+        self.assertIn("add up to 100", res_partial_bad_sum.get_json()["error"])
+
+        # 4. Weight-only creation on School B (0 grading bands): PATCH {50/50} succeeds and keeps 0 bands
+        res_b_init = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_b),
+            json={"ca_weight": 50, "exam_weight": 50},
+        )
+        self.assertEqual(res_b_init.status_code, 200)
+        b_data = res_b_init.get_json()
+        self.assertEqual((b_data["ca_weight"], b_data["exam_weight"], b_data["total_weight"]), (50, 50, 100))
+        self.assertEqual(b_data["grading_bands"], [])
+        self.assertEqual(ResultGradingBand.query.filter_by(school_id=self.school_b.id).count(), 0)
+
+        # Partial init on unconfigured school uses 40/60 defaults for omitted component
+        SchoolResultConfiguration.query.filter_by(school_id=self.school_b.id).delete()
+        db.session.commit()
+        res_b_partial_init = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_b),
+            json={"ca_weight": 40},
+        )
+        self.assertEqual(res_b_partial_init.status_code, 200)
+        self.assertEqual(
+            (res_b_partial_init.get_json()["ca_weight"], res_b_partial_init.get_json()["exam_weight"]),
+            (40, 60),
+        )
+
+        # 5. Reject invalid types, nulls, ranges, disallowed fields, and bad totals
+        invalid_payloads = [
+            {"ca_weight": None, "exam_weight": 60},
+            {"ca_weight": True, "exam_weight": 99},
+            {"ca_weight": "40", "exam_weight": 60},
+            {"ca_weight": 40.5, "exam_weight": 59.5},
+            {"ca_weight": 0, "exam_weight": 100},
+            {"ca_weight": 100, "exam_weight": 0},
+            {"ca_weight": 40, "exam_weight": 59},
+            {"ca_weight": 40, "exam_weight": 60, "bands": []},
+        ]
+        for bad_payload in invalid_payloads:
+            res_bad = self.client.patch(
+                "/api/academic/result-configuration",
+                headers=self._headers(self.token_principal_a),
+                json=bad_payload,
+            )
+            self.assertEqual(res_bad.status_code, 400, f"Expected 400 for {bad_payload}, got {res_bad.status_code}")
+
+        # 6. Permissions & tenant isolation
+        res_teacher_forbidden = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_teacher_a),
+            json={"ca_weight": 40, "exam_weight": 60},
+        )
+        self.assertEqual(res_teacher_forbidden.status_code, 403)
+
+        res_cross_tenant = self.client.patch(
+            f"/api/academic/result-configuration?school_id={self.school_b.id}",
+            headers=self._headers(self.token_principal_a),
+            json={"ca_weight": 60, "exam_weight": 40},
+        )
+        self.assertEqual(res_cross_tenant.status_code, 403)
+
+        res_super_admin = self.client.patch(
+            f"/api/academic/result-configuration?school_id={self.school_b.id}",
+            headers=self._headers(self.token_super_admin),
+            json={"ca_weight": 80, "exam_weight": 20},
+        )
+        self.assertEqual(res_super_admin.status_code, 200)
+        self.assertEqual(
+            (res_super_admin.get_json()["ca_weight"], res_super_admin.get_json()["exam_weight"]),
+            (80, 20),
+        )
+
+        # 7. Existing unfinalized raw-score conflict protection
+        score_res = self.client.post(
+            "/api/student-subject-scores",
+            headers=self._headers(self.token_teacher_b),
+            json={
+                "student_id": self.student_b1.id,
+                "class_subject_offering_id": self.offering_b.id,
+                "ca_score": 75,
+                "exam_score": 15,
+            },
+        )
+        self.assertEqual(score_res.status_code, 201)
+
+        res_conflict = self.client.patch(
+            f"/api/academic/result-configuration?school_id={self.school_b.id}",
+            headers=self._headers(self.token_principal_b),
+            json={"ca_weight": 40, "exam_weight": 60},
+        )
+        self.assertEqual(res_conflict.status_code, 400)
+        self.assertIn("exceed these limits", res_conflict.get_json()["error"])
+
+        # 8. School exclusive locking serializes concurrent score mutation behind weight update
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+        events = []
+        conc_errors = []
+        principal_a_id = self.user_principal_a.id
+        teacher_a_id = self.user_teacher_a.id
+        school_a_id = self.school_a.id
+        offering_a_id = self.offering_a.id
+        student_a1_id = self.student_a1.id
+        orig_lock_exclusive = ScoreEntryControlLockService.lock_school_exclusive
+
+        def _paused_exclusive(sid: int):
+            locked_school = orig_lock_exclusive(sid)
+            if sid == school_a_id and not lock_held.is_set():
+                lock_held.set()
+                release_lock.wait(timeout=5)
+            return locked_school
+
+        def _weight_worker():
+            with self.app.app_context():
+                try:
+                    caller = db.session.get(User, principal_a_id)
+                    ResultConfigurationService.update_assessment_weights(
+                        calling_user=caller,
+                        school_id=school_a_id,
+                        ca_weight=80,
+                        exam_weight=20,
+                    )
+                    events.append("weight_committed")
+                except Exception as exc:
+                    db.session.rollback()
+                    conc_errors.append(f"weight_worker: {exc}")
+                finally:
+                    db.session.remove()
+
+        def _score_worker():
+            if not lock_held.wait(timeout=5):
+                conc_errors.append("Timed out waiting for lock_held")
+                return
+            with self.app.app_context():
+                try:
+                    caller = db.session.get(User, teacher_a_id)
+                    StudentSubjectScoreService.create_score(
+                        calling_user=caller,
+                        student_id=student_a1_id,
+                        class_subject_offering_id=offering_a_id,
+                        ca_score=75,
+                        exam_score=15,
+                    )
+                    events.append("score_committed")
+                except Exception as exc:
+                    db.session.rollback()
+                    conc_errors.append(f"score_worker: {exc}")
+                finally:
+                    db.session.remove()
+
+        with patch.object(
+            ScoreEntryControlLockService,
+            "lock_school_exclusive",
+            side_effect=_paused_exclusive,
+        ):
+            tw = threading.Thread(target=_weight_worker)
+            ts = threading.Thread(target=_score_worker)
+            tw.start()
+            self.assertTrue(lock_held.wait(timeout=5))
+            ts.start()
+            time.sleep(0.2)
+            self.assertEqual(events, [], "Score creation must wait behind School FOR UPDATE lock")
+            release_lock.set()
+            tw.join(timeout=5)
+            ts.join(timeout=5)
+
+        self.assertEqual(conc_errors, [])
+        self.assertEqual(events, ["weight_committed", "score_committed"])
+        self.assertEqual(ResultConfigurationService.get_effective_weights(school_a_id), (80, 20))
+        self.assertEqual(
+            [b.id for b in ResultGradingBand.query.filter_by(school_id=school_a_id).order_by(ResultGradingBand.display_order.asc()).all()],
+            orig_band_ids,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
