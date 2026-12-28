@@ -1,0 +1,622 @@
+import logging
+import os
+import secrets
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+import psycopg
+from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
+from werkzeug.security import generate_password_hash
+
+from app import create_app
+from app.extensions import db
+from app.models.role import Role
+from app.models.permission import Permission
+from app.models.role_permission import RolePermission
+from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
+from app.models.user import User
+from app.models.user_role import UserRole
+from app.models.verification_code import VerificationPurpose
+from app.services.auth.auth_service import AuthService
+from app.services.auth.school_access_code_service import SchoolAccessCodeService
+from app.services.auth.school_registration_service import SchoolRegistrationService
+from app.services.auth.verification_service import VerificationService
+
+logger = logging.getLogger(__name__)
+
+
+class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
+    """
+    Focused reliability and safety tests for SchoolAccessCodeService:
+    1. Genuine hash uniqueness collision and successful retry.
+    2. Non-collision IntegrityError without repeated retries.
+    3. Unexpected generation persistence failure and session recovery.
+    4. Revocation commit failure, rollback, and session recovery.
+    5. Invalid revocation reason types and excessive length.
+    6. Both expiration arguments supplied together.
+    7. Naive and timezone-aware expiration timestamps.
+    8. Issuer isolation and ownership preservation after revocation.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        raw_db_url = os.environ.get("DATABASE_URL")
+        if not raw_db_url:
+            from app.config import Config
+            raw_db_url = Config.DATABASE_URL
+        if not raw_db_url:
+            raise RuntimeError("DATABASE_URL is not set.")
+        cls.psycopg_conn_str = raw_db_url.replace("postgresql+psycopg://", "postgresql://")
+
+        cls.schema_name = f"test_ac_rel_{int(time.time())}_{secrets.token_hex(4)}"
+        raw_conn = psycopg.connect(cls.psycopg_conn_str)
+        raw_conn.autocommit = True
+        with raw_conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {cls.schema_name};")
+        raw_conn.close()
+
+        cls.app = create_app()
+        cls.app.config["DONEDU_ENV"] = "testing"
+        cls.app.config["TESTING"] = True
+        cls.app_context = cls.app.app_context()
+        cls.app_context.push()
+
+        db.engine.dispose()
+
+        def set_search_path_on_connect(dbapi_connection, connection_record):
+            with dbapi_connection.cursor() as cursor:
+                cursor.execute(f"SET search_path TO {cls.schema_name};")
+
+        def set_search_path_on_checkout(dbapi_connection, connection_record, connection_proxy):
+            with dbapi_connection.cursor() as cursor:
+                cursor.execute(f"SET search_path TO {cls.schema_name};")
+
+        cls._on_connect = set_search_path_on_connect
+        cls._on_checkout = set_search_path_on_checkout
+        event.listen(db.engine, "connect", cls._on_connect)
+        event.listen(db.engine, "checkout", cls._on_checkout)
+
+        db.create_all()
+
+        hashed_password = generate_password_hash("TestPassword123!")
+
+        cls.role_super_admin = Role(name="SUPER_ADMIN")
+        cls.role_principal = Role(name="PRINCIPAL")
+        cls.role_teacher = Role(name="TEACHER")
+        db.session.add_all([cls.role_super_admin, cls.role_principal, cls.role_teacher])
+        db.session.flush()
+
+        perms = {
+            "manage_school": "Manage core school info",
+            "view_users": "View user accounts",
+            "manage_users": "Manage user accounts",
+        }
+        for p_name, p_desc in perms.items():
+            p = Permission(name=p_name, description=p_desc)
+            db.session.add(p)
+            db.session.flush()
+            db.session.add(RolePermission(role_id=cls.role_super_admin.id, permission_id=p.id))
+
+        cls.super_admin_a = User(
+            full_name="Super Admin Alpha",
+            email="sa_alpha@donec.test",
+            phone="08011110001",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+            must_change_password=False,
+        )
+        cls.super_admin_b = User(
+            full_name="Super Admin Beta",
+            email="sa_beta@donec.test",
+            phone="08022220001",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+            must_change_password=False,
+        )
+        db.session.add_all([cls.super_admin_a, cls.super_admin_b])
+        db.session.flush()
+
+        db.session.add(UserRole(user_id=cls.super_admin_a.id, role_id=cls.role_super_admin.id, school_id=None))
+        db.session.add(UserRole(user_id=cls.super_admin_b.id, role_id=cls.role_super_admin.id, school_id=None))
+        db.session.commit()
+
+        cls.client = cls.app.test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            db.session.remove()
+            try:
+                if hasattr(cls, "_on_connect"):
+                    event.remove(db.engine, "connect", cls._on_connect)
+                if hasattr(cls, "_on_checkout"):
+                    event.remove(db.engine, "checkout", cls._on_checkout)
+            except Exception:
+                pass
+            db.engine.dispose()
+            raw_conn = psycopg.connect(cls.psycopg_conn_str)
+            raw_conn.autocommit = True
+            with raw_conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA IF EXISTS {cls.schema_name} CASCADE;")
+            raw_conn.close()
+        finally:
+            cls.app_context.pop()
+
+    def setUp(self):
+        db.session.execute(text(f"SET search_path TO {self.schema_name};"))
+
+    def tearDown(self):
+        db.session.rollback()
+
+    def _setup_verification_code(self, email: str) -> str:
+        plaintext_code, _ = VerificationService.generate_code(
+            email=email.strip().lower(),
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            exact_scope=True,
+        )
+        return plaintext_code
+
+    def test_01_genuine_hash_collision_retry_and_success(self):
+        """Genuine code_hash collision triggers rollback and retry; succeeds on subsequent attempt."""
+        first_code = "DONEC-COLL-1111-2222-3333"
+        second_code = "DONEC-COLL-4444-5555-6666"
+
+        real_commit = db.session.commit
+        commit_calls = 0
+
+        # Simulate collision on first commit attempt:
+        # DB raises IntegrityError with uq_school_access_codes_code_hash
+        def mock_commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                orig_exc = Exception(
+                    'duplicate key value violates unique constraint "uq_school_access_codes_code_hash"\n'
+                    'DETAIL: Key (code_hash)=(mock_hash) already exists.'
+                )
+                orig_exc.pgcode = "23505"
+                raise IntegrityError("INSERT INTO school_access_codes ...", [], orig_exc)
+            return real_commit()
+
+        with patch.object(
+            SchoolAccessCodeService,
+            "_generate_secure_code",
+            side_effect=[first_code, second_code],
+        ), patch.object(db.session, "commit", side_effect=mock_commit):
+            result = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+
+        self.assertEqual(commit_calls, 2)
+        self.assertEqual(result["code"], second_code)
+        self.assertEqual(result["issuer_id"], self.super_admin_a.id)
+
+        # Confirm persisted record in DB
+        code_in_db = SchoolAccessCode.query.filter_by(id=result["id"]).first()
+        self.assertIsNotNone(code_in_db)
+        self.assertEqual(code_in_db.code_hash, SchoolAccessCodeService._hash_code(second_code))
+
+    def test_01b_genuine_hash_collision_exhausts_retries(self):
+        """Persistent hash collision across all 5 attempts raises RuntimeError with clean rollback."""
+        def mock_commit():
+            orig_exc = Exception(
+                'duplicate key value violates unique constraint "uq_school_access_codes_code_hash"'
+            )
+            orig_exc.pgcode = "23505"
+            raise IntegrityError("INSERT INTO school_access_codes ...", [], orig_exc)
+
+        with patch.object(db.session, "commit", side_effect=mock_commit):
+            with self.assertRaises(RuntimeError) as ctx:
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+            self.assertIn("Unable to generate a unique access code", str(ctx.exception))
+
+    def test_01c_is_code_hash_collision_sqlite_and_postgres_formats(self):
+        """_is_code_hash_collision correctly identifies collisions across SQLite and PostgreSQL formats."""
+        # 1. SQLite UNIQUE constraint failed on code_hash
+        sqlite_coll = IntegrityError(
+            "INSERT INTO school_access_codes ...",
+            [],
+            Exception("UNIQUE constraint failed: school_access_codes.code_hash"),
+        )
+        self.assertTrue(SchoolAccessCodeService._is_code_hash_collision(sqlite_coll))
+
+        # 2. PostgreSQL diagnostic constraint_name
+        pg_diag_orig = Exception('duplicate key value violates unique constraint "uq_school_access_codes_code_hash"')
+        pg_diag_orig.diag = MagicMock(constraint_name="uq_school_access_codes_code_hash")
+        pg_diag_orig.pgcode = "23505"
+        pg_coll = IntegrityError("INSERT INTO school_access_codes ...", [], pg_diag_orig)
+        self.assertTrue(SchoolAccessCodeService._is_code_hash_collision(pg_coll))
+
+        # 3. PostgreSQL pgcode 23505 with code_hash text
+        pg_text_orig = Exception('duplicate key value violates unique constraint on "code_hash"')
+        pg_text_orig.pgcode = "23505"
+        pg_text_coll = IntegrityError("INSERT INTO school_access_codes ...", [], pg_text_orig)
+        self.assertTrue(SchoolAccessCodeService._is_code_hash_collision(pg_text_coll))
+
+        # 4. SQLite UNIQUE collision on unrelated table/column (e.g. users.email)
+        sqlite_other = IntegrityError(
+            "INSERT INTO users ...",
+            [],
+            Exception("UNIQUE constraint failed: users.email"),
+        )
+        self.assertFalse(SchoolAccessCodeService._is_code_hash_collision(sqlite_other))
+
+        # 5. SQLite NOT NULL failure on code_hash (not a uniqueness collision)
+        sqlite_not_null = IntegrityError(
+            "INSERT INTO school_access_codes ...",
+            [],
+            Exception("NOT NULL constraint failed: school_access_codes.code_hash"),
+        )
+        self.assertFalse(SchoolAccessCodeService._is_code_hash_collision(sqlite_not_null))
+
+        # 6. PostgreSQL foreign key violation (pgcode 23503)
+        pg_fk_orig = Exception('violates foreign key constraint "school_access_codes_issuer_id_fkey"')
+        pg_fk_orig.pgcode = "23503"
+        pg_fk = IntegrityError("INSERT INTO school_access_codes ...", [], pg_fk_orig)
+        self.assertFalse(SchoolAccessCodeService._is_code_hash_collision(pg_fk))
+
+        # 7. PostgreSQL check constraint violation (pgcode 23514)
+        pg_ck_orig = Exception('violates check constraint "ck_school_access_codes_status_valid"')
+        pg_ck_orig.pgcode = "23514"
+        pg_ck = IntegrityError("INSERT INTO school_access_codes ...", [], pg_ck_orig)
+        self.assertFalse(SchoolAccessCodeService._is_code_hash_collision(pg_ck))
+
+    def test_02_non_collision_integrity_error_no_repeated_retries(self):
+        """Non-collision IntegrityError (e.g. FK constraint) surfaces immediately on attempt 1 without retry."""
+        real_commit = db.session.commit
+        commit_calls = 0
+
+        def mock_commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            orig_exc = Exception(
+                'insert or update on table "school_access_codes" violates foreign key constraint '
+                '"school_access_codes_issuer_id_fkey"\n'
+                'DETAIL: Key (issuer_id)=(999999) is not present in table "users".'
+            )
+            orig_exc.pgcode = "23503"
+            raise IntegrityError("INSERT INTO school_access_codes ...", [], orig_exc)
+
+        with patch.object(db.session, "commit", side_effect=mock_commit):
+            with self.assertRaises(IntegrityError):
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+
+        # Assert no repeated attempts were made (stopped immediately on attempt 1)
+        self.assertEqual(commit_calls, 1)
+
+    def test_03_unexpected_generation_persistence_failure_and_session_recovery(self):
+        """Unexpected Exception during commit triggers rollback and preserves session health."""
+        commit_calls = 0
+
+        def mock_commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            raise RuntimeError("Database connection reset unexpectedly.")
+
+        with patch.object(db.session, "commit", side_effect=mock_commit):
+            with self.assertRaises(RuntimeError) as ctx:
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+            self.assertIn("Database connection reset unexpectedly", str(ctx.exception))
+
+        self.assertEqual(commit_calls, 1)
+
+        # Verify session is clean and able to perform subsequent operations
+        user = db.session.get(User, self.super_admin_a.id)
+        self.assertIsNotNone(user)
+        self.assertEqual(user.email, "sa_alpha@donec.test")
+
+    def test_03b_lookup_failure_during_generation_rolls_back_and_recovers_session(self):
+        """Failure during initial hash lookup query triggers rollback and preserves session health."""
+        with patch.object(
+            db.Query,
+            "filter_by",
+            side_effect=RuntimeError("Database query timed out during code lookup."),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+            self.assertIn("Database query timed out during code lookup", str(ctx.exception))
+
+        # Confirm session recovers cleanly
+        user = db.session.get(User, self.super_admin_a.id)
+        self.assertIsNotNone(user)
+
+    def test_04_revocation_commit_failure_rollback_and_session_recovery(self):
+        """Failure during revocation commit rolls back session, leaving the code unrevoked."""
+        code_data = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        code_id = code_data["id"]
+
+        real_commit = db.session.commit
+
+        def mock_commit():
+            raise RuntimeError("Commit failure during revocation.")
+
+        with patch.object(db.session, "commit", side_effect=mock_commit):
+            with self.assertRaises(RuntimeError) as ctx:
+                SchoolAccessCodeService.revoke_access_code(
+                    self.super_admin_a,
+                    code_id=code_id,
+                    reason="Compromised",
+                )
+            self.assertIn("Commit failure during revocation", str(ctx.exception))
+
+        # Check code state after rollback: still ACTIVE, not REVOKED
+        db.session.expire_all()
+        code_in_db = db.session.get(SchoolAccessCode, code_id)
+        self.assertEqual(code_in_db.status, SchoolAccessCode.STATUS_ACTIVE)
+        self.assertIsNone(code_in_db.revoked_at)
+        self.assertIsNone(code_in_db.revocation_reason)
+
+    def test_04b_row_lock_query_failure_during_revocation_rolls_back_and_recovers_session(self):
+        """Failure during with_for_update row-lock query triggers rollback and recovers session."""
+        code_data = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        code_id = code_data["id"]
+
+        with patch.object(
+            db.Query,
+            "filter_by",
+            side_effect=RuntimeError("Lock acquisition timeout during revocation."),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=code_id)
+            self.assertIn("Lock acquisition timeout during revocation", str(ctx.exception))
+
+        # Confirm session recovers cleanly
+        db.session.expire_all()
+        code_in_db = db.session.get(SchoolAccessCode, code_id)
+        self.assertEqual(code_in_db.status, SchoolAccessCode.STATUS_ACTIVE)
+
+    def test_04c_revocation_validation_paths_rollback_and_session_recovery(self):
+        """Missing code, unauthorized issuer, and already-revoked code roll back session and raise expected errors."""
+        # 1. Missing code ID
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=999999)
+        self.assertIn("School access code with ID 999999 not found", str(ctx.exception))
+
+        # 2. Unauthorized issuer
+        code_data_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        code_id_a = code_data_a["id"]
+        with self.assertRaises(PermissionError) as ctx:
+            SchoolAccessCodeService.revoke_access_code(self.super_admin_b, code_id=code_id_a)
+        self.assertIn("Access denied: You are not authorized to revoke this access code", str(ctx.exception))
+
+        # 3. Successful revocation
+        rev_res = SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=code_id_a, reason="First revocation")
+        self.assertEqual(rev_res["status"], SchoolAccessCode.STATUS_REVOKED)
+
+        # 4. Already-revoked code
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=code_id_a)
+        self.assertIn("Access code is already revoked", str(ctx.exception))
+
+        # 5. Session remains clean and usable for subsequent operations
+        db.session.expire_all()
+        code_in_db = db.session.get(SchoolAccessCode, code_id_a)
+        self.assertEqual(code_in_db.status, SchoolAccessCode.STATUS_REVOKED)
+        self.assertEqual(code_in_db.revocation_reason, "First revocation")
+
+    def test_05_revocation_reason_validation_types_and_length(self):
+        """Revocation reason strictly rejects non-string types and strings exceeding 1000 characters."""
+        code_data = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        code_id = code_data["id"]
+
+        # 1. Invalid types
+        invalid_types = [123, True, False, ["some", "reason"], {"reason": "test"}]
+        for invalid_val in invalid_types:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolAccessCodeService.revoke_access_code(
+                    self.super_admin_a,
+                    code_id=code_id,
+                    reason=invalid_val,
+                )
+            self.assertIn("revocation reason must be a string", str(ctx.exception))
+
+        # 2. Excessive length (> 1000 chars)
+        too_long = "r" * 1001
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.revoke_access_code(
+                self.super_admin_a,
+                code_id=code_id,
+                reason=too_long,
+            )
+        self.assertIn("cannot exceed 1000 characters", str(ctx.exception))
+
+        # 3. Empty/whitespace string is normalized to None
+        code_data2 = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        rev2 = SchoolAccessCodeService.revoke_access_code(
+            self.super_admin_a,
+            code_id=code_data2["id"],
+            reason="   ",
+        )
+        self.assertIsNone(rev2["revocation_reason"])
+
+        # 4. Valid string up to 1000 chars succeeds
+        valid_reason = "Compromised key: " + "k" * 500
+        rev1 = SchoolAccessCodeService.revoke_access_code(
+            self.super_admin_a,
+            code_id=code_id,
+            reason=valid_reason,
+        )
+        self.assertEqual(rev1["status"], SchoolAccessCode.STATUS_REVOKED)
+        self.assertEqual(rev1["revocation_reason"], valid_reason)
+
+    def test_06_mutually_exclusive_expiration_arguments(self):
+        """Supplying both expires_in_days and expires_at is rejected as mutually exclusive."""
+        future_dt = datetime.now(timezone.utc) + timedelta(days=5)
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.generate_access_code(
+                self.super_admin_a,
+                expires_in_days=5,
+                expires_at=future_dt,
+            )
+        self.assertIn("Provide either 'expires_in_days' or 'expires_at', not both", str(ctx.exception))
+
+    def test_06b_list_access_codes_status_filter_validation(self):
+        """list_access_codes strictly rejects blank and invalid status values when supplied."""
+        # 1. Blank string rejection
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="")
+        self.assertIn("Invalid status ''", str(ctx.exception))
+
+        # 2. Whitespace-only string rejection
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="   ")
+        self.assertIn("Invalid status '   '", str(ctx.exception))
+
+        # 3. Non-string type rejection
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.list_access_codes(self.super_admin_a, status=123)
+        self.assertIn("status must be a string", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.list_access_codes(self.super_admin_a, status=True)
+        self.assertIn("status must be a string", str(ctx.exception))
+
+        # 4. Invalid status value rejection
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="NONEXISTENT")
+        self.assertIn("Invalid status 'NONEXISTENT'", str(ctx.exception))
+
+        # 5. Valid status succeeds and filters properly
+        res_active = SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="ACTIVE")
+        self.assertIsInstance(res_active["items"], list)
+        for item in res_active["items"]:
+            self.assertEqual(item["status"], "ACTIVE")
+
+        # 6. None status succeeds and returns items without status filter
+        res_all = SchoolAccessCodeService.list_access_codes(self.super_admin_a, status=None)
+        self.assertIsInstance(res_all["items"], list)
+
+    def test_07_expiration_timestamps_naive_and_aware_normalization(self):
+        """Expiration timestamps: past is rejected, naive is treated as UTC, aware is converted to UTC."""
+        now = datetime.now(timezone.utc)
+
+        # 1. Past aware datetime
+        past_aware = now - timedelta(hours=1)
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at=past_aware)
+        self.assertIn("expires_at must be in the future", str(ctx.exception))
+
+        # 2. Past naive datetime
+        past_naive = datetime(2020, 1, 1, 0, 0, 0)
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at=past_naive)
+        self.assertIn("expires_at must be in the future", str(ctx.exception))
+
+        # 3. Invalid non-datetime type
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at="2035-01-01T00:00:00Z")
+        self.assertIn("expires_at must be a valid datetime", str(ctx.exception))
+
+        # 4. Future naive datetime: treated as UTC
+        future_naive = datetime(2035, 8, 20, 14, 0, 0)
+        res_naive = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at=future_naive)
+        self.assertEqual(res_naive["expires_at"], "2035-08-20T14:00:00+00:00")
+
+        # 5. Future timezone-aware datetime with offset (+04:00): converted to UTC
+        tz_plus4 = timezone(timedelta(hours=4))
+        future_aware = datetime(2035, 8, 20, 18, 0, 0, tzinfo=tz_plus4)
+        res_aware = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at=future_aware)
+        # 18:00 +04:00 == 14:00 UTC
+        self.assertEqual(res_aware["expires_at"], "2035-08-20T14:00:00+00:00")
+
+    def test_07b_expiration_boundary_and_invalid_values(self):
+        """Expiration boundaries and invalid max_uses/expires_in_days values are strictly validated."""
+        now = datetime.now(timezone.utc)
+
+        # Boundary: expires_at == now is rejected (must be strictly in the future)
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_at=now)
+        self.assertIn("expires_at must be in the future", str(ctx.exception))
+
+        # Invalid expires_in_days: 0, negative, bool, string
+        for invalid_days in [0, -1, True, False, "seven"]:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=invalid_days)
+            self.assertIn("expires_in_days must be a positive integer", str(ctx.exception))
+
+        # Invalid max_uses: 0, negative, bool, string
+        for invalid_uses in [0, -3, True, False, "two"]:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolAccessCodeService.generate_access_code(self.super_admin_a, max_uses=invalid_uses)
+            self.assertIn("max_uses must be a positive integer", str(ctx.exception))
+
+    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
+    def test_08_issuer_isolation_and_ownership_preservation_after_revocation(self, mock_email):
+        """Cross-Super-Admin revocation is denied; revocation preserves existing School ownership."""
+        # 1. Super Admin A generates access code A
+        code_data_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        code_id_a = code_data_a["id"]
+        raw_code_a = code_data_a["code"]
+
+        # 2. Super Admin B cannot revoke Super Admin A's code
+        with self.assertRaises(PermissionError) as ctx:
+            SchoolAccessCodeService.revoke_access_code(
+                self.super_admin_b,
+                code_id=code_id_a,
+                reason="Malicious attempt",
+            )
+        self.assertIn("not authorized to revoke this access code", str(ctx.exception))
+
+        # 3. Register a school using code A
+        email = "preservation_test@donec.test"
+        vc = self._setup_verification_code(email)
+        reg_result = SchoolRegistrationService.register_school_with_access_code({
+            "school_name": "Ownership Preservation Academy",
+            "school_email": "preservation_school@donec.test",
+            "school_phone": "08088880001",
+            "school_address": "88 Preservation Road",
+            "applicant_name": "Preservation Principal",
+            "applicant_email": email,
+            "applicant_phone": "08088880002",
+            "verification_code": vc,
+            "access_code": raw_code_a,
+        })
+        school_id = reg_result["school"]["id"]
+
+        school_before = db.session.get(School, school_id)
+        self.assertEqual(school_before.owner_id, self.super_admin_a.id)
+        self.assertEqual(school_before.access_code_id, code_id_a)
+
+        # 4. Super Admin A revokes the code
+        rev_res = SchoolAccessCodeService.revoke_access_code(
+            self.super_admin_a,
+            code_id=code_id_a,
+            reason="Routine cycle",
+        )
+        self.assertEqual(rev_res["status"], SchoolAccessCode.STATUS_REVOKED)
+
+        # 5. Confirm existing School's owner_id and access_code_id are completely unchanged
+        db.session.expire_all()
+        school_after = db.session.get(School, school_id)
+        self.assertEqual(school_after.owner_id, self.super_admin_a.id)
+        self.assertEqual(school_after.access_code_id, code_id_a)
+
+        # Confirm redemption record is still linked and intact
+        redemption = SchoolAccessCodeRedemption.query.filter_by(school_id=school_id).first()
+        self.assertIsNotNone(redemption)
+        self.assertEqual(redemption.access_code_id, code_id_a)
+
+        # 6. Future registration attempts with the revoked code are denied
+        email2 = "preservation_test_denied@donec.test"
+        vc2 = self._setup_verification_code(email2)
+        with self.assertRaises(ValueError) as ctx:
+            SchoolRegistrationService.register_school_with_access_code({
+                "school_name": "Denied School",
+                "school_email": "denied_school@donec.test",
+                "school_phone": "08088880003",
+                "school_address": "89 Preservation Road",
+                "applicant_name": "Denied Principal",
+                "applicant_email": email2,
+                "applicant_phone": "08088880004",
+                "verification_code": vc2,
+                "access_code": raw_code_a,
+            })
+        self.assertIn("Access code has been revoked", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
