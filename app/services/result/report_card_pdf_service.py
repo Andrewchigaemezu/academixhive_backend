@@ -52,7 +52,7 @@ class _NumberedCanvas(canvas.Canvas):
         self.line(12 * mm, 12 * mm, A4[0] - 12 * mm, 12 * mm)
 
         # Footer text
-        left_text = "DONEC Student Term Report"
+        left_text = "AcademixHive Student Term Report"
         right_text = f"Page {self._pageNumber} of {page_count}"
         self.drawString(12 * mm, 8 * mm, left_text)
         self.drawRightString(A4[0] - 12 * mm, 8 * mm, right_text)

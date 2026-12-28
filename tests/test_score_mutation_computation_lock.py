@@ -54,7 +54,7 @@ class TestScoreMutationComputationLock(unittest.TestCase):
 
         # 2. Initialize Flask app with search_path pointing strictly to the isolated test schema
         cls.app = create_app()
-        cls.app.config["DONEDU_ENV"] = "testing"
+        cls.app.config["ACADEMIXHIVE_ENV"] = "testing"
         cls.app.config["TESTING"] = True
         cls.app_context = cls.app.app_context()
         cls.app_context.push()

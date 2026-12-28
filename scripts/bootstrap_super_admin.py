@@ -6,10 +6,10 @@ Usage:
         python scripts/bootstrap_super_admin.py
 
     With command-line options for name/email (password is always prompted securely):
-        python scripts/bootstrap_super_admin.py --full-name "Platform Admin" --email "superadmin@donedu.org"
+        python scripts/bootstrap_super_admin.py --full-name "Platform Admin" --email "superadmin@example.com"
 
     With optional phone:
-        python scripts/bootstrap_super_admin.py --full-name "Platform Admin" --email "superadmin@donedu.org" --phone "+2348000000000"
+        python scripts/bootstrap_super_admin.py --full-name "Platform Admin" --email "superadmin@example.com" --phone "+2348000000000"
 """
 
 import argparse
@@ -140,7 +140,7 @@ def bootstrap_super_admin(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Bootstrap initial platform-level SUPER_ADMIN account for DonEdu.",
+        description="Bootstrap initial platform-level SUPER_ADMIN account for AcademixHive.",
     )
     parser.add_argument(
         "--full-name",

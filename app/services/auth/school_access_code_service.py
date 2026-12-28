@@ -27,7 +27,7 @@ class SchoolAccessCodeService:
     """
 
     CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 unambiguous chars
-    CODE_PREFIX = "DONEC"
+    CODE_PREFIX = "ACADEMIXHIVE"
     DEFAULT_PAGE_SIZE = 20
     MAX_PAGE_SIZE = 100
     MAX_REVOCATION_REASON_LENGTH = 1000
@@ -97,7 +97,7 @@ class SchoolAccessCodeService:
     def _generate_secure_code(cls) -> str:
         """
         Generates a cryptographically secure access code:
-        e.g., DONEC-XXXX-XXXX-XXXX-XXXX (16 chars of entropy from 32-char alphabet = 80 bits).
+        e.g., ACADEMIXHIVE-XXXX-XXXX-XXXX-XXXX (16 chars of entropy from 32-char alphabet = 80 bits).
         """
         chunks = [
             "".join(secrets.choice(cls.CODE_ALPHABET) for _ in range(4))
@@ -185,8 +185,9 @@ class SchoolAccessCodeService:
                 if existing:
                     continue
 
-                # Masked preview for administrative identification
-                code_prefix = f"{raw_code[:11]}...{raw_code[-4:]}"
+                # Masked preview for administrative identification (fits within db.String(32))
+                prefix_head_len = len(cls.CODE_PREFIX) + 6
+                code_prefix = f"{raw_code[:prefix_head_len]}...{raw_code[-4:]}"
 
                 access_code = SchoolAccessCode(
                     code_hash=code_hash,

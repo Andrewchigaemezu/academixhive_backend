@@ -52,15 +52,14 @@ def create_app(config_class=None):
         config_class = get_config_for_env()
     app.config.from_object(config_class)
 
-    # Determine and normalize effective environment based solely on DONEDU_ENV
-    raw_env = app.config.get("DONEDU_ENV")
+    # Determine and normalize effective environment based solely on ACADEMIXHIVE_ENV
+    raw_env = app.config.get("ACADEMIXHIVE_ENV")
     if (raw_env is None or not str(raw_env).strip()) and app.config.get("TESTING") is True:
         effective_env = "testing"
     else:
         effective_env = resolve_environment(raw_env)
 
-    app.config["DONEDU_ENV"] = effective_env
-    app.config["DONEC_ENV"] = effective_env
+    app.config["ACADEMIXHIVE_ENV"] = effective_env
 
     # Validate verification settings after final effective configuration is loaded
     validate_verification_config(app.config)
@@ -141,7 +140,7 @@ def create_app(config_class=None):
         # In non-production environments (development or testing), details are only exposed
         # if explicitly permitted via EXPOSE_ERROR_DETAILS (default False) or if DEBUG is enabled in development.
         # TESTING=True does not independently expose exception details by default.
-        effective_env = app.config.get("DONEDU_ENV")
+        effective_env = app.config.get("ACADEMIXHIVE_ENV")
         is_non_production = effective_env in {"development", "testing"}
         permit_diagnostics = is_non_production and (
             bool(app.config.get("EXPOSE_ERROR_DETAILS", False))

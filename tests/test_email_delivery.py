@@ -53,7 +53,7 @@ class MockHTTPResponse:
 
 class TestEmailDelivery(unittest.TestCase):
     """
-    Automated test suite for DONEC email integration.
+    Automated test suite for AcademixHive email integration.
     Validates Sendliberty REST API delivery, Resend API delivery, configuration loading,
     precedence rules, provider selection, header-injection defense, personal-data redaction,
     HTTP status and network error handling, rate limits, caller compatibility, and concurrency.
@@ -262,9 +262,9 @@ class TestEmailDelivery(unittest.TestCase):
             _validate_sendliberty_url("https://sendliberty.com:999999/api/send")
         self.assertIn("malformed port or URL structure", str(ctx_oob_port.exception))
 
-        # Plain HTTP and non-standard ports are rejected when in production environment
-        with patch.dict(os.environ, {"ENV": "production", "FLASK_ENV": "production", "DONEDU_ENV": "production"}), \
-             patch.dict(self.app.config, {"DONEDU_ENV": "production", "DONEC_ENV": "production", "TESTING": False, "DEBUG": False}):
+        # Plain HTTP and non-standard ports are rejected when in production environment (ACADEMIXHIVE_ENV)
+        with patch.dict(os.environ, {"ENV": "production", "FLASK_ENV": "production", "ACADEMIXHIVE_ENV": "production"}), \
+             patch.dict(self.app.config, {"ACADEMIXHIVE_ENV": "production", "TESTING": False, "DEBUG": False}):
             with self.assertRaises(EmailConfigurationError) as ctx_prod:
                 _validate_sendliberty_url("http://sendliberty.com/api/send")
             self.assertIn("must use https scheme in production", str(ctx_prod.exception))
@@ -274,22 +274,22 @@ class TestEmailDelivery(unittest.TestCase):
             self.assertIn("non-standard ports in production", str(ctx_port.exception))
 
         # Unknown environments (e.g. 'staging', 'custom') strictly default to production-safe HTTPS validation
-        with patch.dict(os.environ, {"DONEDU_ENV": "staging", "ENV": "", "FLASK_ENV": ""}), \
-             patch.dict(self.app.config, {"DONEDU_ENV": "staging", "TESTING": False, "DEBUG": False}):
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "staging", "ENV": "", "FLASK_ENV": ""}), \
+             patch.dict(self.app.config, {"ACADEMIXHIVE_ENV": "staging", "TESTING": False, "DEBUG": False}):
             with self.assertRaises(EmailConfigurationError) as ctx_unk:
                 _validate_sendliberty_url("http://sendliberty.com/api/send")
             self.assertIn("must use https scheme in production", str(ctx_unk.exception))
 
         # Completely unset environment strictly defaults to production-safe HTTPS validation
-        with patch.dict(os.environ, {"DONEDU_ENV": "", "DONEC_ENV": "", "ENV": "", "FLASK_ENV": ""}), \
-             patch.dict(self.app.config, {"DONEDU_ENV": None, "DONEC_ENV": None, "TESTING": False, "DEBUG": False}):
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "", "ENV": "", "FLASK_ENV": ""}), \
+             patch.dict(self.app.config, {"ACADEMIXHIVE_ENV": None, "TESTING": False, "DEBUG": False}):
             with self.assertRaises(EmailConfigurationError) as ctx_unset:
                 _validate_sendliberty_url("http://sendliberty.com/api/send")
             self.assertIn("must use https scheme in production", str(ctx_unset.exception))
 
         # Explicit development and testing environments permit HTTP for approved local test hosts
-        with patch.dict(os.environ, {"DONEDU_ENV": "development"}), \
-             patch.dict(self.app.config, {"DONEDU_ENV": "development", "TESTING": False, "DEBUG": True}):
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "development"}), \
+             patch.dict(self.app.config, {"ACADEMIXHIVE_ENV": "development", "TESTING": False, "DEBUG": True}):
             self.assertEqual(
                 _validate_sendliberty_url("http://localhost:8000/api/send"),
                 "http://localhost:8000/api/send",
@@ -299,8 +299,8 @@ class TestEmailDelivery(unittest.TestCase):
                 "http://127.0.0.1:5000/api/send",
             )
 
-        with patch.dict(os.environ, {"DONEDU_ENV": "testing"}), \
-             patch.dict(self.app.config, {"DONEDU_ENV": "testing", "TESTING": True, "DEBUG": False}):
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "testing"}), \
+             patch.dict(self.app.config, {"ACADEMIXHIVE_ENV": "testing", "TESTING": True, "DEBUG": False}):
             self.assertEqual(
                 _validate_sendliberty_url("http://localhost:8000/api/send"),
                 "http://localhost:8000/api/send",

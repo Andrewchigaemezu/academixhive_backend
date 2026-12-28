@@ -58,7 +58,7 @@ class TestSchoolAccessCodesAndOwnership(unittest.TestCase):
 
         # 2. Initialize Flask app with search_path pointing strictly to the isolated test schema
         cls.app = create_app()
-        cls.app.config["DONEDU_ENV"] = "testing"
+        cls.app.config["ACADEMIXHIVE_ENV"] = "testing"
         cls.app.config["TESTING"] = True
         cls.app_context = cls.app.app_context()
         cls.app_context.push()
@@ -207,7 +207,7 @@ class TestSchoolAccessCodesAndOwnership(unittest.TestCase):
             expires_in_days=30,
         )
         self.assertIn("code", res)
-        self.assertTrue(res["code"].startswith("DONEC-"))
+        self.assertTrue(res["code"].startswith("ACADEMIXHIVE-"))
         self.assertEqual(res["issuer_id"], self.super_admin_a.id)
         self.assertEqual(res["status"], "ACTIVE")
         self.assertEqual(res["max_uses"], 1)

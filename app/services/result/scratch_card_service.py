@@ -297,7 +297,7 @@ class ScratchCardService:
         """
         Generates and persists an individual Scratch Card:
         - Validates all IDs (rejects booleans and non-positive numbers)
-        - Authorizes caller and resolves target school via DONEC auth services
+        - Authorizes caller and resolves target school via AcademixHive auth services
         - Validates existence and cross-entity hierarchy:
           - Student belongs to school and is active
           - AcademicSession belongs to school

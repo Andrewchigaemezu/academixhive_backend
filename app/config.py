@@ -28,8 +28,9 @@ VALID_ENVIRONMENTS = {
     "prod": "production",
 }
 
-DEFAULT_DEV_CORS_ORIGINS = "http://localhost:5173,https://donec-frontend-xi.vercel.app"
-DEFAULT_PROD_CORS_ORIGINS = "https://donec-frontend-xi.vercel.app"
+
+DEFAULT_DEV_CORS_ORIGINS = "http://localhost:5173"
+DEFAULT_PROD_CORS_ORIGINS = ""
 
 
 def get_default_cors_origins(env: str) -> str:
@@ -56,8 +57,8 @@ def resolve_cors_origins_setting(env: str, explicit_val: Any = None) -> Any:
 
 def resolve_environment(raw_env: Optional[str] = None) -> str:
     """
-    Resolves and normalizes the DONEDU_ENV environment selector:
-    - If raw_env is None, inspects os.environ['DONEDU_ENV'] (with fallback to DONEC_ENV).
+    Resolves and normalizes the ACADEMIXHIVE_ENV environment selector:
+    - If raw_env is None, inspects os.environ.get('ACADEMIXHIVE_ENV').
     - If absent or blank (whitespace only), defaults to 'development'.
     - Normalizes by trimming whitespace and converting to lowercase.
     - Supports canonical names ('development', 'testing', 'production')
@@ -65,7 +66,7 @@ def resolve_environment(raw_env: Optional[str] = None) -> str:
     - Rejects unsupported non-empty values with ConfigurationError.
     """
     if raw_env is None:
-        raw_env = os.getenv("DONEDU_ENV") or os.getenv("DONEC_ENV")
+        raw_env = os.getenv("ACADEMIXHIVE_ENV")
 
     if raw_env is None:
         return "development"
@@ -79,7 +80,7 @@ def resolve_environment(raw_env: Optional[str] = None) -> str:
         return VALID_ENVIRONMENTS[normalized]
 
     raise ConfigurationError(
-        f"Invalid DONEDU_ENV '{cleaned}'. Supported environments are: "
+        f"Invalid ACADEMIXHIVE_ENV '{cleaned}'. Supported environments are: "
         f"'development' (alias 'dev'), 'testing' (alias 'test'), "
         f"'production' (alias 'prod')."
     )
@@ -190,8 +191,8 @@ def parse_cors_origins(raw_cors: Any) -> list[str]:
     """
     Parses raw CORS_ORIGINS configuration into a clean list of origin strings.
     Supports:
-    - Comma-separated strings: "http://localhost:5173,https://donec-frontend-xi.vercel.app"
-    - Iterables (list, tuple, set): ["http://localhost:5173", "https://donec-frontend-xi.vercel.app"]
+    - Comma-separated strings: "http://localhost:5173,https://frontend.example.com"
+    - Iterables (list, tuple, set): ["http://localhost:5173", "https://frontend.example.com"]
     - Strips whitespace from each entry and ignores empty tokens.
     - If raw_cors is None, returns [].
     - Rejects unsupported types (e.g. int, bool, dict) with ConfigurationError.
@@ -225,7 +226,7 @@ def parse_cors_origins(raw_cors: Any) -> list[str]:
 
 def validate_cors_origin(origin: str, is_production: bool = False) -> None:
     """
-    Validates a single CORS origin string according to RFC 6454 and DONEC security policies.
+    Validates a single CORS origin string according to RFC 6454 and AcademixHive security policies.
     - Must be a non-empty string.
     - Must specify scheme ('http' or 'https') and host/domain.
     - Must NOT contain internal whitespace.
@@ -498,8 +499,7 @@ def _build_config_attributes(env_override: Optional[str] = None) -> dict[str, An
     cors_val = resolve_cors_origins_setting(current_env)
 
     return {
-        "DONEDU_ENV": current_env,
-        "DONEC_ENV": current_env,
+        "ACADEMIXHIVE_ENV": current_env,
         "DEBUG": is_dev,
         "TESTING": is_testing,
         "EXPOSE_ERROR_DETAILS": os.getenv("EXPOSE_ERROR_DETAILS", "").strip().lower() in ("true", "1"),
@@ -538,10 +538,9 @@ class Config:
     Attributes reflect the active environment and environment variables.
     Direct consumers cannot silently see development settings when the environment is production.
     """
-    DONEDU_ENV = resolve_environment()
-    DONEC_ENV = DONEDU_ENV
-    DEBUG = (DONEDU_ENV == "development")
-    TESTING = (DONEDU_ENV == "testing")
+    ACADEMIXHIVE_ENV = resolve_environment()
+    DEBUG = (ACADEMIXHIVE_ENV == "development")
+    TESTING = (ACADEMIXHIVE_ENV == "testing")
     EXPOSE_ERROR_DETAILS = os.getenv("EXPOSE_ERROR_DETAILS", "").strip().lower() in ("true", "1")
 
     SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or os.getenv("SECRET_KEY")
@@ -562,8 +561,8 @@ class Config:
     )
     SCRATCH_CARD_HMAC_SECRET = os.getenv("SCRATCH_CARD_HMAC_SECRET")
 
-    DEFAULT_CORS_ORIGINS = get_default_cors_origins(DONEDU_ENV)
-    CORS_ORIGINS = resolve_cors_origins_setting(DONEDU_ENV)
+    DEFAULT_CORS_ORIGINS = get_default_cors_origins(ACADEMIXHIVE_ENV)
+    CORS_ORIGINS = resolve_cors_origins_setting(ACADEMIXHIVE_ENV)
 
     SMTP_HOST = os.getenv("SMTP_HOST")
     SMTP_PORT = os.getenv("SMTP_PORT")
@@ -586,7 +585,7 @@ class Config:
 
 def get_config_for_env(env_override: Optional[str] = None) -> type:
     """
-    Dynamically creates and returns a Config class for the current or overridden DONEDU_ENV.
+    Dynamically creates and returns a Config class for the current or overridden ACADEMIXHIVE_ENV.
     Ensures fresh environment variable reads and validated settings when called.
     """
     attrs = _build_config_attributes(env_override)

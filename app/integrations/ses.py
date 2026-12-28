@@ -1,5 +1,5 @@
 """
-DONEC Email Integration Module.
+AcademixHive Email Integration Module.
 
 Provides a provider-neutral public interface for sending transactional emails
 across the application. Supports Sendliberty's REST API delivery (default) and
@@ -202,22 +202,23 @@ def _validate_sendliberty_url(url: Any) -> str:
     if parsed.username or parsed.password:
         raise EmailConfigurationError("SENDLIBERTY_API_URL must not contain embedded user credentials.")
 
-    # Determine whether development or testing is explicitly established.
+    # Determine whether development or testing is explicitly established via ACADEMIXHIVE_ENV
+    # (with Flask standard FLASK_ENV / ENV fallback).
     # An unset, empty, or unknown environment strictly defaults to production-safe HTTPS validation.
-    env_var = (
-        os.getenv("DONEDU_ENV")
-        or os.getenv("DONEC_ENV")
-        or os.getenv("FLASK_ENV")
-        or os.getenv("ENV")
-    )
-    clean_env_var = str(env_var).strip().lower() if env_var is not None and str(env_var).strip() != "" else None
+    env_var = None
+    for key in ("ACADEMIXHIVE_ENV", "FLASK_ENV", "ENV"):
+        candidate = os.getenv(key)
+        if candidate is not None and str(candidate).strip() != "":
+            env_var = candidate
+            break
+    clean_env_var = str(env_var).strip().lower() if env_var is not None else None
 
     # Check explicit app configuration if running inside an active app context
     app_env = None
     is_testing_app = False
     if has_app_context():
         try:
-            app_env_raw = current_app.config.get("DONEDU_ENV") or current_app.config.get("DONEC_ENV")
+            app_env_raw = current_app.config.get("ACADEMIXHIVE_ENV")
             if app_env_raw is not None and str(app_env_raw).strip() != "":
                 app_env = str(app_env_raw).strip().lower()
             is_testing_app = bool(current_app.config.get("TESTING"))
@@ -234,7 +235,7 @@ def _validate_sendliberty_url(url: Any) -> str:
         # Explicitly established via Flask testing flag
         is_non_prod = True
     else:
-        # Unset, empty, or unknown environment (e.g. 'staging', 'custom', or missing DONEDU_ENV)
+        # Unset, empty, or unknown environment (e.g. 'staging', 'custom', or missing ACADEMIXHIVE_ENV)
         # Strictly defaults to production-safe HTTPS validation.
         is_non_prod = False
 
@@ -377,7 +378,7 @@ def _load_resend_config() -> ResendConfig:
 def _format_sender(config: Union[SendlibertyConfig, ResendConfig]) -> str:
     """
     Formats the sender address with a quoted display name if configured
-    (e.g. '"DONEC Platform" <andre081049@gmail.com>'), adhering to Sendliberty's
+    (e.g. '"AcademixHive" <sender@example.com>'), adhering to Sendliberty's
     documented Basic Send contract and RFC 5322 quoted-string syntax.
     Preserves the bare email address format when display name is omitted.
     """
@@ -441,7 +442,7 @@ def _send_via_sendliberty(
         "Authorization": f"Bearer {config.api_key}",
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "DONEC-Academic-Portal/1.0",
+        "User-Agent": "AcademixHive-Academic-Portal/1.0",
     }
 
     client = http_client if http_client is not None else _http_pool
@@ -608,7 +609,7 @@ def send_email(
     **kwargs: Any,
 ) -> bool:
     """
-    Public, provider-neutral email sending interface for DONEC.
+    Public, provider-neutral email sending interface for AcademixHive.
 
     Dispatches an email to the specified recipient using the configured provider
     (Sendliberty REST API by default, or Resend API if configured).

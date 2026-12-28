@@ -149,7 +149,7 @@ class VerificationService:
         """
         bind = db.session.get_bind()
         if bind is not None and bind.dialect.name == "postgresql":
-            lock_str = f"donec_vc:{normalized_email}:{normalized_purpose}"
+            lock_str = f"academixhive_vc:{normalized_email}:{normalized_purpose}"
             lock_key = int.from_bytes(
                 hashlib.sha256(lock_str.encode("utf-8")).digest()[:8],
                 byteorder="big",
@@ -381,13 +381,13 @@ class VerificationService:
             exact_scope=exact_scope,
         )
 
-        email_subject = subject.strip() if subject and isinstance(subject, str) and subject.strip() else "DONEC Verification Code"
+        email_subject = subject.strip() if subject and isinstance(subject, str) and subject.strip() else "AcademixHive Verification Code"
         email_text = (
             text_body.replace("{code}", code)
             if text_body and "{code}" in text_body
             else (
                 f"Hello,\n\n"
-                f"Your DONEC verification code is: {code}\n\n"
+                f"Your AcademixHive verification code is: {code}\n\n"
                 f"This code will expire in {resolved_expiry_mins} minutes.\n\n"
                 f"If you did not initiate this request, please ignore this email.\n"
             )
@@ -396,9 +396,9 @@ class VerificationService:
             html_body.replace("{code}", code)
             if html_body and "{code}" in html_body
             else (
-                f"<h2>DONEC Verification</h2>\n"
+                f"<h2>AcademixHive Verification</h2>\n"
                 f"<p>Hello,</p>\n"
-                f"<p>Your DONEC verification code is: <strong>{code}</strong></p>\n"
+                f"<p>Your AcademixHive verification code is: <strong>{code}</strong></p>\n"
                 f"<p>This code will expire in {resolved_expiry_mins} minutes.</p>\n"
                 f"<p>If you did not initiate this request, please ignore this email.</p>\n"
             )

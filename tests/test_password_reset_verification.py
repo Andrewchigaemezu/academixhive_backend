@@ -178,7 +178,7 @@ class TestPasswordResetVerification(unittest.TestCase):
 
         call_kwargs = mock_send.call_args[1]
         self.assertEqual(call_kwargs["to_email"], self.user_super_admin.email)
-        self.assertEqual(call_kwargs["subject"], "DonEdu Password Reset")
+        self.assertEqual(call_kwargs["subject"], "AcademixHive Password Reset")
         self.assertIn("15 minutes", call_kwargs["text_body"])
 
         code = _extract_code(call_kwargs["text_body"])

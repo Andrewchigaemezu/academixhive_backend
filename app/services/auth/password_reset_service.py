@@ -22,7 +22,7 @@ class PasswordResetService:
     """
 
     MIN_PASSWORD_LENGTH = 6
-    EMAIL_SUBJECT = "DonEdu Password Reset"
+    EMAIL_SUBJECT = "AcademixHive Password Reset"
 
     @classmethod
     def request_password_reset(cls, email: str) -> bool:
@@ -57,14 +57,14 @@ class PasswordResetService:
         subject = cls.EMAIL_SUBJECT
         text_body = (
             "Hello,\n\n"
-            f"Your DonEdu password reset verification code is: {code}\n\n"
+            f"Your AcademixHive password reset verification code is: {code}\n\n"
             "This code expires in 15 minutes.\n\n"
             "If you did not request a password reset, you can safely ignore this email.\n"
         )
         html_body = (
-            "<h2>DonEdu Password Reset</h2>\n"
+            "<h2>AcademixHive Password Reset</h2>\n"
             "<p>Hello,</p>\n"
-            f"<p>Your DonEdu password reset verification code is: <strong>{code}</strong></p>\n"
+            f"<p>Your AcademixHive password reset verification code is: <strong>{code}</strong></p>\n"
             "<p>This code expires in 15 minutes.</p>\n"
             "<p>If you did not request a password reset, you can safely ignore this email.</p>\n"
         )

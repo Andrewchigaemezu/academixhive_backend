@@ -29,8 +29,7 @@ class TestIsolatedConfig(Config):
     - Uses in-memory SQLite (sqlite://) with StaticPool.
     - Strictly prevents any connection to or mutation of donec_dev or persistent databases.
     """
-    DONEDU_ENV = "testing"
-    DONEC_ENV = "testing"
+    ACADEMIXHIVE_ENV = "testing"
     TESTING = True
     DEBUG = False
     SQLALCHEMY_DATABASE_URI = "sqlite://"

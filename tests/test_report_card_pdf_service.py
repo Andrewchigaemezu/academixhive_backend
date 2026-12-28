@@ -126,6 +126,27 @@ class TestReportCardPdfService(unittest.TestCase):
         # Check standard PDF end marker in trailing bytes
         self.assertIn(b"%%EOF", pdf_bytes[-1024:])
 
+    def test_generate_report_card_pdf_includes_academixhive_footer_branding(self):
+        import base64
+        import re
+        import zlib
+
+        pdf_bytes = ReportCardPdfService.generate_report_card_pdf(self.valid_payload)
+        extracted_chunks = []
+        for match in re.finditer(rb"stream[\r\n]+(.*?)endstream", pdf_bytes, re.DOTALL):
+            stream_data = match.group(1).strip()
+            a85_payload = stream_data[:-2] if stream_data.endswith(b"~>") else stream_data
+            try:
+                decoded = base64.a85decode(a85_payload)
+                extracted_chunks.append(zlib.decompress(decoded).decode("latin-1", errors="ignore"))
+            except Exception:
+                try:
+                    extracted_chunks.append(zlib.decompress(stream_data).decode("latin-1", errors="ignore"))
+                except Exception:
+                    extracted_chunks.append(stream_data.decode("latin-1", errors="ignore"))
+        full_content = "\n".join(extracted_chunks)
+        self.assertIn("AcademixHive Student Term Report", full_content)
+
     def test_generate_report_card_pdf_multipage_handling(self):
         # Create 18 subjects to trigger multi-page layout
         large_payload = dict(self.valid_payload)

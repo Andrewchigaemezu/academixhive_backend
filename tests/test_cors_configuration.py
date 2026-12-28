@@ -146,7 +146,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class ProdConfigWithInitialDebug(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -182,7 +182,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class DevDebugConfig(Config):
-            DONEDU_ENV = "development"
+            ACADEMIXHIVE_ENV = "development"
             DEBUG = True
             TESTING = False
 
@@ -206,7 +206,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class DevNoDebugConfig(Config):
-            DONEDU_ENV = "development"
+            ACADEMIXHIVE_ENV = "development"
             DEBUG = False
             TESTING = False
 
@@ -244,7 +244,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # Default testing config: EXPOSE_ERROR_DETAILS is False -> no diagnostics
         class DefaultTestingConfig(Config):
-            DONEDU_ENV = "testing"
+            ACADEMIXHIVE_ENV = "testing"
             TESTING = True
 
         default_app = create_app(DefaultTestingConfig)
@@ -260,7 +260,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # Explicit testing config: EXPOSE_ERROR_DETAILS is True -> diagnostics exposed
         class ExplicitTestingConfig(Config):
-            DONEDU_ENV = "testing"
+            ACADEMIXHIVE_ENV = "testing"
             TESTING = True
             EXPOSE_ERROR_DETAILS = True
 
@@ -287,7 +287,7 @@ class TestCORSConfiguration(unittest.TestCase):
         invalid_values = [True, "true", "True", 1, "1", "yes", None, "FALSE", 0]
         for invalid_val in invalid_values:
             class BadProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -302,7 +302,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 2. Strictly boolean False is accepted
         class GoodProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -316,7 +316,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 3. create_app also sanitizes EXPOSE_ERROR_DETAILS to False in production
         class ProdWithFlag(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -383,7 +383,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config, ConfigurationError, validate_production_config
 
         class ProdLocalhostConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -415,7 +415,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         for bad_origin in dev_origins:
             class DevHostProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -434,7 +434,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         for wildcard in ["*", "https://*.donec.app", "http://*"]:
             class WildcardProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -456,7 +456,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 1. CORS_ORIGINS = None
         class NoneProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -471,7 +471,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 2. CORS_ORIGINS = ""
         class EmptyProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -486,7 +486,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 3. CORS_ORIGINS = "   "
         class WhitespaceProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -501,7 +501,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         # 4. CORS_ORIGINS = []
         class EmptyListProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -532,7 +532,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         for bad_origin, expected_snippet in malformed_cases:
             class MalformedProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -654,7 +654,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class ValidProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -726,7 +726,7 @@ class TestCORSConfiguration(unittest.TestCase):
         )
 
         class CustomOverrideProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -835,7 +835,7 @@ class TestCORSConfiguration(unittest.TestCase):
 
         for bad_cors, expected_snippet in invalid_prod_configs:
             class BrokenProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -1018,7 +1018,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class ValidProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -1053,7 +1053,7 @@ class TestCORSConfiguration(unittest.TestCase):
         from app.config import Config
 
         class MultiOriginProdConfig(Config):
-            DONEDU_ENV = "production"
+            ACADEMIXHIVE_ENV = "production"
             SECRET_KEY = "x" * 32
             JWT_SECRET_KEY = "y" * 32
             SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -1081,12 +1081,12 @@ class TestCORSConfiguration(unittest.TestCase):
         from unittest.mock import patch
         from app.config import Config, DEFAULT_PROD_CORS_ORIGINS
 
-        with patch.dict(os.environ, {"DONEDU_ENV": "production"}, clear=False):
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "production"}, clear=False):
             # Ensure CORS_ORIGINS is not in os.environ
             os.environ.pop("CORS_ORIGINS", None)
 
             class DefaultProdConfig(Config):
-                DONEDU_ENV = "production"
+                ACADEMIXHIVE_ENV = "production"
                 SECRET_KEY = "x" * 32
                 JWT_SECRET_KEY = "y" * 32
                 SCRATCH_CARD_HMAC_SECRET = "z" * 32
@@ -1098,19 +1098,48 @@ class TestCORSConfiguration(unittest.TestCase):
             prod_app = create_app(DefaultProdConfig)
             self.assertEqual(prod_app.config["CORS_ORIGINS"], DEFAULT_PROD_CORS_ORIGINS)
 
-    def test_43_donec_env_alias_resolution(self):
-        """DONEC_ENV is recognized as a valid alias when DONEDU_ENV is unset."""
+    def test_43_academixhive_env_resolution_and_validation(self):
+        """ACADEMIXHIVE_ENV is resolved as the sole application environment selector."""
         import os
         from unittest.mock import patch
-        from app.config import resolve_environment
+        from app.config import Config, ConfigurationError, resolve_environment
 
-        with patch.dict(os.environ, {"DONEC_ENV": "production"}, clear=False):
-            os.environ.pop("DONEDU_ENV", None)
+        # 1. Canonical and alias resolution via ACADEMIXHIVE_ENV
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "production"}, clear=False):
             self.assertEqual(resolve_environment(), "production")
 
-        with patch.dict(os.environ, {"DONEC_ENV": "dev"}, clear=False):
-            os.environ.pop("DONEDU_ENV", None)
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "prod"}, clear=False):
+            self.assertEqual(resolve_environment(), "production")
+
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "testing"}, clear=False):
+            self.assertEqual(resolve_environment(), "testing")
+
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "test"}, clear=False):
+            self.assertEqual(resolve_environment(), "testing")
+
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "dev"}, clear=False):
             self.assertEqual(resolve_environment(), "development")
+
+        # 2. Absent or whitespace defaults to development
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "   "}, clear=False):
+            self.assertEqual(resolve_environment(), "development")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ACADEMIXHIVE_ENV", None)
+            self.assertEqual(resolve_environment(), "development")
+
+        # 3. Invalid ACADEMIXHIVE_ENV raises ConfigurationError
+        with patch.dict(os.environ, {"ACADEMIXHIVE_ENV": "invalid_stage"}, clear=False):
+            with self.assertRaises(ConfigurationError) as ctx:
+                resolve_environment()
+            self.assertIn("Invalid ACADEMIXHIVE_ENV", str(ctx.exception))
+
+        # 4. create_app sets ACADEMIXHIVE_ENV on app.config
+        class TestingSubclass(Config):
+            ACADEMIXHIVE_ENV = "testing"
+
+        test_app = create_app(TestingSubclass)
+        self.assertEqual(test_app.config["ACADEMIXHIVE_ENV"], "testing")
 
 
 if __name__ == "__main__":

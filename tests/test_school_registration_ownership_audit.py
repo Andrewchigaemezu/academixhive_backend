@@ -68,7 +68,7 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         raw_conn.close()
 
         cls.app = create_app()
-        cls.app.config["DONEDU_ENV"] = "testing"
+        cls.app.config["ACADEMIXHIVE_ENV"] = "testing"
         cls.app.config["TESTING"] = True
         cls.app_context = cls.app.app_context()
         cls.app_context.push()

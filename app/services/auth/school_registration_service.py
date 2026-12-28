@@ -186,17 +186,17 @@ class SchoolRegistrationService:
         """
         normalized_email = cls._normalize_email(applicant_email, "Applicant email")
 
-        subject = "DONEC School Registration Verification Code"
+        subject = "AcademixHive School Registration Verification Code"
         text_body = (
             "Hello,\n\n"
-            "Your DONEC school registration verification code is: {code}\n\n"
+            "Your AcademixHive school registration verification code is: {code}\n\n"
             "This code will expire in 15 minutes.\n\n"
             "If you did not initiate this school registration request, please ignore this email.\n"
         )
         html_body = (
-            "<h2>DONEC School Registration</h2>\n"
+            "<h2>AcademixHive School Registration</h2>\n"
             "<p>Hello,</p>\n"
-            "<p>Your DONEC school registration verification code is: <strong>{code}</strong></p>\n"
+            "<p>Your AcademixHive school registration verification code is: <strong>{code}</strong></p>\n"
             "<p>This code will expire in 15 minutes.</p>\n"
             "<p>If you did not initiate this school registration request, please ignore this email.</p>\n"
         )
@@ -439,7 +439,7 @@ class SchoolRegistrationService:
         email_sent = False
         email_error = None
         try:
-            subject = f"Welcome to DONEC — {school_name_str} Registration Approved"
+            subject = f"Welcome to AcademixHive — {school_name_str} Registration Approved"
             text_body = (
                 f"Hello {applicant_name_str},\n\n"
                 f"Your school registration for '{school_name_str}' has been completed successfully.\n\n"
@@ -448,7 +448,7 @@ class SchoolRegistrationService:
                 f"Temporary Password: {temporary_password}\n\n"
                 f"You will be required to change your password upon your first login.\n\n"
                 f"Best regards,\n"
-                f"The DONEC Platform Administration Team\n"
+                f"The AcademixHive Platform Administration Team\n"
             )
             html_body = (
                 f"<h2>School Registration Completed</h2>\n"
@@ -459,7 +459,7 @@ class SchoolRegistrationService:
                 f"<p><strong>Temporary Password:</strong> {escaped_password}</p>\n"
                 f"<p><em>You will be required to change your password upon first login.</em></p>\n"
                 f"<br>\n"
-                f"<p>Best regards,<br>The DONEC Platform Administration Team</p>\n"
+                f"<p>Best regards,<br>The AcademixHive Platform Administration Team</p>\n"
             )
             send_email(
                 recipient=recipient_email_str,
@@ -921,7 +921,7 @@ class SchoolRegistrationService:
             raise
 
         # 7. Post-commit credential email delivery using captured plain values
-        email_subject = "Welcome to DONEC - School Registration Approved"
+        email_subject = "Welcome to AcademixHive - School Registration Approved"
         email_text = (
             f"Hello {applicant_name},\n\n"
             f"Congratulations! Your registration for {school_name} has been approved.\n\n"
@@ -930,10 +930,10 @@ class SchoolRegistrationService:
             f"Temporary Password: {temporary_password}\n\n"
             f"You will be required to change your password upon your first login.\n\n"
             f"Best regards,\n"
-            f"DONEC Administration Team\n"
+            f"AcademixHive Administration Team\n"
         )
         email_html = (
-            f"<h2>Welcome to DONEC</h2>\n"
+            f"<h2>Welcome to AcademixHive</h2>\n"
             f"<p>Hello {escaped_applicant_name},</p>\n"
             f"<p>Congratulations! Your registration for <strong>{escaped_school_name}</strong> has been approved.</p>\n"
             f"<p>Your Principal account has been provisioned with the following login details:</p>\n"
@@ -942,7 +942,7 @@ class SchoolRegistrationService:
             f"  <li><strong>Temporary Password:</strong> {escaped_password}</li>\n"
             f"</ul>\n"
             f"<p>You will be required to change your password upon your first login.</p>\n"
-            f"<p>Best regards,<br>DONEC Administration Team</p>\n"
+            f"<p>Best regards,<br>AcademixHive Administration Team</p>\n"
         )
 
         email_sent = False
@@ -1138,7 +1138,7 @@ class SchoolRegistrationService:
             raise
 
         # 4. Post-commit credential email delivery using captured plain values
-        email_subject = "Your DONEC Principal Credentials (Resent)"
+        email_subject = "Your AcademixHive Principal Credentials (Resent)"
         email_text = (
             f"Hello {applicant_name},\n\n"
             f"A new temporary password has been generated for your Principal account at {school_name}.\n\n"
@@ -1147,10 +1147,10 @@ class SchoolRegistrationService:
             f"Temporary Password: {temporary_password}\n\n"
             f"You will be required to change your password upon your first login.\n\n"
             f"Best regards,\n"
-            f"DONEC Administration Team\n"
+            f"AcademixHive Administration Team\n"
         )
         email_html = (
-            f"<h2>DONEC Principal Credentials</h2>\n"
+            f"<h2>AcademixHive Principal Credentials</h2>\n"
             f"<p>Hello {escaped_applicant_name},</p>\n"
             f"<p>A new temporary password has been generated for your Principal account at <strong>{escaped_school_name}</strong>.</p>\n"
             f"<ul>\n"
@@ -1158,7 +1158,7 @@ class SchoolRegistrationService:
             f"  <li><strong>Temporary Password:</strong> {escaped_password}</li>\n"
             f"</ul>\n"
             f"<p>You will be required to change your password upon your first login.</p>\n"
-            f"<p>Best regards,<br>DONEC Administration Team</p>\n"
+            f"<p>Best regards,<br>AcademixHive Administration Team</p>\n"
         )
 
         email_sent = False

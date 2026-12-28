@@ -220,7 +220,7 @@ class TestSchoolRegistration(unittest.TestCase):
         self.assertTrue(mock_send.called)
         call_kwargs = mock_send.call_args[1]
         self.assertEqual(call_kwargs["to_email"], applicant_email)
-        self.assertIn("DONEC School Registration", call_kwargs["subject"])
+        self.assertIn("AcademixHive School Registration", call_kwargs["subject"])
 
         # Check DB
         vcode = VerificationCode.query.filter_by(

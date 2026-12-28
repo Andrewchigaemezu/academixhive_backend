@@ -1,5 +1,5 @@
 """
-DONEC Production Cleanup Utility — Approved Test-School Deletion
+AcademixHive Production Cleanup Utility — Approved Test-School Deletion
 =============================================================================
 CRITICAL PRODUCTION SAFETY UTILITY
 
@@ -436,7 +436,7 @@ def run_cleanup(execute: bool = False) -> None:
         alembic_rev = verify_alembic_revision()
 
         print("=" * 75)
-        print("DONEC PRODUCTION CLEANUP UTILITY — TEST SCHOOL DELETION")
+        print("ACADEMIXHIVE PRODUCTION CLEANUP UTILITY — TEST SCHOOL DELETION")
         print("=" * 75)
         print(f"Database Host    : {target_info['host']}")
         print(f"Database Name    : {target_info['database']}")
@@ -589,7 +589,7 @@ def run_cleanup(execute: bool = False) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DONEC Production Cleanup Utility for Approved Test Schools")
+    parser = argparse.ArgumentParser(description="AcademixHive Production Cleanup Utility for Approved Test Schools")
     parser.add_argument(
         "--execute",
         action="store_true",

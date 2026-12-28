@@ -29,8 +29,8 @@ from app.models.user_role import UserRole
 from app.services.auth.authorization_service import AuthorizationService
 
 
-TEST_SCHOOL_NAME = "DONEC Feature Test School"
-TEST_SCHOOL_EMAIL = "feature-test-school@donec.test"
+TEST_SCHOOL_NAME = "AcademixHive Feature Test School"
+TEST_SCHOOL_EMAIL = "feature-test-school@academixhive.test"
 TEST_SCHOOL_PHONE = "+2348000000001"
 TEST_SCHOOL_ADDRESS = "12 Innovation Drive, Tech Hub, Lagos"
 
