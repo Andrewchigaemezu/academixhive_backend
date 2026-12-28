@@ -1152,6 +1152,7 @@ class ResultComputationService:
         term_results = (
             db.session.query(StudentTermResult)
             .join(Student, Student.id == StudentTermResult.student_id)
+            .options(joinedload(StudentTermResult.student))
             .filter(StudentTermResult.computation_run_id == run.id)
             .order_by(
                 func.lower(Student.surname).asc(),
@@ -1167,6 +1168,7 @@ class ResultComputationService:
                 ClassSubjectOffering,
                 ClassSubjectOffering.id == StudentSubjectResult.class_subject_offering_id,
             )
+            .options(joinedload(StudentSubjectResult.subject))
             .filter(StudentSubjectResult.computation_run_id == run.id)
             .order_by(
                 ClassSubjectOffering.display_order.asc(),

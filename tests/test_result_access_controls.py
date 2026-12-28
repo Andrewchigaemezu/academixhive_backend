@@ -6,7 +6,11 @@ from werkzeug.security import generate_password_hash
 from sqlalchemy import event
 
 from app import create_app
-from app.routes.result_routes import serialize_result_computation_run
+from app.routes.result_routes import (
+    serialize_result_computation_run,
+    serialize_run_results,
+)
+from app.services.auth.auth_service import AuthService
 from app.extensions import db
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
@@ -1095,6 +1099,485 @@ class TestResultAccessControls(unittest.TestCase):
             if "FROM users" in q and "JOIN users" not in q and "result_computation_runs" not in q
         ]
         self.assertEqual(len(user_queries), 0, f"Expected 0 lazy User queries, got {len(user_queries)}")
+
+    def _auth_header(self, user_obj):
+        token = AuthService.create_access_token(user_obj)
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_24_route_run_students_enriches_student_and_subject_identity_preserving_contract(self):
+        """GET /api/results/runs/<run_id>/students returns student & subject identity while keeping all existing fields intact."""
+        res = self.client.get(
+            f"/api/results/runs/{self.run_published_active.id}/students",
+            headers=self._auth_header(self.user_principal_a),
+        )
+        self.assertEqual(res.status_code, 200)
+        payload = res.get_json()
+
+        self.assertIn("run", payload)
+        self.assertIn("results", payload)
+        self.assertEqual(payload["run"]["id"], self.run_published_active.id)
+        self.assertEqual(payload["run"]["status"], ResultComputationRun.STATUS_PUBLISHED)
+
+        results = payload["results"]
+        self.assertEqual(len(results), 2)
+
+        # Student 1: Adewale Bisi (other_name=None)
+        r1 = results[0]
+        self.assertEqual(r1["id"], self.term_result_1.id)
+        self.assertEqual(r1["student_id"], self.student_1.id)
+        self.assertEqual(r1["registration_number"], "REG/A1/001")
+        self.assertEqual(r1["surname"], "Adewale")
+        self.assertEqual(r1["first_name"], "Bisi")
+        self.assertIsNone(r1["other_name"])
+        self.assertEqual(r1["full_name"], "Adewale Bisi")
+        self.assertEqual(r1["total_score"], 330.0)
+        self.assertEqual(r1["final_average"], 82.5)
+        self.assertEqual(r1["position"], 1)
+        self.assertEqual(r1["total_students"], 2)
+        self.assertEqual(r1["subjects_offered"], 4)
+        self.assertFalse(r1["is_access_blocked"])
+        self.assertIsNotNone(r1["created_at"])
+
+        # Subjects ordered by display_order: Math, Eng, Phy, Chem
+        self.assertEqual(len(r1["subjects"]), 4)
+        expected_subjects_1 = [
+            (self.subject_math.id, self.offering_math.id, "Mathematics", "MTH", 40, 45, 85, "A", "Excellent", 77.5, 85, 70),
+            (self.subject_eng.id, self.offering_eng.id, "English Language", "ENG", 35, 40, 75, "B", "Very Good", 70.0, 75, 65),
+            (self.subject_phy.id, self.offering_phy.id, "Physics", "PHY", 40, 40, 80, "A", "Excellent", 77.5, 80, 75),
+            (self.subject_chem.id, self.offering_chem.id, "Chemistry", "CHM", 35, 55, 90, "A", "Excellent", 80.0, 90, 70),
+        ]
+        for idx, exp in enumerate(expected_subjects_1):
+            subj = r1["subjects"][idx]
+            self.assertEqual(subj["subject_id"], exp[0])
+            self.assertEqual(subj["class_subject_offering_id"], exp[1])
+            self.assertEqual(subj["subject_name"], exp[2])
+            self.assertEqual(subj["subject_code"], exp[3])
+            self.assertEqual(subj["ca_score"], exp[4])
+            self.assertEqual(subj["exam_score"], exp[5])
+            self.assertEqual(subj["total_score"], exp[6])
+            self.assertFalse(subj["is_score_missing"])
+            self.assertEqual(subj["grade"], exp[7])
+            self.assertEqual(subj["remark"], exp[8])
+            self.assertEqual(subj["ca_weight"], 40)
+            self.assertEqual(subj["exam_weight"], 60)
+            self.assertEqual(subj["class_average"], exp[9])
+            self.assertEqual(subj["class_highest"], exp[10])
+            self.assertEqual(subj["class_lowest"], exp[11])
+
+        # Student 2: Chukwu Amaka
+        r2 = results[1]
+        self.assertEqual(r2["id"], self.term_result_2.id)
+        self.assertEqual(r2["student_id"], self.student_2.id)
+        self.assertEqual(r2["registration_number"], "REG/A1/002")
+        self.assertEqual(r2["surname"], "Chukwu")
+        self.assertEqual(r2["first_name"], "Amaka")
+        self.assertIsNone(r2["other_name"])
+        self.assertEqual(r2["full_name"], "Chukwu Amaka")
+        self.assertEqual(r2["total_score"], 280.0)
+        self.assertEqual(r2["final_average"], 70.0)
+        self.assertEqual(len(r2["subjects"]), 4)
+        self.assertEqual([s["subject_code"] for s in r2["subjects"]], ["MTH", "ENG", "PHY", "CHM"])
+
+    def test_25_route_run_students_handles_optional_names_and_nullable_subject_code(self):
+        """Optional other_name and nullable subject_code serialize cleanly without fabricating missing identity values."""
+        st_with_other = Student(
+            school_id=self.school_a.id,
+            registration_number="REG/A1/901",
+            surname="Balogun",
+            first_name="Tunde",
+            other_name="Olu",
+            gender="Male",
+            date_of_birth=date(2010, 2, 14),
+            is_active=True,
+        )
+        st_blank_other = Student(
+            school_id=self.school_a.id,
+            registration_number="REG/A1/902",
+            surname="Danladi",
+            first_name="Musa",
+            other_name="   ",
+            gender="Male",
+            date_of_birth=date(2010, 3, 18),
+            is_active=True,
+        )
+        subj_no_code = Subject(
+            school_id=self.school_a.id,
+            name="Civic Education",
+            code=None,
+        )
+        db.session.add_all([st_with_other, st_blank_other, subj_no_code])
+        db.session.flush()
+
+        enr_other = StudentEnrollment(
+            student_id=st_with_other.id,
+            academic_session_id=self.session_a.id,
+            enrollment_date=date(2025, 9, 1),
+            status="active",
+        )
+        enr_blank = StudentEnrollment(
+            student_id=st_blank_other.id,
+            academic_session_id=self.session_a.id,
+            enrollment_date=date(2025, 9, 1),
+            status="active",
+        )
+        offering_no_code = ClassSubjectOffering(
+            school_class_id=self.class_a1.id,
+            subject_id=subj_no_code.id,
+            academic_term_id=self.term_a1.id,
+            display_order=10,
+            is_active=True,
+        )
+        db.session.add_all([enr_other, enr_blank, offering_no_code])
+        db.session.flush()
+
+        place_other = StudentTermPlacement(
+            student_enrollment_id=enr_other.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a1.id,
+            placement_date=date(2025, 9, 1),
+            is_current=True,
+        )
+        place_blank = StudentTermPlacement(
+            student_enrollment_id=enr_blank.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a1.id,
+            placement_date=date(2025, 9, 1),
+            is_current=True,
+        )
+        custom_run = ResultComputationRun(
+            school_id=self.school_a.id,
+            academic_session_id=self.session_a.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a1.id,
+            computation_version=95,
+            status=ResultComputationRun.STATUS_SUPERSEDED,
+            is_active=False,
+            divisor=1,
+            student_count=2,
+            computed_by=self.user_principal_a.id,
+        )
+        db.session.add_all([place_other, place_blank, custom_run])
+        db.session.flush()
+
+        tr_other = StudentTermResult(
+            computation_run_id=custom_run.id,
+            student_id=st_with_other.id,
+            student_enrollment_id=enr_other.id,
+            student_term_placement_id=place_other.id,
+            total_score=78,
+            divisor=1,
+            average_score=Decimal("78.00"),
+            position=None,
+            class_size=2,
+            is_access_blocked=False,
+        )
+        tr_blank = StudentTermResult(
+            computation_run_id=custom_run.id,
+            student_id=st_blank_other.id,
+            student_enrollment_id=enr_blank.id,
+            student_term_placement_id=place_blank.id,
+            total_score=64,
+            divisor=1,
+            average_score=Decimal("64.00"),
+            position=None,
+            class_size=2,
+            is_access_blocked=False,
+        )
+        db.session.add_all([tr_other, tr_blank])
+        db.session.flush()
+
+        sr_other = StudentSubjectResult(
+            student_term_result_id=tr_other.id,
+            computation_run_id=custom_run.id,
+            student_id=st_with_other.id,
+            class_subject_offering_id=offering_no_code.id,
+            subject_id=subj_no_code.id,
+            ca_score=30,
+            exam_score=48,
+            total_score=78,
+            is_score_missing=False,
+            grade="A",
+            remark="Excellent",
+        )
+        sr_blank = StudentSubjectResult(
+            student_term_result_id=tr_blank.id,
+            computation_run_id=custom_run.id,
+            student_id=st_blank_other.id,
+            class_subject_offering_id=offering_no_code.id,
+            subject_id=subj_no_code.id,
+            ca_score=24,
+            exam_score=40,
+            total_score=64,
+            is_score_missing=False,
+            grade="B",
+            remark="Very Good",
+        )
+        db.session.add_all([sr_other, sr_blank])
+        db.session.commit()
+
+        res = self.client.get(
+            f"/api/results/runs/{custom_run.id}/students",
+            headers=self._auth_header(self.user_principal_a),
+        )
+        self.assertEqual(res.status_code, 200)
+        rows = res.get_json()["results"]
+        self.assertEqual(len(rows), 2)
+
+        self.assertEqual(rows[0]["surname"], "Balogun")
+        self.assertEqual(rows[0]["first_name"], "Tunde")
+        self.assertEqual(rows[0]["other_name"], "Olu")
+        self.assertEqual(rows[0]["full_name"], "Balogun Tunde Olu")
+        self.assertEqual(rows[0]["subjects"][0]["subject_name"], "Civic Education")
+        self.assertIsNone(rows[0]["subjects"][0]["subject_code"])
+
+        self.assertEqual(rows[1]["surname"], "Danladi")
+        self.assertEqual(rows[1]["first_name"], "Musa")
+        self.assertIsNone(rows[1]["other_name"])
+        self.assertEqual(rows[1]["full_name"], "Danladi Musa")
+        self.assertEqual(rows[1]["subjects"][0]["subject_name"], "Civic Education")
+        self.assertIsNone(rows[1]["subjects"][0]["subject_code"])
+
+        # Defensive check: missing student/subject relationships do not fabricate ID or registration_number
+        detached_tr = StudentTermResult(
+            id=888,
+            computation_run_id=custom_run.id,
+            student_id=777,
+            student_enrollment_id=enr_other.id,
+            student_term_placement_id=place_other.id,
+            total_score=0,
+            divisor=1,
+            average_score=Decimal("0.00"),
+            position=None,
+            class_size=1,
+            is_access_blocked=False,
+        )
+        detached_sr = StudentSubjectResult(
+            id=999,
+            student_term_result_id=888,
+            computation_run_id=custom_run.id,
+            student_id=777,
+            class_subject_offering_id=offering_no_code.id,
+            subject_id=subj_no_code.id,
+            ca_score=0,
+            exam_score=0,
+            total_score=0,
+            is_score_missing=True,
+        )
+        defensive = serialize_run_results(custom_run, [(detached_tr, [detached_sr])])
+        self.assertIsNone(defensive["results"][0]["registration_number"])
+        self.assertIsNone(defensive["results"][0]["full_name"])
+        self.assertIsNone(defensive["results"][0]["subjects"][0]["subject_name"])
+        self.assertIsNone(defensive["results"][0]["subjects"][0]["subject_code"])
+
+    def test_26_route_run_students_historical_inactive_transferred_unlocked_and_superseded(self):
+        """Inactive or transferred students remain identifiable in UNLOCKED and SUPERSEDED runs for admins, while teachers remain blocked."""
+        hist_student = Student(
+            school_id=self.school_a.id,
+            registration_number="REG/A1/HIST01",
+            surname="Okafor",
+            first_name="Chidi",
+            other_name="Kelechi",
+            gender="Male",
+            date_of_birth=date(2009, 11, 5),
+            is_active=False,  # Deactivated after historical computation
+        )
+        db.session.add(hist_student)
+        db.session.flush()
+
+        hist_enr = StudentEnrollment(
+            student_id=hist_student.id,
+            academic_session_id=self.session_a.id,
+            enrollment_date=date(2025, 9, 1),
+            status="transferred",
+        )
+        db.session.add(hist_enr)
+        db.session.flush()
+
+        hist_place_old = StudentTermPlacement(
+            student_enrollment_id=hist_enr.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a1.id,
+            placement_date=date(2025, 9, 1),
+            is_current=False,  # Transferred out of class_a1
+        )
+        db.session.add(hist_place_old)
+        db.session.flush()
+
+        tr_sup = StudentTermResult(
+            computation_run_id=self.run_superseded_inactive.id,
+            student_id=hist_student.id,
+            student_enrollment_id=hist_enr.id,
+            student_term_placement_id=hist_place_old.id,
+            total_score=70,
+            divisor=4,
+            average_score=Decimal("17.50"),
+            position=None,
+            class_size=1,
+            is_access_blocked=False,
+        )
+        db.session.add(tr_sup)
+        db.session.flush()
+        db.session.add(StudentSubjectResult(
+            student_term_result_id=tr_sup.id,
+            computation_run_id=self.run_superseded_inactive.id,
+            student_id=hist_student.id,
+            class_subject_offering_id=self.offering_math.id,
+            subject_id=self.subject_math.id,
+            ca_score=30,
+            exam_score=40,
+            total_score=70,
+            is_score_missing=False,
+            grade="A",
+            remark="Excellent",
+        ))
+
+        tr_unl = StudentTermResult(
+            computation_run_id=self.run_unlocked_active.id,
+            student_id=hist_student.id,
+            student_enrollment_id=hist_enr.id,
+            student_term_placement_id=hist_place_old.id,
+            total_score=65,
+            divisor=1,
+            average_score=Decimal("65.00"),
+            position=None,
+            class_size=1,
+            is_access_blocked=False,
+        )
+        db.session.add(tr_unl)
+        db.session.flush()
+        db.session.add(StudentSubjectResult(
+            student_term_result_id=tr_unl.id,
+            computation_run_id=self.run_unlocked_active.id,
+            student_id=hist_student.id,
+            class_subject_offering_id=self.offering_term2.id,
+            subject_id=self.subject_math.id,
+            ca_score=25,
+            exam_score=40,
+            total_score=65,
+            is_score_missing=False,
+            grade="B",
+            remark="Very Good",
+        ))
+        db.session.commit()
+
+        for admin_user in (self.user_principal_a, self.user_ict_admin_a, self.user_super_admin):
+            for run_id in (self.run_superseded_inactive.id, self.run_unlocked_active.id):
+                res = self.client.get(
+                    f"/api/results/runs/{run_id}/students",
+                    headers=self._auth_header(admin_user),
+                )
+                self.assertEqual(res.status_code, 200)
+                rows = res.get_json()["results"]
+                matched = [r for r in rows if r["student_id"] == hist_student.id]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["registration_number"], "REG/A1/HIST01")
+                self.assertEqual(matched[0]["full_name"], "Okafor Chidi Kelechi")
+                self.assertEqual(matched[0]["subjects"][0]["subject_name"], "Mathematics")
+                self.assertEqual(matched[0]["subjects"][0]["subject_code"], "MTH")
+
+        # Teachers cannot inspect SUPERSEDED or UNLOCKED runs
+        for run_id in (self.run_superseded_inactive.id, self.run_unlocked_active.id):
+            res_teacher = self.client.get(
+                f"/api/results/runs/{run_id}/students",
+                headers=self._auth_header(self.user_form_teacher_a),
+            )
+            self.assertEqual(res_teacher.status_code, 403)
+
+    def test_27_route_run_students_preserves_rbac_and_tenant_isolation(self):
+        """HTTP route enforces teacher assignment scoping, cross-school denial, and SUPER_ADMIN ownership."""
+        other_super = User(
+            full_name="Other Unrelated Super Admin",
+            email="other_super_ctrl@test.com",
+            phone="08090009999",
+            school_id=None,
+            password_hash=generate_password_hash("OtherPass123!"),
+            is_active=True,
+        )
+        db.session.add(other_super)
+        db.session.flush()
+        db.session.add(UserRole(user_id=other_super.id, role_id=self.role_super_admin.id, school_id=None))
+        db.session.commit()
+
+        # Form Teacher gets all 4 subjects with identity metadata on published run
+        res_ft = self.client.get(
+            f"/api/results/runs/{self.run_published_active.id}/students",
+            headers=self._auth_header(self.user_form_teacher_a),
+        )
+        self.assertEqual(res_ft.status_code, 200)
+        self.assertEqual(len(res_ft.get_json()["results"][0]["subjects"]), 4)
+        self.assertEqual(res_ft.get_json()["results"][0]["full_name"], "Adewale Bisi")
+
+        # Subject Teacher 1 sees only Chemistry with identity metadata
+        res_st = self.client.get(
+            f"/api/results/runs/{self.run_published_active.id}/students",
+            headers=self._auth_header(self.user_subject_teacher_1_a),
+        )
+        self.assertEqual(res_st.status_code, 200)
+        st_rows = res_st.get_json()["results"]
+        self.assertEqual(len(st_rows), 2)
+        for row in st_rows:
+            self.assertEqual(len(row["subjects"]), 1)
+            self.assertEqual(row["subjects"][0]["subject_name"], "Chemistry")
+            self.assertEqual(row["subjects"][0]["subject_code"], "CHM")
+
+        # Denied callers
+        for denied_user in (
+            self.user_unassigned_teacher_a,
+            self.user_principal_b,
+            self.user_teacher_b,
+            other_super,
+        ):
+            res_denied = self.client.get(
+                f"/api/results/runs/{self.run_published_active.id}/students",
+                headers=self._auth_header(denied_user),
+            )
+            self.assertEqual(res_denied.status_code, 403)
+
+    def test_28_get_run_results_eager_loads_student_and_subject_avoiding_n_plus_one(self):
+        """get_run_results eager-loads Student and Subject so serializing many students & subjects emits zero N+1 queries."""
+        db.session.expire_all()
+        fetch_queries = []
+
+        def fetch_listener(conn, cursor, statement, parameters, context, executemany):
+            fetch_queries.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", fetch_listener)
+        try:
+            run, results_data = ResultComputationService.get_run_results(
+                calling_user=self.user_principal_a,
+                run_id=self.run_published_active.id,
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", fetch_listener)
+
+        self.assertEqual(len(results_data), 2)
+        # Verify JOIN eager-loading happened on the main term & subject queries
+        term_queries = [q for q in fetch_queries if "FROM student_term_results" in q]
+        subj_queries = [q for q in fetch_queries if "FROM student_subject_results" in q]
+        self.assertEqual(len(term_queries), 1)
+        self.assertEqual(len(subj_queries), 1)
+        self.assertIn("JOIN students", term_queries[0])
+        self.assertIn("JOIN subjects", subj_queries[0])
+
+        # Verify serialization triggers zero lazy queries for students or subjects
+        serialize_queries = []
+
+        def serialize_listener(conn, cursor, statement, parameters, context, executemany):
+            serialize_queries.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", serialize_listener)
+        try:
+            serialized = serialize_run_results(run, results_data)
+        finally:
+            event.remove(db.engine, "before_cursor_execute", serialize_listener)
+
+        self.assertEqual(
+            len(serialize_queries),
+            0,
+            f"Expected 0 lazy queries during serialization, got {len(serialize_queries)}: {serialize_queries}",
+        )
+        self.assertEqual(serialized["results"][0]["full_name"], "Adewale Bisi")
+        self.assertEqual(serialized["results"][0]["subjects"][0]["subject_name"], "Mathematics")
 
 
 if __name__ == "__main__":

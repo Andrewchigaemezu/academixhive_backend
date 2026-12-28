@@ -129,11 +129,14 @@ def serialize_run_results(run: ResultComputationRun, results_data: List[Any]) ->
                     "average": float(s.total_score),
                 },
             )
+            subject = getattr(s, "subject", None)
 
             serialized_subjects.append({
                 "id": s.id,
                 "class_subject_offering_id": s.class_subject_offering_id,
                 "subject_id": s.subject_id,
+                "subject_name": subject.name if subject is not None else None,
+                "subject_code": subject.code if subject is not None else None,
                 "raw_score_id": s.raw_score_id,
                 "ca_score": s.ca_score,
                 "exam_score": s.exam_score,
@@ -150,10 +153,32 @@ def serialize_run_results(run: ResultComputationRun, results_data: List[Any]) ->
             })
 
         total_students = tr.class_size if tr.class_size is not None else len(results_data)
+        student = getattr(tr, "student", None)
+        surname = student.surname if student is not None else None
+        first_name = student.first_name if student is not None else None
+        raw_other_name = student.other_name if student is not None else None
+        other_name = (
+            raw_other_name.strip() or None
+            if isinstance(raw_other_name, str)
+            else None
+        )
+        full_name_parts = [
+            p.strip()
+            for p in (surname, first_name, other_name)
+            if isinstance(p, str) and p.strip()
+        ]
+        full_name = " ".join(full_name_parts) if full_name_parts else None
 
         serialized_results.append({
             "id": tr.id,
             "student_id": tr.student_id,
+            "registration_number": (
+                student.registration_number if student is not None else None
+            ),
+            "surname": surname,
+            "first_name": first_name,
+            "other_name": other_name,
+            "full_name": full_name,
             "total_score": float(tr.total_score) if tr.total_score is not None else 0.0,
             "final_average": float(tr.average_score) if tr.average_score is not None else 0.0,
             "position": tr.position,
