@@ -180,6 +180,11 @@ def update_result_configuration_weights():
     if "exam_weight" in data:
         weight_kwargs["exam_weight"] = data["exam_weight"]
 
+    if not weight_kwargs:
+        return jsonify({
+            "error": "At least one of ca_weight or exam_weight must be provided."
+        }), 400
+
     try:
         target_school = _resolve_target_school()
         config, bands = ResultConfigurationService.update_assessment_weights(

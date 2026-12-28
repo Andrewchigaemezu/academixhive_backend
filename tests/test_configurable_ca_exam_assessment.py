@@ -2519,11 +2519,26 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         db.session.commit()
         orig_band_ids = [band_a1.id, band_a2.id]
 
-        # Empty PATCH {} initializes default 40/60 configuration without touching grading bands
-        res_default = self.client.patch(
+        # Empty PATCH {} must be rejected with HTTP 400 without creating a configuration row
+        res_empty = self.client.patch(
             "/api/academic/result-configuration",
             headers=self._headers(self.token_principal_a),
             json={},
+        )
+        self.assertEqual(res_empty.status_code, 400)
+        self.assertEqual(
+            res_empty.get_json()["error"],
+            "At least one of ca_weight or exam_weight must be provided.",
+        )
+        self.assertIsNone(
+            SchoolResultConfiguration.query.filter_by(school_id=self.school_a.id).first()
+        )
+
+        # Partial init with only exam_weight initializes default 40/60 without touching grading bands
+        res_default = self.client.patch(
+            "/api/academic/result-configuration",
+            headers=self._headers(self.token_principal_a),
+            json={"exam_weight": 60},
         )
         self.assertEqual(res_default.status_code, 200)
         d_data = res_default.get_json()
