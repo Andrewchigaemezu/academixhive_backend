@@ -1,6 +1,7 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
 import unittest
-from sqlalchemy import CheckConstraint, event
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import CheckConstraint, Index, event
 from app import create_app
 from app.extensions import db
 from app.models.scratch_card import ScratchCard, _validate_scratch_card_credentials
@@ -38,14 +39,10 @@ class TestScratchCardModel(unittest.TestCase):
             self.assertIsInstance(card.pin, str)
             self.assertEqual(len(card.pin), 12)
 
-    def test_pin_attribute_allows_none_for_legacy_cards(self):
-        """@validates('pin') must allow None for legacy cards."""
-        card = ScratchCard(pin=None)
-        self.assertIsNone(card.pin)
-
-    def test_rejection_of_malformed_pins(self):
-        """PIN validation must strictly reject booleans, non-strings, whitespace, incorrect lengths, and non-ASCII digits."""
+    def test_pin_attribute_rejects_none_and_malformed_values(self):
+        """PIN validation must strictly reject None, booleans, non-strings, whitespace, wrong length, and non-ASCII digits."""
         invalid_pins = [
+            None,
             True,
             False,
             123456789012,
@@ -73,39 +70,14 @@ class TestScratchCardModel(unittest.TestCase):
                     ScratchCard(pin=bad_pin)
 
     # =========================================================================
-    # 2. Legacy Hash Attribute Validation Tests (@validates("pin_hash"))
+    # 2. pin_hash Removal Confirmation & Fingerprint Validation Tests
     # =========================================================================
 
-    def test_valid_legacy_hash_accepted(self):
-        """Valid legacy hashes must be accepted, and None must be accepted for pin_hash."""
-        valid_hashes = [
-            None,
-            "scrypt:32768:8:1$legacy_hash_example_1234567890",
-            "pbkdf2:sha256:600000$salt$hash_value",
-            "a" * 255,
-        ]
-        for h in valid_hashes:
-            card = ScratchCard(pin_hash=h)
-            self.assertEqual(card.pin_hash, h)
-
-    def test_rejection_of_invalid_pin_hashes(self):
-        """pin_hash must reject booleans, non-strings (other than None), empty/whitespace strings, and >255 chars."""
-        invalid_hashes = [
-            True,
-            False,
-            12345,
-            "",
-            "   ",
-            "a" * 256,
-        ]
-        for bad_hash in invalid_hashes:
-            with self.subTest(bad_hash=bad_hash):
-                with self.assertRaises(ValueError):
-                    ScratchCard(pin_hash=bad_hash)
-
-    # =========================================================================
-    # 3. Fingerprint Attribute Validation Tests (HMAC-SHA256 64-char Hex)
-    # =========================================================================
+    def test_pin_hash_completely_removed_from_model_and_schema(self):
+        """ScratchCard ORM model and table schema must not define pin_hash."""
+        self.assertFalse(hasattr(ScratchCard, "pin_hash"))
+        self.assertNotIn("pin_hash", ScratchCard.__table__.columns)
+        self.assertFalse(ScratchCard.__table__.columns["pin"].nullable)
 
     def test_acceptance_of_valid_64_character_hex_fingerprints(self):
         """Valid 64-character hexadecimal fingerprints must be accepted and normalized to lowercase."""
@@ -147,59 +119,28 @@ class TestScratchCardModel(unittest.TestCase):
                     ScratchCard(pin_fingerprint=bad_fp)
 
     # =========================================================================
-    # 4. Multi-Attribute Credential Validation Tests (validate_credentials())
+    # 3. Multi-Attribute Credential Validation Tests (validate_credentials())
     # =========================================================================
 
-    def test_valid_plaintext_only_credential(self):
-        """A new record with valid 12-digit PIN and pin_hash=None must satisfy credentials validation."""
+    def test_valid_plaintext_and_fingerprint_credential(self):
+        """A card with a valid 12-digit ASCII PIN and 64-char hex fingerprint passes validation."""
         card = ScratchCard(
             pin="001234567890",
-            pin_hash=None,
-            pin_fingerprint="c" * 64,
+            pin_fingerprint="C" * 64,
         )
         card.validate_credentials()
         self.assertEqual(card.pin, "001234567890")
-        self.assertIsNone(card.pin_hash)
+        self.assertEqual(card.pin_fingerprint, "c" * 64)
 
-    def test_valid_plaintext_pin_with_optional_legacy_hash(self):
-        """A record with valid 12-digit PIN and optional legacy hash must satisfy credentials validation."""
-        card = ScratchCard(
-            pin="012345678901",
-            pin_hash="scrypt:32768:8:1$optional_hash",
-            pin_fingerprint="b" * 64,
-        )
-        card.validate_credentials()
-        self.assertEqual(card.pin, "012345678901")
-        self.assertEqual(card.pin_hash, "scrypt:32768:8:1$optional_hash")
-
-    def test_valid_legacy_hash_only_record(self):
-        """A legacy record with pin=None and valid pin_hash must satisfy credentials validation."""
-        card = ScratchCard(
-            pin=None,
-            pin_hash="scrypt:32768:8:1$legacy_hash_abc",
-            pin_fingerprint="a" * 64,
-        )
-        card.validate_credentials()
-        self.assertIsNone(card.pin)
-        self.assertEqual(card.pin_hash, "scrypt:32768:8:1$legacy_hash_abc")
-
-    def test_rejection_of_record_with_neither_credential(self):
-        """A record with neither a valid plaintext PIN nor a legacy pin_hash must be rejected."""
-        card = ScratchCard(
-            pin=None,
-            pin_hash=None,
-            pin_fingerprint="d" * 64,
-        )
+    def test_rejection_of_missing_or_invalid_pin_in_validate_credentials(self):
+        """Missing, None, or malformed PIN values must be rejected by validate_credentials()."""
+        card_missing_pin = ScratchCard(pin_fingerprint="d" * 64)
         with self.assertRaises(ValueError) as ctx:
-            card.validate_credentials()
-        self.assertIn(
-            "must have either a valid 12-digit plaintext PIN or a non-empty legacy pin_hash",
-            str(ctx.exception),
-        )
+            card_missing_pin.validate_credentials()
+        self.assertIn("valid 12-digit numeric plaintext PIN", str(ctx.exception))
 
-    def test_rejection_of_invalid_pin_when_hash_is_present(self):
-        """A populated invalid PIN must be strictly rejected even when a valid legacy hash exists."""
         invalid_pin_values = [
+            None,
             "123",              # Too short
             "1234567890123",    # Too long
             "01234567890a",     # Non-digit
@@ -213,50 +154,26 @@ class TestScratchCardModel(unittest.TestCase):
         ]
         for bad_pin in invalid_pin_values:
             with self.subTest(bad_pin=bad_pin):
-                card = ScratchCard(
-                    pin_fingerprint="e" * 64,
-                    pin_hash="scrypt:32768:8:1$valid_legacy_hash",
-                )
+                card = ScratchCard(pin_fingerprint="e" * 64)
                 card.__dict__["pin"] = bad_pin
                 with self.assertRaises(ValueError):
                     card.validate_credentials()
 
-    def test_rejection_of_invalid_hash_when_pin_is_none(self):
-        """When pin is None, pin_hash must be non-empty and valid."""
-        invalid_hashes = [
-            "",
-            "   ",
-            True,
-            False,
-            12345,
-            "a" * 256,
-        ]
-        for bad_hash in invalid_hashes:
-            with self.subTest(bad_hash=bad_hash):
-                card = ScratchCard(pin=None, pin_fingerprint="a" * 64)
-                card.__dict__["pin_hash"] = bad_hash
-                with self.assertRaises(ValueError):
-                    card.validate_credentials()
+    def test_rejection_of_missing_or_invalid_fingerprint_in_validate_credentials(self):
+        """Missing, None, or malformed pin_fingerprint values must be rejected by validate_credentials()."""
+        card_missing_fp = ScratchCard(pin="012345678901")
+        with self.assertRaises(ValueError):
+            card_missing_fp.validate_credentials()
 
-    def test_rejection_of_invalid_optional_hash_when_valid_pin_is_present(self):
-        """When a valid PIN is present, if an optional hash is populated, it cannot be malformed or invalid."""
-        invalid_hashes = [
-            "",
-            "   ",
-            True,
-            False,
-            12345,
-            "a" * 256,
-        ]
-        for bad_hash in invalid_hashes:
-            with self.subTest(bad_hash=bad_hash):
-                card = ScratchCard(pin="012345678901", pin_fingerprint="b" * 64)
-                card.__dict__["pin_hash"] = bad_hash
+        for bad_fp in (None, "", "a" * 63, "g" * 64, True, 12345):
+            with self.subTest(bad_fp=bad_fp):
+                card = ScratchCard(pin="012345678901")
+                card.__dict__["pin_fingerprint"] = bad_fp
                 with self.assertRaises(ValueError):
                     card.validate_credentials()
 
     # =========================================================================
-    # 5. ORM Event Listeners and Persistence Lifecycle Tests
+    # 4. ORM Event Listeners and Persistence Lifecycle Tests
     # =========================================================================
 
     def test_event_listeners_registration(self):
@@ -271,67 +188,51 @@ class TestScratchCardModel(unittest.TestCase):
         )
 
     def test_event_listener_direct_dispatch(self):
-        """Directly invoking _validate_scratch_card_credentials validates credentials as expected."""
-        # Valid plaintext card passes
+        """Directly invoking _validate_scratch_card_credentials validates PIN and fingerprint."""
         valid_card = ScratchCard(
             pin="012345678901",
-            pin_hash=None,
             pin_fingerprint="1" * 64,
         )
         _validate_scratch_card_credentials(None, None, valid_card)
 
-        # Valid legacy hash-only card passes
-        valid_legacy = ScratchCard(
-            pin=None,
-            pin_hash="scrypt:32768:8:1$legacy_hash",
-            pin_fingerprint="1" * 64,
-        )
-        _validate_scratch_card_credentials(None, None, valid_legacy)
-
-        # Invalid card raises ValueError
-        invalid_card = ScratchCard(
-            pin=None,
-            pin_hash=None,
-            pin_fingerprint="2" * 64,
-        )
+        missing_pin_card = ScratchCard(pin_fingerprint="2" * 64)
         with self.assertRaises(ValueError):
-            _validate_scratch_card_credentials(None, None, invalid_card)
+            _validate_scratch_card_credentials(None, None, missing_pin_card)
+
+        missing_fp_card = ScratchCard(pin="012345678901")
+        with self.assertRaises(ValueError):
+            _validate_scratch_card_credentials(None, None, missing_fp_card)
 
     def test_orm_flush_triggers_credentials_validation_and_aborts_before_sql(self):
         """Session flush must trigger before_insert and abort with ValueError before executing SQL."""
-        card_no_creds = ScratchCard(
-            pin=None,
-            pin_hash=None,
+        card_no_pin = ScratchCard(
             pin_fingerprint="3" * 64,
             school_id=1,
             student_id=1,
+            school_class_id=1,
             academic_session_id=1,
             academic_term_id=1,
             created_by=1,
         )
-        db.session.add(card_no_creds)
+        db.session.add(card_no_pin)
         try:
             with self.assertRaises(ValueError) as ctx:
                 db.session.flush()
-            self.assertIn(
-                "must have either a valid 12-digit plaintext PIN or a non-empty legacy pin_hash",
-                str(ctx.exception),
-            )
+            self.assertIn("valid 12-digit numeric plaintext PIN", str(ctx.exception))
         finally:
             db.session.rollback()
 
-        # Also verify invalid PIN with hash present aborts on flush
-        card_invalid_pin_with_hash = ScratchCard(
+        card_invalid_pin = ScratchCard(
             pin_fingerprint="4" * 64,
-            pin_hash="scrypt:32768:8:1$dummy_hash",
             school_id=1,
             student_id=1,
+            school_class_id=1,
             academic_session_id=1,
             academic_term_id=1,
             created_by=1,
         )
-        card_invalid_pin_with_hash.__dict__["pin"] = "invalid_pin_val"
-        db.session.add(card_invalid_pin_with_hash)
+        card_invalid_pin.__dict__["pin"] = "invalid_pin_val"
+        db.session.add(card_invalid_pin)
         try:
             with self.assertRaises(ValueError) as ctx:
                 db.session.flush()
@@ -340,28 +241,190 @@ class TestScratchCardModel(unittest.TestCase):
             db.session.rollback()
 
     # =========================================================================
-    # 6. Table Check Constraints Inspection
+    # 6. Reusable Lifecycle, Usage Telemetry, Scope & Constraint Definitions
     # =========================================================================
 
+    def test_lifecycle_statuses_and_record_use_telemetry(self):
+        """Only ACTIVE and REVOKED statuses exist; record_use keeps ACTIVE and tracks usage safely."""
+        self.assertEqual(ScratchCard.VALID_STATUSES, {"ACTIVE", "REVOKED"})
+        self.assertFalse(hasattr(ScratchCard, "STATUS_USED"))
+        self.assertFalse(hasattr(ScratchCard, "used_at"))
+        self.assertFalse(hasattr(ScratchCard, "mark_used"))
+
+        t0 = datetime(2026, 10, 1, 8, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(minutes=10)
+        t2 = t0 + timedelta(minutes=30)
+
+        card = ScratchCard(
+            school_id=1,
+            student_id=1,
+            school_class_id=1,
+            academic_session_id=1,
+            academic_term_id=1,
+            pin="012345678901",
+            pin_fingerprint="a" * 64,
+            status=ScratchCard.STATUS_ACTIVE,
+            created_by=1,
+            created_at=t0,
+            usage_count=0,
+        )
+        card.record_use(t1)
+        self.assertEqual(card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(card.usage_count, 1)
+        self.assertEqual(card.first_used_at, t1)
+        self.assertEqual(card.last_used_at, t1)
+
+        card.record_use(t2)
+        self.assertEqual(card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(card.usage_count, 2)
+        self.assertEqual(card.first_used_at, t1)
+        self.assertEqual(card.last_used_at, t2)
+
+        card.revoke(t2 + timedelta(minutes=5))
+        self.assertEqual(card.status, ScratchCard.STATUS_REVOKED)
+        self.assertEqual(card.usage_count, 2)
+        with self.assertRaises(ValueError):
+            card.record_use(t2 + timedelta(minutes=10))
+
+    def test_record_use_rejects_inconsistent_positive_usage_without_resetting(self):
+        """record_use must reject positive usage_count with missing timestamps instead of resetting to 1."""
+        t0 = datetime(2026, 10, 1, 8, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(minutes=10)
+
+        # Positive usage_count with missing first_used_at
+        card_missing_first = ScratchCard(
+            pin="012345678901",
+            pin_fingerprint="a" * 64,
+            status=ScratchCard.STATUS_ACTIVE,
+            created_at=t0,
+            usage_count=3,
+            first_used_at=None,
+            last_used_at=t1,
+        )
+        with self.assertRaises(ValueError):
+            card_missing_first.record_use(t1 + timedelta(minutes=5))
+        self.assertEqual(card_missing_first.usage_count, 3)
+
+        # Positive usage_count with missing last_used_at
+        card_missing_last = ScratchCard(
+            pin="012345678901",
+            pin_fingerprint="b" * 64,
+            status=ScratchCard.STATUS_ACTIVE,
+            created_at=t0,
+            usage_count=2,
+            first_used_at=t1,
+            last_used_at=None,
+        )
+        with self.assertRaises(ValueError):
+            card_missing_last.record_use(t1 + timedelta(minutes=5))
+        self.assertEqual(card_missing_last.usage_count, 2)
+
+        # Zero usage_count with stray timestamps
+        card_zero_with_ts = ScratchCard(
+            pin="012345678901",
+            pin_fingerprint="c" * 64,
+            status=ScratchCard.STATUS_ACTIVE,
+            created_at=t0,
+            usage_count=0,
+            first_used_at=t1,
+            last_used_at=t1,
+        )
+        with self.assertRaises(ValueError):
+            card_zero_with_ts.record_use(t1 + timedelta(minutes=5))
+        self.assertEqual(card_zero_with_ts.usage_count, 0)
+
+    def test_revoke_rejects_revoked_at_before_last_used_at_and_allows_ordinary_revoke(self):
+        """revoke must prevent revoked_at < last_used_at while preserving ordinary revocation."""
+        t0 = datetime(2026, 10, 1, 8, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(minutes=10)
+        t2 = t0 + timedelta(minutes=20)
+
+        card = ScratchCard(
+            pin="012345678901",
+            pin_fingerprint="d" * 64,
+            status=ScratchCard.STATUS_ACTIVE,
+            created_at=t0,
+            usage_count=0,
+        )
+        card.record_use(t1)
+        card.record_use(t2)
+
+        with self.assertRaises(ValueError) as ctx:
+            card.revoke(t2 - timedelta(seconds=1))
+        self.assertIn("last_used_at", str(ctx.exception))
+        self.assertEqual(card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertIsNone(card.revoked_at)
+
+        # Ordinary revocation without explicit timestamp works
+        card.revoke()
+        self.assertEqual(card.status, ScratchCard.STATUS_REVOKED)
+        self.assertIsNotNone(card.revoked_at)
+        self.assertGreaterEqual(card.revoked_at, t2)
+
     def test_table_check_constraints_definitions(self):
-        """Table check constraints for pin format and presence must match the approved specification."""
+        """Table check constraints and active partial unique index match the redesigned schema."""
         check_constraints = {
             c.name: c for c in ScratchCard.__table__.constraints if isinstance(c, CheckConstraint)
         }
-        self.assertIn("ck_scratch_cards_pin_presence", check_constraints)
-        self.assertIn("ck_scratch_cards_pin_format", check_constraints)
+        expected_names = {
+            "ck_scratch_cards_status_valid",
+            "ck_scratch_cards_status_lifecycle",
+            "ck_scratch_cards_revoked_at_after_created",
+            "ck_scratch_cards_revoked_at_after_last_used",
+            "ck_scratch_cards_usage_count_non_negative",
+            "ck_scratch_cards_usage_timestamps_consistency",
+            "ck_scratch_cards_first_used_after_created",
+            "ck_scratch_cards_last_used_after_first",
+            "ck_scratch_cards_pin_format",
+            "ck_scratch_cards_pin_fingerprint_format",
+        }
+        self.assertTrue(expected_names.issubset(set(check_constraints.keys())))
+        self.assertNotIn("ck_scratch_cards_used_at_after_created", check_constraints)
+        self.assertNotIn("ck_scratch_cards_pin_presence", check_constraints)
 
-        presence_sql = str(check_constraints["ck_scratch_cards_pin_presence"].sqltext)
         format_sql = str(check_constraints["ck_scratch_cards_pin_format"].sqltext)
-
-        expected_presence = (
-            "(pin IS NOT NULL AND length(pin) = 12 AND pin ~ '^[0-9]{12}$') OR "
-            "(pin IS NULL AND pin_hash IS NOT NULL AND length(trim(pin_hash)) > 0)"
+        revoked_last_used_sql = str(
+            check_constraints["ck_scratch_cards_revoked_at_after_last_used"].sqltext
         )
-        expected_format = "pin IS NULL OR (length(pin) = 12 AND pin ~ '^[0-9]{12}$')"
 
-        self.assertEqual(presence_sql, expected_presence)
-        self.assertEqual(format_sql, expected_format)
+        self.assertEqual(format_sql, "length(pin) = 12 AND pin ~ '^[0-9]{12}$'")
+        self.assertEqual(
+            revoked_last_used_sql,
+            "revoked_at IS NULL OR last_used_at IS NULL OR revoked_at >= last_used_at",
+        )
+
+        indexes = {idx.name: idx for idx in ScratchCard.__table__.indexes if isinstance(idx, Index)}
+        self.assertIn("uq_scratch_cards_active_student_scope", indexes)
+        partial_idx = indexes["uq_scratch_cards_active_student_scope"]
+        self.assertTrue(partial_idx.unique)
+        self.assertEqual(
+            [c.name for c in partial_idx.columns],
+            ["school_id", "student_id", "academic_session_id", "academic_term_id"],
+        )
+
+    def test_validate_relationships_uses_loaded_fk_or_relationship_ids(self):
+        """In-memory relationship check catches mismatches without issuing DB queries."""
+        from types import SimpleNamespace
+
+        card_bad = ScratchCard(
+            school_id=10,
+            academic_session_id=20,
+            pin="012345678901",
+            pin_fingerprint="a" * 64,
+        )
+        card_bad.__dict__["school_class"] = SimpleNamespace(school_id=11, academic_session_id=20)
+        with self.assertRaises(ValueError):
+            card_bad.validate_relationships()
+
+        card_bad_session = ScratchCard(
+            school_id=10,
+            academic_session_id=20,
+            pin="012345678901",
+            pin_fingerprint="b" * 64,
+        )
+        card_bad_session.__dict__["school_class"] = SimpleNamespace(school_id=10, academic_session_id=21)
+        with self.assertRaises(ValueError):
+            card_bad_session.validate_relationships()
 
 
 if __name__ == "__main__":

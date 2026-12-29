@@ -9,7 +9,6 @@ from flask import current_app, has_app_context
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
-from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
 from app.models.academic_session import AcademicSession
@@ -29,9 +28,9 @@ from app.services.auth.target_school_resolver import TargetSchoolResolver
 
 class ScratchCardService:
     """
-    Service managing Scratch Card generation, plaintext PIN persistence for printing,
-    HMAC fingerprinting, legacy hash verification, lifecycle transitions,
-    and administrative queries.
+    Service managing reusable, context-locked Scratch Card generation, plaintext PIN
+    persistence for authorized printing, HMAC-SHA256 fingerprinting, lifecycle
+    administration, and queries exclusively for owning platform SUPER_ADMIN users.
     """
 
     PERMISSION_NAME: str = "print_scratch_cards"
@@ -39,44 +38,50 @@ class ScratchCardService:
     MIN_HMAC_SECRET_BYTES: int = 32
     MAX_RETRIES: int = 5
     MAX_REPRINT_BATCH_SIZE: int = 100
+    MAX_GENERATION_BATCH_SIZE: int = 2000
     UNIQUE_FINGERPRINT_CONSTRAINT: str = "uq_scratch_cards_pin_fingerprint"
+    ACTIVE_SCOPE_UNIQUE_INDEX: str = "uq_scratch_cards_active_student_scope"
     PG_UNIQUE_VIOLATION_CODE: str = "23505"
 
     # =========================================================================
-    # Validation & Secret Helpers
+    # Validation, Secret & Integrity Error Helpers
     # =========================================================================
 
     @classmethod
-    def _is_fingerprint_collision(cls, error: IntegrityError) -> bool:
-        """
-        Inspects an IntegrityError to determine whether it was caused by a violation
-        of the unique constraint uq_scratch_cards_pin_fingerprint.
-
-        Prefers structured PostgreSQL diagnostic attributes (pgcode 23505 and
-        diag.constraint_name) over matching arbitrary error text strings.
-        """
+    def _extract_pg_unique_constraint_name(cls, error: IntegrityError) -> Optional[str]:
         orig = getattr(error, "orig", None)
         if orig is None:
-            return False
+            return None
 
         diag = getattr(orig, "diag", None)
-
         pgcode = (
             getattr(orig, "pgcode", None)
             or getattr(orig, "sqlstate", None)
             or (getattr(diag, "sqlstate", None) if diag is not None else None)
         )
         if not pgcode or pgcode != cls.PG_UNIQUE_VIOLATION_CODE:
-            return False
+            return None
 
-        constraint_name = (
+        return (
             (getattr(diag, "constraint_name", None) if diag is not None else None)
             or getattr(orig, "constraint_name", None)
         )
-        if not constraint_name or constraint_name != cls.UNIQUE_FINGERPRINT_CONSTRAINT:
-            return False
 
-        return True
+    @classmethod
+    def _is_fingerprint_collision(cls, error: IntegrityError) -> bool:
+        """
+        Determines whether an IntegrityError was caused by a violation of
+        uq_scratch_cards_pin_fingerprint (PostgreSQL SQLSTATE 23505).
+        """
+        return cls._extract_pg_unique_constraint_name(error) == cls.UNIQUE_FINGERPRINT_CONSTRAINT
+
+    @classmethod
+    def _is_active_scope_conflict(cls, error: IntegrityError) -> bool:
+        """
+        Determines whether an IntegrityError was caused by a violation of the
+        active-card partial unique index uq_scratch_cards_active_student_scope.
+        """
+        return cls._extract_pg_unique_constraint_name(error) == cls.ACTIVE_SCOPE_UNIQUE_INDEX
 
     @classmethod
     def _validate_id(cls, value: Any, name: str) -> int:
@@ -96,7 +101,6 @@ class ScratchCardService:
         - Accepts an optional override for isolated testing.
         - Otherwise reads SCRATCH_CARD_HMAC_SECRET from current_app.config or Config.
         - Requires a non-empty string of at least 32 bytes (256 bits).
-        - Fails clearly without hardcoded fallbacks or secret generation.
         """
         secret = override_secret
         if secret is None:
@@ -145,7 +149,6 @@ class ScratchCardService:
     ) -> str:
         """
         Generates a deterministic HMAC-SHA256 fingerprint for a PIN.
-        The fingerprint is used for duplicate detection and unique index lookups.
         Requires exactly 12 ASCII digits without normalization or whitespace stripping.
         """
         if not isinstance(pin, str) or isinstance(pin, bool):
@@ -161,81 +164,66 @@ class ScratchCardService:
         ).hexdigest()
 
     @classmethod
-    def hash_pin(cls, pin: str) -> str:
-        """
-        Hashes a PIN using Werkzeug's salted password hashing.
-        Retained for legacy hash compatibility and test utilities. Newly generated
-        cards store plaintext PINs with pin_hash=None.
-        """
-        if not pin or not isinstance(pin, str) or isinstance(pin, bool):
-            raise ValueError("PIN is required and must be a string.")
-        cleaned_pin = pin.strip()
-        if not cleaned_pin:
-            raise ValueError("PIN is required and cannot be empty.")
-        return generate_password_hash(cleaned_pin)
-
-    @classmethod
     def verify_pin(
         cls,
         pin: str,
-        pin_hash: Optional[str] = None,
         stored_pin: Optional[str] = None,
     ) -> bool:
         """
-        Verifies a submitted plaintext PIN against either a stored plaintext PIN
-        or a legacy salted PIN hash.
-
-        Enforcement rules:
-        - Submitted PIN must be a string containing exactly 12 ASCII digits (re.fullmatch(r"[0-9]{12}", pin)).
-        - Submitted PIN is not stripped or normalized before verification.
-        - If stored_pin is populated: requires a valid 12-digit ASCII string and compares
-          with constant-time hmac.compare_digest. Does NOT fall back to pin_hash on failure.
-        - If stored_pin is None: falls back to legacy check_password_hash for a valid, non-empty hash.
-        - Returns False for malformed input or missing credentials.
+        Verifies a submitted 12-digit ASCII plaintext PIN against the stored
+        plaintext PIN using constant-time comparison without whitespace stripping
+        or numeric normalization.
         """
         if not isinstance(pin, str) or isinstance(pin, bool):
             return False
         if not re.fullmatch(r"[0-9]{12}", pin):
             return False
 
-        # 1. Plaintext PIN verification (precedence when stored_pin is populated)
-        if stored_pin is not None:
-            if not isinstance(stored_pin, str) or isinstance(stored_pin, bool):
-                return False
-            if not re.fullmatch(r"[0-9]{12}", stored_pin):
-                return False
-            return hmac.compare_digest(stored_pin, pin)
+        if stored_pin is None or not isinstance(stored_pin, str) or isinstance(stored_pin, bool):
+            return False
+        if not re.fullmatch(r"[0-9]{12}", stored_pin):
+            return False
 
-        # 2. Legacy salted hash verification fallback (only when stored_pin is None)
-        if pin_hash is not None:
-            if not isinstance(pin_hash, str) or isinstance(pin_hash, bool):
-                return False
-            cleaned_hash = pin_hash.strip()
-            if not cleaned_hash:
-                return False
-            return check_password_hash(cleaned_hash, pin)
-
-        # 3. Neither credential is usable
-        return False
+        return hmac.compare_digest(stored_pin, pin)
 
     # =========================================================================
-    # Authorization & Target School Resolution
+    # SUPER_ADMIN-Only Authorization & Target School Resolution
     # =========================================================================
+
+    @classmethod
+    def _enforce_super_admin_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces strict platform-level SUPER_ADMIN-only scratch-card access policy:
+        - Caller must hold a genuine platform SUPER_ADMIN role (school_id IS NULL).
+        - School-scoped users (PRINCIPAL, ICT_ADMIN, TEACHER, or malformed school-scoped SUPER_ADMIN)
+          are unconditionally denied.
+        - Target school must be owned by the platform SUPER_ADMIN caller (school.owner_id == user.id).
+        """
+        if not AuthorizationService.is_super_admin(user):
+            raise PermissionError(
+                "Only owning platform SUPER_ADMIN accounts can access or manage scratch cards."
+            )
+        if school.owner_id != user.id:
+            raise PermissionError("Access denied: You do not own this school.")
 
     @classmethod
     def _authorize_caller(
         cls,
         calling_user: Union[User, int],
         school_id: Optional[int],
+        deny_message: str = "User does not have permission to manage scratch cards for this school.",
     ) -> Tuple[User, School]:
         """
-        Resolves calling user, verifies target school, and enforces authorization:
-        - Resolves user and active state using TargetSchoolResolver
-        - SUPER_ADMIN operates across schools, requires explicit school_id
-        - School-scoped staff must match the target school
-        - Enforces print_scratch_cards permission for all roles, including SUPER_ADMIN
+        Pre-lock authorization check and target school resolution for collection/generation operations.
+        Requires a genuine platform SUPER_ADMIN caller owning explicit target school_id and holding
+        the scratch-card permission.
         """
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
+        if not AuthorizationService.is_super_admin(user):
+            raise PermissionError(
+                "Only owning platform SUPER_ADMIN accounts can access or manage scratch cards."
+            )
+
         target_school = TargetSchoolResolver.resolve_target_school(
             calling_user=user,
             explicit_school_id=school_id,
@@ -246,9 +234,7 @@ class ScratchCardService:
             permission_name=cls.PERMISSION_NAME,
             school_id=target_school.id,
         ):
-            raise PermissionError(
-                "User does not have permission to generate scratch cards for this school."
-            )
+            raise PermissionError(deny_message)
 
         return user, target_school
 
@@ -259,14 +245,15 @@ class ScratchCardService:
         resource_school_id: int,
     ) -> Tuple[User, School]:
         """
-        Resolves calling user, verifies resource school access, and enforces authorization:
-        - Resolves user and active state using TargetSchoolResolver
-        - Resolves school via TargetSchoolResolver.resolve_resource_school
-        - SUPER_ADMIN operates across schools
-        - School-scoped staff must match the resource school
-        - Enforces print_scratch_cards permission for all roles, including SUPER_ADMIN
+        Pre-lock authorization check for resource-scoped operations where school_id is derived
+        authoritatively from the card. Requires an owning platform SUPER_ADMIN.
         """
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
+        if not AuthorizationService.is_super_admin(user):
+            raise PermissionError(
+                "Only owning platform SUPER_ADMIN accounts can access or manage scratch cards."
+            )
+
         school = TargetSchoolResolver.resolve_resource_school(
             calling_user=user,
             resource_school_id=resource_school_id,
@@ -282,25 +269,6 @@ class ScratchCardService:
             )
 
         return user, school
-
-    @classmethod
-    def _enforce_school_access(cls, user: User, school: School) -> None:
-        """
-        Enforces TargetSchoolResolver access policy against a refreshed, locked School:
-        - Platform SUPER_ADMIN may operate only on schools they own (school.owner_id == user.id).
-        - School-bound users may operate only on their own active school.
-        """
-        if AuthorizationService.is_super_admin(user):
-            if school.owner_id != user.id:
-                raise PermissionError("Access denied: You do not own this school.")
-            return
-
-        if user.school_id is None:
-            raise PermissionError("User is not associated with any school.")
-        if user.school_id != school.id:
-            raise PermissionError("Cannot access or operate on another school.")
-        if not school.is_active:
-            raise PermissionError("School is deactivated. Contact platform administration.")
 
     @classmethod
     def _lock_actor_and_roles(cls, actor_id: int, exclusive: bool = True) -> User:
@@ -344,13 +312,15 @@ class ScratchCardService:
         exclusive_actor_lock: bool = True,
     ) -> Tuple[User, School]:
         """
-        Acquires canonical School -> Actor User -> Actor UserRole locks and revalidates
-        actor active status, school access/ownership, and print_scratch_cards permission
-        against the locked database state.
+        Acquires canonical School -> Actor User -> Actor UserRole locks and revalidates:
+        - Actor active status.
+        - Platform SUPER_ADMIN role (UserRole.school_id IS NULL).
+        - Target school ownership (School.owner_id == actor.id).
+        - Explicit permission assignment via AuthorizationService.
         """
         locked_school = ScoreEntryControlLockService.lock_school_shared(target_school_id)
         locked_actor = cls._lock_actor_and_roles(actor_id, exclusive=exclusive_actor_lock)
-        cls._enforce_school_access(user=locked_actor, school=locked_school)
+        cls._enforce_super_admin_school_access(user=locked_actor, school=locked_school)
 
         if require_explicit_school_match:
             resolved = TargetSchoolResolver.resolve_target_school(
@@ -368,6 +338,10 @@ class ScratchCardService:
             raise PermissionError(deny_message)
 
         return locked_actor, locked_school
+
+    # =========================================================================
+    # Canonical Academic, Placement & PIN Batch Helpers
+    # =========================================================================
 
     @classmethod
     def _lock_and_validate_session_term(
@@ -410,6 +384,30 @@ class ScratchCardService:
         return session, term
 
     @classmethod
+    def _lock_school_classes_for_session(
+        cls,
+        school_id: int,
+        session_id: int,
+    ) -> Dict[int, SchoolClass]:
+        """
+        Locks all SchoolClass rows belonging to (school_id, session_id) in deterministic
+        ascending ID order (FOR SHARE, populate_existing=True) BEFORE locking students.
+        Preserves canonical SchoolClass -> Student ordering across services.
+        """
+        classes = (
+            db.session.query(SchoolClass)
+            .populate_existing()
+            .filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.academic_session_id == session_id,
+            )
+            .order_by(SchoolClass.id.asc())
+            .with_for_update(read=True)
+            .all()
+        )
+        return {sc.id: sc for sc in classes}
+
+    @classmethod
     def _lock_and_validate_enrollments(
         cls,
         sorted_student_ids: List[int],
@@ -435,75 +433,165 @@ class ScratchCardService:
         return {e.student_id: e for e in enrollments}
 
     @classmethod
+    def _lock_term_placements(
+        cls,
+        sorted_enrollment_ids: List[int],
+        term_id: int,
+    ) -> Dict[int, List[StudentTermPlacement]]:
+        """
+        Locks StudentTermPlacement rows in deterministic ascending ID order (FOR SHARE,
+        populate_existing=True) for the specified enrollments and academic term.
+        """
+        if not sorted_enrollment_ids:
+            return {}
+        placements = (
+            db.session.query(StudentTermPlacement)
+            .populate_existing()
+            .filter(
+                StudentTermPlacement.student_enrollment_id.in_(sorted_enrollment_ids),
+                StudentTermPlacement.academic_term_id == term_id,
+            )
+            .order_by(StudentTermPlacement.id.asc())
+            .with_for_update(read=True)
+            .all()
+        )
+        by_enrollment: Dict[int, List[StudentTermPlacement]] = {}
+        for pl in placements:
+            by_enrollment.setdefault(pl.student_enrollment_id, []).append(pl)
+        return by_enrollment
+
+    @classmethod
+    def _generate_unique_pin_pairs_batched(
+        cls,
+        count: int,
+    ) -> Optional[List[Tuple[str, str]]]:
+        """
+        Generates `count` distinct (pin, pin_fingerprint) pairs and validates them against
+        the database using batched IN queries (at most MAX_RETRIES batched rounds) rather
+        than issuing one SELECT per candidate card.
+        Returns None if uniqueness could not be resolved within MAX_RETRIES rounds.
+        """
+        if count <= 0:
+            return []
+
+        results: List[Optional[Tuple[str, str]]] = [None] * count
+        used_fps: Set[str] = set()
+        pending_indices = list(range(count))
+
+        for _ in range(cls.MAX_RETRIES):
+            round_candidates: Dict[int, Tuple[str, str]] = {}
+            round_fps: List[str] = []
+
+            for idx in pending_indices:
+                pair_found = False
+                for _inner in range(cls.MAX_RETRIES):
+                    cand_pin = cls.generate_pin()
+                    cand_fp = cls.generate_pin_fingerprint(cand_pin)
+                    if cand_fp not in used_fps:
+                        used_fps.add(cand_fp)
+                        round_candidates[idx] = (cand_pin, cand_fp)
+                        round_fps.append(cand_fp)
+                        pair_found = True
+                        break
+                if not pair_found:
+                    return None
+
+            existing_fps: Set[str] = set()
+            if round_fps:
+                # Chunk IN clause cleanly for large batches
+                chunk_size = 500
+                for start in range(0, len(round_fps), chunk_size):
+                    chunk = round_fps[start : start + chunk_size]
+                    rows = (
+                        db.session.query(ScratchCard.pin_fingerprint)
+                        .filter(ScratchCard.pin_fingerprint.in_(chunk))
+                        .all()
+                    )
+                    existing_fps.update(r[0] for r in rows)
+
+            next_pending: List[int] = []
+            for idx in pending_indices:
+                cand_pin, cand_fp = round_candidates[idx]
+                if cand_fp in existing_fps:
+                    next_pending.append(idx)
+                else:
+                    results[idx] = (cand_pin, cand_fp)
+
+            if not next_pending:
+                return [item for item in results if item is not None]
+            pending_indices = next_pending
+
+        return None
+
+    @classmethod
     def _persist_bulk_cards_locked(
         cls,
         user: User,
         school: School,
         session: AcademicSession,
         term: AcademicTerm,
-        student_ids: List[int],
-        duplicate_error_prefix: str,
+        student_class_pairs: List[Tuple[int, int]],
+        duplicate_error_prefix: Optional[str] = None,
     ) -> Optional[List[Tuple[ScratchCard, str]]]:
         """
         Preflight-checks ACTIVE card uniqueness and stages + commits new ScratchCards for
-        the locked student IDs in order. Returns None if preflight fingerprint generation
-        needs a retry; lets IntegrityError propagate to the caller's bounded retry handler.
+        the locked (student_id, school_class_id) pairs in order.
+        Returns None if batched fingerprint precheck needs a retry; lets IntegrityError
+        propagate to the caller's bounded retry/conflict handler.
         """
-        sorted_student_ids = sorted(student_ids)
-        existing_active = (
-            db.session.query(ScratchCard.student_id)
-            .filter(
-                ScratchCard.school_id == school.id,
-                ScratchCard.student_id.in_(sorted_student_ids),
-                ScratchCard.academic_session_id == session.id,
-                ScratchCard.academic_term_id == term.id,
-                ScratchCard.status == ScratchCard.STATUS_ACTIVE,
-            )
-            .all()
-        )
-        duplicate_ids = sorted({r[0] for r in existing_active})
-        if duplicate_ids:
-            count = len(duplicate_ids)
-            ids_str = ", ".join(str(s_id) for s_id in duplicate_ids)
-            raise ValueError(
-                f"{duplicate_error_prefix}: {count} student(s) already have an "
-                f"active scratch card for this academic session and term (Student ID(s): {ids_str}). "
-                f"Existing cards must be revoked or replaced individually if a new PIN is required."
-            )
+        if not student_class_pairs:
+            return []
 
+        student_ids = [s_id for s_id, _ in student_class_pairs]
+        sorted_student_ids = sorted(student_ids)
+
+        if duplicate_error_prefix is not None:
+            existing_active = (
+                db.session.query(ScratchCard.student_id)
+                .filter(
+                    ScratchCard.school_id == school.id,
+                    ScratchCard.student_id.in_(sorted_student_ids),
+                    ScratchCard.academic_session_id == session.id,
+                    ScratchCard.academic_term_id == term.id,
+                    ScratchCard.status == ScratchCard.STATUS_ACTIVE,
+                )
+                .all()
+            )
+            duplicate_ids = sorted({r[0] for r in existing_active})
+            if duplicate_ids:
+                count = len(duplicate_ids)
+                ids_str = ", ".join(str(s_id) for s_id in duplicate_ids)
+                raise ValueError(
+                    f"{duplicate_error_prefix}: {count} student(s) already have an "
+                    f"active scratch card for this academic session and term (Student ID(s): {ids_str}). "
+                    f"Existing cards must be revoked or replaced individually if a new PIN is required."
+                )
+
+        pin_pairs = cls._generate_unique_pin_pairs_batched(len(student_class_pairs))
+        if pin_pairs is None:
+            return None
+
+        now = datetime.now(timezone.utc)
         batch_cards: List[ScratchCard] = []
         batch_results: List[Tuple[ScratchCard, str]] = []
-        batch_fingerprints: Set[str] = set()
 
-        for s_id in student_ids:
-            pin_found = False
-            for _ in range(cls.MAX_RETRIES):
-                candidate_pin = cls.generate_pin()
-                candidate_fp = cls.generate_pin_fingerprint(candidate_pin)
-                if candidate_fp in batch_fingerprints:
-                    continue
-                if ScratchCard.query.filter_by(pin_fingerprint=candidate_fp).first() is not None:
-                    continue
-                batch_fingerprints.add(candidate_fp)
-                pin_found = True
-                break
-
-            if not pin_found:
-                return None
-
-            now = datetime.now(timezone.utc)
+        for (s_id, class_id), (candidate_pin, candidate_fp) in zip(
+            student_class_pairs, pin_pairs
+        ):
             card = ScratchCard(
                 school_id=school.id,
                 student_id=s_id,
+                school_class_id=class_id,
                 academic_session_id=session.id,
                 academic_term_id=term.id,
                 pin=candidate_pin,
-                pin_hash=None,
                 pin_fingerprint=candidate_fp,
                 status=ScratchCard.STATUS_ACTIVE,
                 created_by=user.id,
                 created_at=now,
-                used_at=None,
+                usage_count=0,
+                first_used_at=None,
+                last_used_at=None,
                 revoked_at=None,
             )
             batch_cards.append(card)
@@ -513,8 +601,19 @@ class ScratchCardService:
         db.session.commit()
         return batch_results
 
+    @classmethod
+    def _build_with_eager_relations(cls, query):
+        return query.options(
+            joinedload(ScratchCard.created_by_user),
+            joinedload(ScratchCard.school),
+            joinedload(ScratchCard.student),
+            joinedload(ScratchCard.school_class),
+            joinedload(ScratchCard.academic_session),
+            joinedload(ScratchCard.academic_term),
+        )
+
     # =========================================================================
-    # Card Generation Workflow
+    # Individual Card Generation Workflow
     # =========================================================================
 
     @classmethod
@@ -527,18 +626,13 @@ class ScratchCardService:
         academic_term_id: int,
     ) -> Tuple[ScratchCard, str]:
         """
-        Generates and persists an individual Scratch Card:
-        - Validates all IDs (rejects booleans and non-positive numbers)
-        - Authorizes caller and resolves target school via AcademixHive auth services
-        - Validates existence and cross-entity hierarchy:
-          - Student belongs to school and is active
-          - AcademicSession belongs to school
-          - AcademicTerm belongs to session
-        - Generates 12-digit PIN and deterministic HMAC-SHA256 fingerprint
-        - Stores plaintext PIN with pin_hash=None for authorized printing/reprinting
-        - Handles fingerprint collisions with a bounded retry strategy
-        - Persists card with ACTIVE status; rolls back on failure
-        - Returns (card, plaintext_pin) tuple for distribution/printing
+        Generates and persists an individual reusable Scratch Card exclusively for an
+        owning platform SUPER_ADMIN:
+        - Resolves student's authoritative StudentTermPlacement for the session & term.
+        - Binds immutable school_class_id from that placement.
+        - Rejects generation if student is inactive, unenrolled, or lacks a valid current placement.
+        - Enforces at most one ACTIVE card per (school, student, session, term).
+        - Returns (card, plaintext_pin) after atomic commit.
         """
         cls._validate_id(school_id, "school ID")
         cls._validate_id(student_id, "student ID")
@@ -546,12 +640,14 @@ class ScratchCardService:
         cls._validate_id(academic_term_id, "academic term ID")
 
         try:
-            # 1. Pre-lock authorization check and target school discovery
-            pre_user, pre_school = cls._authorize_caller(calling_user, school_id)
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to generate scratch cards for this school.",
+            )
 
-            # 2. Generate PIN and persist with bounded collision retries
             for attempt in range(cls.MAX_RETRIES):
-                # Canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) -> Actor UserRole (id ASC, FOR UPDATE)
+                # Canonical lock order: School -> Actor User -> Actor UserRole -> Session -> Term -> SchoolClass -> Student -> Enrollment -> Placement
                 user, school = cls._authorize_and_lock_school_context(
                     actor_id=pre_user.id,
                     target_school_id=pre_school.id,
@@ -560,14 +656,17 @@ class ScratchCardService:
                     deny_message="User does not have permission to generate scratch cards for this school.",
                 )
 
-                # Canonical academic hierarchy locks: AcademicSession (FOR SHARE) -> AcademicTerm (FOR SHARE)
                 session, term = cls._lock_and_validate_session_term(
                     school_id=school.id,
                     academic_session_id=academic_session_id,
                     academic_term_id=academic_term_id,
                 )
 
-                # Acquire / reacquire Student row lock inside retry loop
+                locked_classes = cls._lock_school_classes_for_session(
+                    school_id=school.id,
+                    session_id=session.id,
+                )
+
                 student = (
                     db.session.query(Student)
                     .populate_existing()
@@ -582,7 +681,6 @@ class ScratchCardService:
                 if not student.is_active:
                     raise ValueError("Cannot generate scratch card for an inactive student.")
 
-                # Lock and validate active student enrollment for the specified academic session
                 enrollment_map = cls._lock_and_validate_enrollments(
                     sorted_student_ids=[student.id],
                     session_id=session.id,
@@ -599,7 +697,34 @@ class ScratchCardService:
                         f"enrollment (status: '{enrollment.status}') for academic session with ID {session.id}."
                     )
 
-                # Preflight duplicate check: enforce at most one ACTIVE card per student/session/term
+                placements_by_enr = cls._lock_term_placements(
+                    sorted_enrollment_ids=[enrollment.id],
+                    term_id=term.id,
+                )
+                term_pls = placements_by_enr.get(enrollment.id, [])
+                current_pls = [pl for pl in term_pls if pl.is_current]
+                if len(current_pls) == 0:
+                    raise ValueError(
+                        f"Cannot generate scratch card: student with ID {student_id} has no "
+                        f"current class placement for academic term with ID {term.id}."
+                    )
+                if len(current_pls) > 1:
+                    raise ValueError(
+                        f"Cannot generate scratch card: student with ID {student_id} has multiple "
+                        f"conflicting current placements for academic term with ID {term.id}."
+                    )
+
+                target_class = locked_classes.get(current_pls[0].school_class_id)
+                if (
+                    not target_class
+                    or target_class.school_id != school.id
+                    or target_class.academic_session_id != session.id
+                ):
+                    raise ValueError(
+                        f"Cannot generate scratch card: student with ID {student_id} is placed in a class "
+                        f"that does not belong to the specified school and academic session."
+                    )
+
                 existing_active = (
                     db.session.query(ScratchCard)
                     .filter(
@@ -618,44 +743,33 @@ class ScratchCardService:
                         f"Existing cards must be revoked or replaced individually if a new PIN is required."
                     )
 
-                # Pre-check database for fingerprint collision without prematurely releasing row lock
-                pin_found = False
-                candidate_pin = None
-                candidate_fp = None
-                for _ in range(cls.MAX_RETRIES):
-                    candidate_pin = cls.generate_pin()
-                    candidate_fp = cls.generate_pin_fingerprint(candidate_pin)
-                    if ScratchCard.query.filter_by(pin_fingerprint=candidate_fp).first() is None:
-                        pin_found = True
-                        break
-
-                if not pin_found:
-                    db.session.rollback()
-                    continue
-
-                now = datetime.now(timezone.utc)
-
-                card = ScratchCard(
-                    school_id=school.id,
-                    student_id=student.id,
-                    academic_session_id=session.id,
-                    academic_term_id=term.id,
-                    pin=candidate_pin,
-                    pin_hash=None,
-                    pin_fingerprint=candidate_fp,
-                    status=ScratchCard.STATUS_ACTIVE,
-                    created_by=user.id,
-                    created_at=now,
-                    used_at=None,
-                    revoked_at=None,
-                )
-
                 try:
-                    db.session.add(card)
-                    db.session.commit()
-                    return card, candidate_pin
+                    batch = cls._persist_bulk_cards_locked(
+                        user=user,
+                        school=school,
+                        session=session,
+                        term=term,
+                        student_class_pairs=[(student.id, target_class.id)],
+                        duplicate_error_prefix=None,
+                    )
+                    if batch is None:
+                        db.session.rollback()
+                        continue
+                    card, pin = batch[0]
+                    card = (
+                        cls._build_with_eager_relations(
+                            db.session.query(ScratchCard).filter(ScratchCard.id == card.id)
+                        ).first()
+                        or card
+                    )
+                    return card, pin
                 except IntegrityError as ie:
                     db.session.rollback()
+                    if cls._is_active_scope_conflict(ie):
+                        raise ValueError(
+                            "Cannot generate scratch card: an active scratch card already exists "
+                            "for this student in the specified academic session and term."
+                        ) from ie
                     if cls._is_fingerprint_collision(ie):
                         if attempt < cls.MAX_RETRIES - 1:
                             continue
@@ -691,7 +805,7 @@ class ScratchCardService:
         )
 
     # =========================================================================
-    # Bulk & Class-Roster Generation Workflows
+    # Explicit Bulk Generation Workflow
     # =========================================================================
 
     @classmethod
@@ -704,15 +818,9 @@ class ScratchCardService:
         academic_term_id: int,
     ) -> List[Tuple[ScratchCard, str]]:
         """
-        Generates and persists scratch cards in bulk for an explicit list of student IDs:
-        - Validates all IDs and batch constraints (rejects booleans, empty list, duplicates)
-        - Authorizes caller for the target school
-        - Validates school-session-term hierarchy
-        - Validates every student's existence, school membership, and active status
-        - Generates 12-digit PINs, storing plaintext pin with pin_hash=None and HMAC fingerprint
-        - Enforces an all-or-nothing transactional boundary: any failure rolls back all cards
-        - Handles PIN fingerprint collisions with bounded retries
-        - Returns list of (card, plaintext_pin) tuples only after successful commit
+        Generates reusable scratch cards in bulk for an explicit list of student IDs.
+        Resolves each student's own authoritative StudentTermPlacement and binds their individual
+        school_class_id cleanly within an all-or-nothing atomic transaction.
         """
         cls._validate_id(school_id, "school ID")
         cls._validate_id(academic_session_id, "academic session ID")
@@ -721,6 +829,11 @@ class ScratchCardService:
         if not isinstance(student_ids, list) or len(student_ids) == 0:
             raise ValueError("student_ids must be a non-empty list of positive integers.")
 
+        if len(student_ids) > cls.MAX_GENERATION_BATCH_SIZE:
+            raise ValueError(
+                f"Bulk generation batch size cannot exceed {cls.MAX_GENERATION_BATCH_SIZE} students."
+            )
+
         for s_id in student_ids:
             cls._validate_id(s_id, "student ID")
 
@@ -728,14 +841,15 @@ class ScratchCardService:
             raise ValueError("Duplicate student IDs are not allowed in a bulk generation request.")
 
         try:
-            # 1. Pre-lock caller authorization and target school discovery
-            pre_user, pre_school = cls._authorize_caller(calling_user, school_id)
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to generate scratch cards for this school.",
+            )
 
             sorted_student_ids = sorted(student_ids)
 
-            # 2. Generate PINs and persist cards atomically with bounded collision retries
             for attempt in range(cls.MAX_RETRIES):
-                # Canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) -> Actor UserRole (id ASC, FOR UPDATE)
                 user, school = cls._authorize_and_lock_school_context(
                     actor_id=pre_user.id,
                     target_school_id=pre_school.id,
@@ -744,14 +858,17 @@ class ScratchCardService:
                     deny_message="User does not have permission to generate scratch cards for this school.",
                 )
 
-                # Canonical academic hierarchy locks: AcademicSession (FOR SHARE) -> AcademicTerm (FOR SHARE)
                 session, term = cls._lock_and_validate_session_term(
                     school_id=school.id,
                     academic_session_id=academic_session_id,
                     academic_term_id=academic_term_id,
                 )
 
-                # Acquire / reacquire row-level locks on all students in deterministic ascending order
+                locked_classes = cls._lock_school_classes_for_session(
+                    school_id=school.id,
+                    session_id=session.id,
+                )
+
                 locked_students = (
                     db.session.query(Student)
                     .populate_existing()
@@ -771,12 +888,12 @@ class ScratchCardService:
                     if not s.is_active:
                         raise ValueError(f"Cannot generate scratch card for inactive student ID {s_id}.")
 
-                # Lock and validate active student enrollments for all students in the session
                 enrollment_map = cls._lock_and_validate_enrollments(
                     sorted_student_ids=sorted_student_ids,
                     session_id=session.id,
                 )
 
+                ordered_enrollment_ids: List[int] = []
                 for s_id in student_ids:
                     enr = enrollment_map.get(s_id)
                     if not enr:
@@ -789,6 +906,39 @@ class ScratchCardService:
                             f"Cannot generate scratch cards in bulk: student with ID {s_id} has an inactive "
                             f"enrollment (status: '{enr.status}') for academic session with ID {session.id}."
                         )
+                    ordered_enrollment_ids.append(enr.id)
+
+                placements_by_enr = cls._lock_term_placements(
+                    sorted_enrollment_ids=sorted(set(ordered_enrollment_ids)),
+                    term_id=term.id,
+                )
+
+                student_class_pairs: List[Tuple[int, int]] = []
+                for s_id in student_ids:
+                    enr = enrollment_map[s_id]
+                    term_pls = placements_by_enr.get(enr.id, [])
+                    current_pls = [pl for pl in term_pls if pl.is_current]
+                    if len(current_pls) == 0:
+                        raise ValueError(
+                            f"Cannot generate scratch cards in bulk: student with ID {s_id} has no "
+                            f"current class placement for academic term with ID {term.id}."
+                        )
+                    if len(current_pls) > 1:
+                        raise ValueError(
+                            f"Cannot generate scratch cards in bulk: student with ID {s_id} has multiple "
+                            f"conflicting current placements for academic term with ID {term.id}."
+                        )
+                    target_class = locked_classes.get(current_pls[0].school_class_id)
+                    if (
+                        not target_class
+                        or target_class.school_id != school.id
+                        or target_class.academic_session_id != session.id
+                    ):
+                        raise ValueError(
+                            f"Cannot generate scratch cards in bulk: student with ID {s_id} is placed in a class "
+                            f"that does not belong to the specified school and academic session."
+                        )
+                    student_class_pairs.append((s_id, target_class.id))
 
                 try:
                     batch_results = cls._persist_bulk_cards_locked(
@@ -796,7 +946,7 @@ class ScratchCardService:
                         school=school,
                         session=session,
                         term=term,
-                        student_ids=student_ids,
+                        student_class_pairs=student_class_pairs,
                         duplicate_error_prefix="Cannot generate scratch cards in bulk",
                     )
                     if batch_results is None:
@@ -805,6 +955,11 @@ class ScratchCardService:
                     return batch_results
                 except IntegrityError as ie:
                     db.session.rollback()
+                    if cls._is_active_scope_conflict(ie):
+                        raise ValueError(
+                            "Cannot generate scratch cards in bulk: at least one selected student "
+                            "already has an active scratch card for this academic session and term."
+                        ) from ie
                     if cls._is_fingerprint_collision(ie):
                         if attempt < cls.MAX_RETRIES - 1:
                             continue
@@ -821,6 +976,10 @@ class ScratchCardService:
             db.session.rollback()
             raise
 
+    # =========================================================================
+    # Class-Roster Generation Workflow
+    # =========================================================================
+
     @classmethod
     def generate_scratch_cards_for_class_roster(
         cls,
@@ -833,14 +992,8 @@ class ScratchCardService:
         arm: Optional[str] = None,
     ) -> List[Tuple[ScratchCard, str]]:
         """
-        Generates scratch cards for all eligible students placed in a specified class roster:
-        - Resolves calling user and authorizes target school BEFORE querying class or roster data
-        - Validates AcademicSession, AcademicTerm, and target SchoolClass under compatible locks
-          in canonical order: School -> Actor User -> Actor UserRole -> AcademicSession ->
-          AcademicTerm -> SchoolClass -> Student (id ASC) -> StudentEnrollment (id ASC) ->
-          StudentTermPlacement (id ASC)
-        - Revalidates current enrollment and current placement after locking students
-        - Persists cards only for the revalidated roster with all-or-nothing atomicity
+        Generates reusable scratch cards for all eligible students placed in a specified class roster,
+        persisting the selected school_class_id on every card atomically.
         """
         cls._validate_id(school_id, "school ID")
         cls._validate_id(academic_session_id, "academic session ID")
@@ -863,11 +1016,13 @@ class ScratchCardService:
             )
 
         try:
-            # 1. Pre-lock caller authorization and target school discovery
-            pre_user, pre_school = cls._authorize_caller(calling_user, school_id)
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to generate scratch cards for this school.",
+            )
 
             for attempt in range(cls.MAX_RETRIES):
-                # 2. Canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) -> Actor UserRole (id ASC, FOR UPDATE)
                 user, school = cls._authorize_and_lock_school_context(
                     actor_id=pre_user.id,
                     target_school_id=pre_school.id,
@@ -876,14 +1031,12 @@ class ScratchCardService:
                     deny_message="User does not have permission to generate scratch cards for this school.",
                 )
 
-                # 3. Canonical academic hierarchy locks: AcademicSession (FOR SHARE) -> AcademicTerm (FOR SHARE)
                 session, term = cls._lock_and_validate_session_term(
                     school_id=school.id,
                     academic_session_id=academic_session_id,
                     academic_term_id=academic_term_id,
                 )
 
-                # 4. Resolve and lock SchoolClass (FOR SHARE, populate_existing=True) BEFORE locking students
                 target_class: Optional[SchoolClass] = None
                 if school_class_id is not None:
                     target_class = (
@@ -896,38 +1049,29 @@ class ScratchCardService:
                     if not target_class:
                         raise ValueError(f"School class with ID {school_class_id} not found.")
                 else:
-                    matched_class_id = (
-                        db.session.query(SchoolClass.id)
+                    matched_classes = (
+                        db.session.query(SchoolClass)
+                        .populate_existing()
                         .filter(
                             SchoolClass.school_id == school.id,
                             SchoolClass.academic_session_id == session.id,
                             func.lower(SchoolClass.level) == clean_level,
                             func.lower(SchoolClass.arm) == clean_arm,
                         )
-                        .scalar()
-                    )
-                    if not matched_class_id:
-                        raise ValueError(
-                            f"School class '{level.strip()} {arm.strip()}' not found for the specified academic session."
-                        )
-                    target_class = (
-                        db.session.query(SchoolClass)
-                        .populate_existing()
-                        .filter(SchoolClass.id == matched_class_id)
+                        .order_by(SchoolClass.id.asc())
                         .with_for_update(read=True)
-                        .first()
+                        .all()
                     )
-                    if not target_class:
+                    if not matched_classes:
                         raise ValueError(
                             f"School class '{level.strip()} {arm.strip()}' not found for the specified academic session."
                         )
-                    if (
-                        (target_class.level or "").strip().lower() != clean_level
-                        or (target_class.arm or "").strip().lower() != clean_arm
-                    ):
+                    if len(matched_classes) > 1:
                         raise ValueError(
-                            f"School class '{level.strip()} {arm.strip()}' not found for the specified academic session."
+                            f"Multiple school classes match '{level.strip()} {arm.strip()}' for the specified "
+                            f"academic session; specify school_class_id explicitly."
                         )
+                    target_class = matched_classes[0]
 
                 if target_class.school_id != school.id:
                     raise ValueError("School class does not belong to the specified school.")
@@ -936,7 +1080,6 @@ class ScratchCardService:
                         "School class does not belong to the specified academic session."
                     )
 
-                # 5. Candidate roster query using StudentTermPlacement & StudentEnrollment
                 roster_rows = (
                     db.session.query(Student.id)
                     .join(StudentEnrollment, StudentEnrollment.student_id == Student.id)
@@ -975,8 +1118,6 @@ class ScratchCardService:
 
                 sorted_candidate_ids = sorted(candidate_ids)
 
-                # 6. Acquire Student (id ASC, FOR UPDATE) -> StudentEnrollment (id ASC, FOR SHARE) ->
-                #    StudentTermPlacement (id ASC, FOR SHARE) and revalidate against locked DB state
                 locked_students = (
                     db.session.query(Student)
                     .populate_existing()
@@ -992,21 +1133,10 @@ class ScratchCardService:
                     session_id=session.id,
                 )
                 locked_enrollment_ids = sorted(e.id for e in enrollment_map.values())
-                placements_by_enrollment_id: Dict[int, List[StudentTermPlacement]] = {}
-                if locked_enrollment_ids:
-                    locked_placements = (
-                        db.session.query(StudentTermPlacement)
-                        .populate_existing()
-                        .filter(
-                            StudentTermPlacement.student_enrollment_id.in_(locked_enrollment_ids),
-                            StudentTermPlacement.academic_term_id == term.id,
-                        )
-                        .order_by(StudentTermPlacement.id.asc())
-                        .with_for_update(read=True)
-                        .all()
-                    )
-                    for pl in locked_placements:
-                        placements_by_enrollment_id.setdefault(pl.student_enrollment_id, []).append(pl)
+                placements_by_enrollment_id = cls._lock_term_placements(
+                    sorted_enrollment_ids=locked_enrollment_ids,
+                    term_id=term.id,
+                )
 
                 revalidated_students: List[Student] = []
                 for sid in candidate_ids:
@@ -1029,11 +1159,16 @@ class ScratchCardService:
                         s.id,
                     )
                 )
-                revalidated_student_ids = [s.id for s in revalidated_students]
+                revalidated_pairs = [(s.id, target_class.id) for s in revalidated_students]
 
-                if not revalidated_student_ids:
+                if not revalidated_pairs:
                     raise ValueError(
                         "No eligible students found in the specified class roster for this academic term."
+                    )
+
+                if len(revalidated_pairs) > cls.MAX_GENERATION_BATCH_SIZE:
+                    raise ValueError(
+                        f"Class-roster generation batch size cannot exceed {cls.MAX_GENERATION_BATCH_SIZE} students."
                     )
 
                 try:
@@ -1042,7 +1177,7 @@ class ScratchCardService:
                         school=school,
                         session=session,
                         term=term,
-                        student_ids=revalidated_student_ids,
+                        student_class_pairs=revalidated_pairs,
                         duplicate_error_prefix="Cannot generate scratch cards for class roster",
                     )
                     if batch_results is None:
@@ -1051,6 +1186,11 @@ class ScratchCardService:
                     return batch_results
                 except IntegrityError as ie:
                     db.session.rollback()
+                    if cls._is_active_scope_conflict(ie):
+                        raise ValueError(
+                            "Cannot generate scratch cards for class roster: at least one student "
+                            "already has an active scratch card for this academic session and term."
+                        ) from ie
                     if cls._is_fingerprint_collision(ie):
                         if attempt < cls.MAX_RETRIES - 1:
                             continue
@@ -1068,6 +1208,257 @@ class ScratchCardService:
             raise
 
     # =========================================================================
+    # Whole-School Generation Workflow
+    # =========================================================================
+
+    @classmethod
+    def generate_scratch_cards_for_school(
+        cls,
+        calling_user: Union[User, int],
+        school_id: int,
+        academic_session_id: int,
+        academic_term_id: int,
+    ) -> Dict[str, Any]:
+        """
+        Generates reusable scratch cards for all eligible students across an entire school
+        in the selected (academic_session_id, academic_term_id):
+        - Restricted exclusively to owning platform SUPER_ADMIN.
+        - Locks canonical hierarchy: School -> Actor -> UserRole -> AcademicSession ->
+          AcademicTerm -> SchoolClass (all in session, id ASC) -> Student (all in school, id ASC) ->
+          StudentEnrollment (id ASC) -> StudentTermPlacement (id ASC).
+        - Resolves each eligible student's own authoritative class placement for the term.
+        - Skips students who already hold an ACTIVE card for the EXACT selected
+          (school_id, student_id, academic_session_id, academic_term_id) and reports them.
+          Cards from other terms or other sessions do NOT block generation.
+        - Reports ineligible students (inactive, unenrolled, or missing/invalid placement).
+        - Never exposes existing plaintext PINs in skipped items.
+        - Returns informative summary even when generated_count == 0.
+        """
+        cls._validate_id(school_id, "school ID")
+        cls._validate_id(academic_session_id, "academic session ID")
+        cls._validate_id(academic_term_id, "academic term ID")
+
+        try:
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to generate scratch cards for this school.",
+            )
+
+            for attempt in range(cls.MAX_RETRIES):
+                user, school = cls._authorize_and_lock_school_context(
+                    actor_id=pre_user.id,
+                    target_school_id=pre_school.id,
+                    explicit_school_id=school_id,
+                    require_explicit_school_match=True,
+                    deny_message="User does not have permission to generate scratch cards for this school.",
+                )
+
+                session, term = cls._lock_and_validate_session_term(
+                    school_id=school.id,
+                    academic_session_id=academic_session_id,
+                    academic_term_id=academic_term_id,
+                )
+
+                locked_classes = cls._lock_school_classes_for_session(
+                    school_id=school.id,
+                    session_id=session.id,
+                )
+
+                # Lock all school students in deterministic Student.id order to avoid deadlocks
+                locked_students = (
+                    db.session.query(Student)
+                    .populate_existing()
+                    .filter(Student.school_id == school.id)
+                    .order_by(Student.id.asc())
+                    .with_for_update()
+                    .all()
+                )
+                # Deterministic display order: surname, first_name, id
+                ordered_students = sorted(
+                    locked_students,
+                    key=lambda s: (
+                        (s.surname or "").strip().lower(),
+                        (s.first_name or "").strip().lower(),
+                        s.id,
+                    ),
+                )
+
+                # Only active students can be enrolled/placed; inactive rows remain Student-locked above
+                active_student_ids = [s.id for s in locked_students if s.is_active]
+                enrollment_map = cls._lock_and_validate_enrollments(
+                    sorted_student_ids=active_student_ids,
+                    session_id=session.id,
+                )
+                locked_enrollment_ids = sorted(e.id for e in enrollment_map.values())
+                placements_by_enr = cls._lock_term_placements(
+                    sorted_enrollment_ids=locked_enrollment_ids,
+                    term_id=term.id,
+                )
+
+                eligible_students: List[Tuple[Student, int]] = []
+                skipped_ineligible: List[Dict[str, Any]] = []
+
+                for st in ordered_students:
+                    if not st.is_active:
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": "Student account is inactive.",
+                        })
+                        continue
+
+                    enr = enrollment_map.get(st.id)
+                    if not enr:
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": f"Student is not enrolled in academic session '{session.name}'.",
+                        })
+                        continue
+
+                    if enr.status != "active":
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": f"Student enrollment status is '{enr.status}' (expected 'active').",
+                        })
+                        continue
+
+                    term_pls = placements_by_enr.get(enr.id, [])
+                    current_pls = [pl for pl in term_pls if pl.is_current]
+                    if len(current_pls) == 0:
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": f"Student has no current class placement for academic term '{term.name}'.",
+                        })
+                        continue
+
+                    if len(current_pls) > 1:
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": "Student has multiple conflicting current class placements for this term.",
+                        })
+                        continue
+
+                    placement_class = locked_classes.get(current_pls[0].school_class_id)
+                    if (
+                        not placement_class
+                        or placement_class.school_id != school.id
+                        or placement_class.academic_session_id != session.id
+                    ):
+                        skipped_ineligible.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "reason": "Student placement class does not belong to the target school and session.",
+                        })
+                        continue
+
+                    eligible_students.append((st, placement_class.id))
+
+                eligible_student_ids = sorted(st.id for st, _ in eligible_students)
+                existing_active_map: Dict[int, int] = {}
+                if eligible_student_ids:
+                    existing_rows = (
+                        db.session.query(ScratchCard.student_id, ScratchCard.id)
+                        .filter(
+                            ScratchCard.school_id == school.id,
+                            ScratchCard.student_id.in_(eligible_student_ids),
+                            ScratchCard.academic_session_id == session.id,
+                            ScratchCard.academic_term_id == term.id,
+                            ScratchCard.status == ScratchCard.STATUS_ACTIVE,
+                        )
+                        .all()
+                    )
+                    existing_active_map = {s_id: c_id for s_id, c_id in existing_rows}
+
+                to_generate: List[Tuple[int, int]] = []
+                skipped_existing: List[Dict[str, Any]] = []
+
+                for st, class_id in eligible_students:
+                    if st.id in existing_active_map:
+                        skipped_existing.append({
+                            "student_id": st.id,
+                            "registration_number": st.registration_number,
+                            "existing_card_id": existing_active_map[st.id],
+                            "reason": (
+                                "Student already has an ACTIVE scratch card for the selected "
+                                "academic session and term."
+                            ),
+                        })
+                    else:
+                        to_generate.append((st.id, class_id))
+
+                if len(to_generate) > cls.MAX_GENERATION_BATCH_SIZE:
+                    raise ValueError(
+                        f"Whole-school generation cannot exceed {cls.MAX_GENERATION_BATCH_SIZE} cards "
+                        f"in a single request (requested {len(to_generate)}). Generate by class roster instead."
+                    )
+
+                if not to_generate:
+                    db.session.commit()
+                    return {
+                        "school_id": school.id,
+                        "academic_session_id": session.id,
+                        "academic_term_id": term.id,
+                        "generated_count": 0,
+                        "skipped_existing_count": len(skipped_existing),
+                        "skipped_existing": skipped_existing,
+                        "skipped_ineligible_count": len(skipped_ineligible),
+                        "skipped_ineligible": skipped_ineligible,
+                        "items": [],
+                    }
+
+                try:
+                    batch_results = cls._persist_bulk_cards_locked(
+                        user=user,
+                        school=school,
+                        session=session,
+                        term=term,
+                        student_class_pairs=to_generate,
+                        duplicate_error_prefix=None,
+                    )
+                    if batch_results is None:
+                        db.session.rollback()
+                        continue
+
+                    return {
+                        "school_id": school.id,
+                        "academic_session_id": session.id,
+                        "academic_term_id": term.id,
+                        "generated_count": len(batch_results),
+                        "skipped_existing_count": len(skipped_existing),
+                        "skipped_existing": skipped_existing,
+                        "skipped_ineligible_count": len(skipped_ineligible),
+                        "skipped_ineligible": skipped_ineligible,
+                        "items": batch_results,
+                    }
+                except IntegrityError as ie:
+                    db.session.rollback()
+                    if cls._is_active_scope_conflict(ie):
+                        raise ValueError(
+                            "Concurrent scratch card generation created a duplicate active card "
+                            "for one or more students; retry the operation."
+                        ) from ie
+                    if cls._is_fingerprint_collision(ie):
+                        if attempt < cls.MAX_RETRIES - 1:
+                            continue
+                        raise RuntimeError(
+                            "Failed to generate unique scratch card PINs for whole-school request due to collision."
+                        ) from ie
+                    raise
+
+            db.session.rollback()
+            raise RuntimeError(
+                "Failed to generate unique scratch card PINs for whole-school request after multiple attempts."
+            )
+        except Exception:
+            db.session.rollback()
+            raise
+
+    # =========================================================================
     # Safe Listing & Detail Retrieval
     # =========================================================================
 
@@ -1078,18 +1469,16 @@ class ScratchCardService:
         card_id: int,
     ) -> ScratchCard:
         """
-        Retrieves a single ScratchCard by ID:
-        - Validates card_id
-        - Loads card or raises ValueError if not found
-        - Enforces target school authorization for calling user
-        - Returns the ScratchCard model instance
+        Retrieves a single ScratchCard by ID exclusively for the owning platform SUPER_ADMIN.
         """
         cls._validate_id(card_id, "card ID")
 
         try:
             pre_user = TargetSchoolResolver.resolve_calling_user(calling_user)
             if not AuthorizationService.is_super_admin(pre_user):
-                cls._authorize_caller(pre_user, None)
+                raise PermissionError(
+                    "Only owning platform SUPER_ADMIN accounts can access or manage scratch cards."
+                )
 
             pre_card = db.session.get(ScratchCard, card_id)
             if not pre_card:
@@ -1103,16 +1492,18 @@ class ScratchCardService:
             )
 
             card = (
-                db.session.query(ScratchCard)
-                .populate_existing()
-                .options(joinedload(ScratchCard.created_by_user))
+                cls._build_with_eager_relations(
+                    db.session.query(ScratchCard).populate_existing()
+                )
                 .filter(ScratchCard.id == card_id)
                 .first()
             )
             if not card:
                 raise ValueError(f"Scratch card with ID {card_id} not found.")
             if card.school_id != locked_school.id:
-                raise PermissionError("User does not have permission to access resources from another school.")
+                raise PermissionError(
+                    "User does not have permission to access resources from another school."
+                )
 
             return card
         except Exception:
@@ -1125,6 +1516,7 @@ class ScratchCardService:
         calling_user: Union[User, int],
         school_id: Optional[int] = None,
         student_id: Optional[int] = None,
+        school_class_id: Optional[int] = None,
         academic_session_id: Optional[int] = None,
         academic_term_id: Optional[int] = None,
         status: Optional[str] = None,
@@ -1132,18 +1524,16 @@ class ScratchCardService:
         per_page: Optional[int] = None,
     ) -> List[ScratchCard]:
         """
-        Lists ScratchCard records with optional filters and safe bounded pagination:
-        - Authorizes caller for the target school under School -> Actor User -> Actor UserRole locks
-        - Applies school scoping to all queries
-        - Validates filter parameters
-        - Deterministically orders by created_at desc, id desc
-        - Returns list of ScratchCard model instances
+        Lists ScratchCard records with optional filters (including original school_class_id)
+        and bounded pagination exclusively for the owning platform SUPER_ADMIN.
         """
         if school_id is not None:
             cls._validate_id(school_id, "school ID")
 
         if student_id is not None:
             cls._validate_id(student_id, "student ID")
+        if school_class_id is not None:
+            cls._validate_id(school_class_id, "school class ID")
         if academic_session_id is not None:
             cls._validate_id(academic_session_id, "academic session ID")
         if academic_term_id is not None:
@@ -1174,25 +1564,29 @@ class ScratchCardService:
                 per_page = 50
 
         try:
-            pre_user, pre_school = cls._authorize_caller(calling_user, school_id)
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to access scratch cards for this school.",
+            )
             _, school = cls._authorize_and_lock_school_context(
                 actor_id=pre_user.id,
                 target_school_id=pre_school.id,
                 explicit_school_id=school_id,
                 require_explicit_school_match=True,
-                deny_message="User does not have permission to generate scratch cards for this school.",
+                deny_message="User does not have permission to access scratch cards for this school.",
                 exclusive_actor_lock=False,
             )
 
-            query = (
-                db.session.query(ScratchCard)
-                .populate_existing()
-                .options(joinedload(ScratchCard.created_by_user))
-                .filter(ScratchCard.school_id == school.id)
-            )
+            query = cls._build_with_eager_relations(
+                db.session.query(ScratchCard).populate_existing()
+            ).filter(ScratchCard.school_id == school.id)
 
             if student_id is not None:
                 query = query.filter(ScratchCard.student_id == student_id)
+
+            if school_class_id is not None:
+                query = query.filter(ScratchCard.school_class_id == school_class_id)
 
             if academic_session_id is not None:
                 query = query.filter(ScratchCard.academic_session_id == academic_session_id)
@@ -1224,15 +1618,19 @@ class ScratchCardService:
         card_id: int,
     ) -> Tuple[ScratchCard, str]:
         """
-        Replaces an existing Scratch Card:
-        - Locks the previous card row with FOR UPDATE
-        - Authorizes caller for the card's school
-        - Preserves previous card as a historical record:
-          - If ACTIVE, revokes it with a valid timestamp
-          - If USED or REVOKED, preserves its existing status and timestamps
-        - Generates a new independent ACTIVE card with a fresh plaintext PIN, pin_hash=None, and unique HMAC fingerprint
-        - Ensures atomic replacement: rolls back on failure
-        - Returns (new_card, plaintext_pin) tuple
+        Replaces an existing Scratch Card exclusively for the owning platform SUPER_ADMIN:
+        - Performs a non-locking lookup first only to discover immutable resource identifiers
+          and perform pre-lock authorization.
+        - Acquires locks in canonical hierarchy order:
+          School -> Actor User -> UserRole -> AcademicSession -> AcademicTerm ->
+          SchoolClass -> Student -> StudentEnrollment -> StudentTermPlacement -> ScratchCard.
+        - Revalidates card ownership, scope, and status under lock.
+        - Preserves old_card's immutable scope (PIN, fingerprint, and original school_class_id).
+        - If old_card is ACTIVE, revokes and flushes it BEFORE inserting replacement to satisfy
+          the active-card partial unique index.
+        - Resolves the replacement card's school_class_id from the student's authoritative
+          current placement in the target session & term.
+        - Rejects replacement if another ACTIVE card already exists for (school, student, session, term).
         """
         cls._validate_id(card_id, "card ID")
 
@@ -1242,17 +1640,88 @@ class ScratchCardService:
                 raise ValueError(f"Scratch card with ID {card_id} not found.")
 
             pre_user, pre_school = cls._authorize_resource_access(calling_user, pre_card.school_id)
+            pre_student_id = pre_card.student_id
+            pre_session_id = pre_card.academic_session_id
+            pre_term_id = pre_card.academic_term_id
 
             for attempt in range(cls.MAX_RETRIES):
-                # 0. Canonical root & actor locks: School (FOR SHARE) -> Actor User (FOR UPDATE) -> Actor UserRole (id ASC, FOR UPDATE)
                 user, school = cls._authorize_and_lock_school_context(
                     actor_id=pre_user.id,
                     target_school_id=pre_school.id,
                     deny_message="User does not have permission to access scratch cards for this school.",
                 )
 
-                # 1. Acquire / re-acquire lock on the target card BEFORE Session/Term/Student
-                #    to remain compatible with PublicResultService ScratchCard-first ordering
+                session, term = cls._lock_and_validate_session_term(
+                    school_id=school.id,
+                    academic_session_id=pre_session_id,
+                    academic_term_id=pre_term_id,
+                )
+
+                locked_classes = cls._lock_school_classes_for_session(
+                    school_id=school.id,
+                    session_id=session.id,
+                )
+
+                student = (
+                    db.session.query(Student)
+                    .populate_existing()
+                    .filter(Student.id == pre_student_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not student:
+                    raise ValueError(f"Student with ID {pre_student_id} not found.")
+                if student.school_id != school.id:
+                    raise ValueError("Student does not belong to the specified school.")
+                if not student.is_active:
+                    raise ValueError(
+                        f"Cannot replace scratch card for inactive student ID {pre_student_id}."
+                    )
+
+                enrollment_map = cls._lock_and_validate_enrollments(
+                    sorted_student_ids=[student.id],
+                    session_id=session.id,
+                )
+                enrollment = enrollment_map.get(student.id)
+                if not enrollment:
+                    raise ValueError(
+                        f"Cannot replace scratch card: student with ID {student.id} is not "
+                        f"enrolled in academic session with ID {session.id}."
+                    )
+                if enrollment.status != "active":
+                    raise ValueError(
+                        f"Cannot replace scratch card: student with ID {student.id} has an inactive "
+                        f"enrollment (status: '{enrollment.status}') for academic session with ID {session.id}."
+                    )
+
+                placements_by_enr = cls._lock_term_placements(
+                    sorted_enrollment_ids=[enrollment.id],
+                    term_id=term.id,
+                )
+                term_pls = placements_by_enr.get(enrollment.id, [])
+                current_pls = [pl for pl in term_pls if pl.is_current]
+                if len(current_pls) == 0:
+                    raise ValueError(
+                        f"Cannot replace scratch card: student with ID {student.id} has no "
+                        f"current class placement for academic term with ID {term.id}."
+                    )
+                if len(current_pls) > 1:
+                    raise ValueError(
+                        f"Cannot replace scratch card: student with ID {student.id} has multiple "
+                        f"conflicting current placements for academic term with ID {term.id}."
+                    )
+
+                replacement_class = locked_classes.get(current_pls[0].school_class_id)
+                if (
+                    not replacement_class
+                    or replacement_class.school_id != school.id
+                    or replacement_class.academic_session_id != session.id
+                ):
+                    raise ValueError(
+                        f"Cannot replace scratch card: student with ID {student.id} placement class "
+                        f"does not belong to the specified school and academic session."
+                    )
+
                 old_card = (
                     db.session.query(ScratchCard)
                     .populate_existing()
@@ -1263,53 +1732,42 @@ class ScratchCardService:
                 if not old_card:
                     raise ValueError(f"Scratch card with ID {card_id} not found.")
                 if old_card.school_id != school.id:
-                    raise PermissionError("User does not have permission to access resources from another school.")
+                    raise PermissionError(
+                        "User does not have permission to access resources from another school."
+                    )
+                if (
+                    old_card.student_id != student.id
+                    or old_card.academic_session_id != session.id
+                    or old_card.academic_term_id != term.id
+                ):
+                    raise ValueError(
+                        "Scratch card context changed concurrently; retry the operation."
+                    )
+                if old_card.status not in (ScratchCard.STATUS_ACTIVE, ScratchCard.STATUS_REVOKED):
+                    raise ValueError(
+                        f"Cannot replace scratch card: unexpected card status '{old_card.status}'."
+                    )
+
+                old_card_class = locked_classes.get(old_card.school_class_id)
+                if not old_card_class:
+                    raise ValueError(
+                        f"Cannot replace scratch card: original school class with ID {old_card.school_class_id} "
+                        f"was not found for the card's school and academic session."
+                    )
+                if (
+                    old_card_class.school_id != old_card.school_id
+                    or old_card_class.academic_session_id != old_card.academic_session_id
+                ):
+                    raise ValueError(
+                        "Cannot replace scratch card: original scratch card class association is inconsistent "
+                        "with the card's school or academic session."
+                    )
 
                 target_school_id = school.id
-                target_student_id = old_card.student_id
-                target_session_id = old_card.academic_session_id
-                target_term_id = old_card.academic_term_id
+                target_student_id = student.id
+                target_session_id = session.id
+                target_term_id = term.id
 
-                # 2. Acquire / reacquire canonical AcademicSession (FOR SHARE) -> AcademicTerm (FOR SHARE) locks
-                session, term = cls._lock_and_validate_session_term(
-                    school_id=target_school_id,
-                    academic_session_id=target_session_id,
-                    academic_term_id=target_term_id,
-                )
-
-                # 3. Acquire / re-acquire lock on the target student row
-                student = (
-                    db.session.query(Student)
-                    .populate_existing()
-                    .filter(Student.id == target_student_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not student:
-                    raise ValueError(f"Student with ID {target_student_id} not found.")
-                if student.school_id != target_school_id:
-                    raise ValueError("Student does not belong to the specified school.")
-                if not student.is_active:
-                    raise ValueError(f"Cannot replace scratch card for inactive student ID {target_student_id}.")
-
-                # 4. Lock and validate active student enrollment for the specified academic session
-                enrollment_map = cls._lock_and_validate_enrollments(
-                    sorted_student_ids=[student.id],
-                    session_id=session.id,
-                )
-                enrollment = enrollment_map.get(student.id)
-                if not enrollment:
-                    raise ValueError(
-                        f"Cannot replace scratch card: student with ID {target_student_id} is not "
-                        f"enrolled in academic session with ID {session.id}."
-                    )
-                if enrollment.status != "active":
-                    raise ValueError(
-                        f"Cannot replace scratch card: student with ID {target_student_id} has an inactive "
-                        f"enrollment (status: '{enrollment.status}') for academic session with ID {session.id}."
-                    )
-
-                # 5. Check whether another active card already exists for this student/session/term (excluding old_card)
                 other_active = (
                     db.session.query(ScratchCard)
                     .filter(
@@ -1328,39 +1786,32 @@ class ScratchCardService:
                         f"already exists for this student in the same academic session and term."
                     )
 
-                # Pre-check database for fingerprint collision without prematurely releasing row lock
-                pin_found = False
-                candidate_pin = None
-                candidate_fp = None
-                for _ in range(cls.MAX_RETRIES):
-                    candidate_pin = cls.generate_pin()
-                    candidate_fp = cls.generate_pin_fingerprint(candidate_pin)
-                    if ScratchCard.query.filter_by(pin_fingerprint=candidate_fp).first() is None:
-                        pin_found = True
-                        break
-
-                if not pin_found:
+                pin_pairs = cls._generate_unique_pin_pairs_batched(1)
+                if pin_pairs is None:
                     db.session.rollback()
                     continue
+                candidate_pin, candidate_fp = pin_pairs[0]
 
                 now = datetime.now(timezone.utc)
 
-                # If ACTIVE, revoke; if USED or REVOKED, leave intact
                 if old_card.status == ScratchCard.STATUS_ACTIVE:
                     old_card.revoke(revoked_at=now)
+                    db.session.flush()
 
                 new_card = ScratchCard(
                     school_id=target_school_id,
                     student_id=target_student_id,
+                    school_class_id=replacement_class.id,
                     academic_session_id=target_session_id,
                     academic_term_id=target_term_id,
                     pin=candidate_pin,
-                    pin_hash=None,
                     pin_fingerprint=candidate_fp,
                     status=ScratchCard.STATUS_ACTIVE,
                     created_by=user.id,
                     created_at=now,
-                    used_at=None,
+                    usage_count=0,
+                    first_used_at=None,
+                    last_used_at=None,
                     revoked_at=None,
                 )
 
@@ -1370,6 +1821,11 @@ class ScratchCardService:
                     return new_card, candidate_pin
                 except IntegrityError as ie:
                     db.session.rollback()
+                    if cls._is_active_scope_conflict(ie):
+                        raise ValueError(
+                            "Cannot replace scratch card: another active scratch card already exists "
+                            "for this student in the same academic session and term."
+                        ) from ie
                     if cls._is_fingerprint_collision(ie):
                         if attempt < cls.MAX_RETRIES - 1:
                             continue
@@ -1393,12 +1849,11 @@ class ScratchCardService:
         card_id: int,
     ) -> ScratchCard:
         """
-        Revokes an ACTIVE scratch card:
-        - Acquires School -> Actor User -> Actor UserRole -> ScratchCard locks
-        - Revalidates caller permission and card ownership against locked state
-        - Verifies card is ACTIVE (rejects USED or already REVOKED cards)
-        - Transitions status to REVOKED and sets revoked_at timestamp
-        - Commits atomically and returns the revoked ScratchCard
+        Revokes an ACTIVE scratch card exclusively for the owning platform SUPER_ADMIN.
+        Participates in the canonical Student-level serialization lock hierarchy:
+        School -> Actor User -> UserRole -> AcademicSession -> AcademicTerm ->
+        SchoolClass -> Student -> StudentEnrollment -> StudentTermPlacement -> ScratchCard.
+        Works regardless of usage_count; preserves usage timestamps while setting revoked_at.
         """
         cls._validate_id(card_id, "card ID")
 
@@ -1408,12 +1863,61 @@ class ScratchCardService:
                 raise ValueError(f"Scratch card with ID {card_id} not found.")
 
             pre_user, pre_school = cls._authorize_resource_access(calling_user, pre_card.school_id)
+            pre_student_id = pre_card.student_id
+            pre_session_id = pre_card.academic_session_id
+            pre_term_id = pre_card.academic_term_id
+            pre_class_id = pre_card.school_class_id
 
-            # Canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) -> Actor UserRole (id ASC, FOR UPDATE)
             _, school = cls._authorize_and_lock_school_context(
                 actor_id=pre_user.id,
                 target_school_id=pre_school.id,
                 deny_message="User does not have permission to access scratch cards for this school.",
+            )
+
+            session, term = cls._lock_and_validate_session_term(
+                school_id=school.id,
+                academic_session_id=pre_session_id,
+                academic_term_id=pre_term_id,
+            )
+
+            card_class = (
+                db.session.query(SchoolClass)
+                .populate_existing()
+                .filter(SchoolClass.id == pre_class_id)
+                .with_for_update(read=True)
+                .first()
+            )
+            if (
+                not card_class
+                or card_class.school_id != school.id
+                or card_class.academic_session_id != session.id
+            ):
+                raise ValueError(
+                    "Scratch card class association does not match the school and academic session."
+                )
+
+            student = (
+                db.session.query(Student)
+                .populate_existing()
+                .filter(Student.id == pre_student_id)
+                .with_for_update()
+                .first()
+            )
+            if not student:
+                raise ValueError(f"Student with ID {pre_student_id} not found.")
+            if student.school_id != school.id:
+                raise ValueError("Student does not belong to the specified school.")
+
+            # Participate consistently in Enrollment -> Placement locking without blocking
+            # revocation when a student is inactive or no longer actively enrolled/placed.
+            enrollment_map = cls._lock_and_validate_enrollments(
+                sorted_student_ids=[student.id],
+                session_id=session.id,
+            )
+            sorted_enr_ids = sorted(e.id for e in enrollment_map.values())
+            cls._lock_term_placements(
+                sorted_enrollment_ids=sorted_enr_ids,
+                term_id=term.id,
             )
 
             card = (
@@ -1426,7 +1930,18 @@ class ScratchCardService:
             if not card:
                 raise ValueError(f"Scratch card with ID {card_id} not found.")
             if card.school_id != school.id:
-                raise PermissionError("User does not have permission to access resources from another school.")
+                raise PermissionError(
+                    "User does not have permission to access resources from another school."
+                )
+            if (
+                card.student_id != student.id
+                or card.academic_session_id != session.id
+                or card.academic_term_id != term.id
+                or card.school_class_id != card_class.id
+            ):
+                raise ValueError(
+                    "Scratch card context changed concurrently; retry the operation."
+                )
 
             if card.status != ScratchCard.STATUS_ACTIVE:
                 raise ValueError(
@@ -1437,7 +1952,12 @@ class ScratchCardService:
             card.revoke(revoked_at=now)
 
             db.session.commit()
-            return card
+            return (
+                cls._build_with_eager_relations(
+                    db.session.query(ScratchCard).filter(ScratchCard.id == card.id)
+                ).first()
+                or card
+            )
         except Exception:
             db.session.rollback()
             raise
@@ -1449,14 +1969,9 @@ class ScratchCardService:
     @classmethod
     def serialize_card_metadata(cls, card: ScratchCard) -> Dict[str, Any]:
         """
-        Serializes a ScratchCard model instance into a safe dictionary suitable
-        for administrative responses.
-
-        Strictly excludes:
-        - Plaintext PINs
-        - pin_hash
-        - pin_fingerprint
-        - HMAC secrets
+        Serializes a ScratchCard model instance into a safe metadata dictionary for
+        administrative responses, using stored school_class_id and usage statistics.
+        Strictly excludes plaintext PINs, pin_fingerprint, and secrets.
         """
         if card is None or not isinstance(card, ScratchCard):
             raise ValueError("Valid ScratchCard instance is required for serialization.")
@@ -1465,20 +1980,55 @@ class ScratchCardService:
         creator_name = (
             creator.full_name
             if (creator and getattr(creator, "full_name", None))
-            else "School Administration"
+            else "Platform Administration"
         )
+
+        student = getattr(card, "student", None)
+        student_surname = student.surname if student and getattr(student, "surname", None) else ""
+        student_first_name = student.first_name if student and getattr(student, "first_name", None) else ""
+        student_name = f"{student_surname} {student_first_name}".strip() if (student_surname or student_first_name) else ""
+        registration_number = (
+            student.registration_number
+            if student and getattr(student, "registration_number", None)
+            else ""
+        )
+
+        school = getattr(card, "school", None)
+        school_name = school.name if school and getattr(school, "name", None) else ""
+
+        school_class = getattr(card, "school_class", None)
+        class_level = school_class.level if school_class and getattr(school_class, "level", None) else ""
+        class_arm = school_class.arm if school_class and getattr(school_class, "arm", None) else ""
+        class_name = f"{class_level} {class_arm}".strip() if (class_level or class_arm) else ""
+
+        session = getattr(card, "academic_session", None)
+        session_name = session.name if session and getattr(session, "name", None) else ""
+
+        term = getattr(card, "academic_term", None)
+        term_name = term.name if term and getattr(term, "name", None) else ""
 
         return {
             "id": card.id,
             "school_id": card.school_id,
+            "school_name": school_name,
             "student_id": card.student_id,
+            "student_name": student_name,
+            "registration_number": registration_number,
+            "school_class_id": card.school_class_id,
+            "class_name": class_name,
+            "class_level": class_level,
+            "class_arm": class_arm,
             "academic_session_id": card.academic_session_id,
+            "session_name": session_name,
             "academic_term_id": card.academic_term_id,
+            "term_name": term_name,
             "status": card.status,
             "created_by": card.created_by,
             "created_by_name": creator_name,
             "created_at": card.created_at.isoformat() if card.created_at else None,
-            "used_at": card.used_at.isoformat() if card.used_at else None,
+            "usage_count": card.usage_count if card.usage_count is not None else 0,
+            "first_used_at": card.first_used_at.isoformat() if card.first_used_at else None,
+            "last_used_at": card.last_used_at.isoformat() if card.last_used_at else None,
             "revoked_at": card.revoked_at.isoformat() if card.revoked_at else None,
         }
 
@@ -1494,22 +2044,17 @@ class ScratchCardService:
     @classmethod
     def serialize_card_for_printing(cls, card: ScratchCard) -> Dict[str, Any]:
         """
-        Serializes a ScratchCard model instance into a credential-bearing dictionary
-        specifically for authorized printing and reprinting workflows.
-
-        Includes:
-        - Card identifiers and status
-        - Student name and registration number
-        - School name and session/term names
-        - Plaintext PIN preserving all 12 digits and leading zeros
-
-        Strictly excludes:
-        - pin_hash
-        - pin_fingerprint
-        - HMAC secrets
+        Serializes an ACTIVE ScratchCard model instance into a credential-bearing dictionary
+        specifically for authorized SUPER_ADMIN printing and reprinting workflows.
+        Uses the card's stored immutable school_class scope.
         """
         if card is None or not isinstance(card, ScratchCard):
             raise ValueError("Valid ScratchCard instance is required for printing serialization.")
+
+        if card.status != ScratchCard.STATUS_ACTIVE:
+            raise ValueError(
+                f"Scratch card with ID {card.id} is not active (status: '{card.status}') and cannot be printed."
+            )
 
         if not card.pin:
             raise ValueError(
@@ -1534,6 +2079,10 @@ class ScratchCardService:
         )
 
         school_name = card.school.name if card.school and card.school.name else ""
+        school_class = card.school_class
+        class_level = school_class.level if school_class and school_class.level else ""
+        class_arm = school_class.arm if school_class and school_class.arm else ""
+        class_name = f"{class_level} {class_arm}".strip()
         session_name = (
             card.academic_session.name
             if card.academic_session and card.academic_session.name
@@ -1558,11 +2107,16 @@ class ScratchCardService:
                 "student_surname": student_surname,
                 "student_first_name": student_first_name,
                 "registration_number": registration_number,
+                "school_class_id": card.school_class_id,
+                "class_name": class_name,
+                "class_level": class_level,
+                "class_arm": class_arm,
                 "academic_session_id": card.academic_session_id,
                 "session_name": session_name,
                 "academic_term_id": card.academic_term_id,
                 "term_name": term_name,
                 "status": card.status,
+                "usage_count": card.usage_count if card.usage_count is not None else 0,
                 "created_at": card.created_at.isoformat() if card.created_at else None,
             },
             "pin": pin_str,
@@ -1581,35 +2135,14 @@ class ScratchCardService:
         per_page: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves existing scratch card credentials and display metadata for authorized
-        printing/reprinting.
-
-        Access control:
-        - Requires calling_user with 'print_scratch_cards' permission for target school.
-        - Enforces tenant isolation: cards outside the authorized school are inaccessible.
-        - For SUPER_ADMIN, requires an explicit school_id.
-
-        Selection criteria:
-        1. Explicit card_ids: Retrieves the specified cards by ID within the authorized school.
-           Enforces strict eligibility: each card must exist in the school, have ACTIVE status,
-           possess a stored plaintext PIN, and link to an active student. Preserves the exact
-           ordering of requested card_ids.
-        2. Session and Term criteria: Queries active cards with stored plaintext PINs matching
-           the specified academic session, academic term, and optional school_class_id.
-           Orders deterministically by student surname, student first name, and card ID.
-           Supports bounded pagination (max MAX_REPRINT_BATCH_SIZE per page).
-
-        Integrity:
-        - Read-only operation. Does not alter card status, timestamps, PINs, or fingerprints.
-        - Acquires School -> Actor User -> Actor UserRole -> ScratchCard (ascending ID) ->
-          AcademicSession -> AcademicTerm -> SchoolClass -> Student (ascending ID) locks so
-          concurrent revocations/redemptions cannot race with returned plaintext PINs.
-        - Commits the read transaction cleanly after assembling the payload to release locks.
+        Retrieves existing ACTIVE scratch card credentials and original-class metadata for
+        authorized SUPER_ADMIN printing/reprinting.
+        Filters by stored ScratchCard.school_class_id (never dynamically inferred from current placement).
+        Rejects/excludes REVOKED cards.
         """
         if school_id is not None:
             cls._validate_id(school_id, "school ID")
 
-        # Validate Mode A / Mode B parameters before acquiring locks
         if card_ids is not None:
             if not isinstance(card_ids, list) or isinstance(card_ids, bool) or len(card_ids) == 0:
                 raise ValueError("card_ids must be a non-empty list of positive integers.")
@@ -1663,42 +2196,41 @@ class ScratchCardService:
                 actual_per_page = per_page
 
         try:
-            # 1. Pre-lock caller authorization and target school discovery
-            pre_user, pre_school = cls._authorize_caller(calling_user, school_id)
+            pre_user, pre_school = cls._authorize_caller(
+                calling_user,
+                school_id,
+                deny_message="User does not have permission to access scratch cards for this school.",
+            )
 
-            # 2. Acquire School -> Actor User -> Actor UserRole locks & revalidate permission
             _, school = cls._authorize_and_lock_school_context(
                 actor_id=pre_user.id,
                 target_school_id=pre_school.id,
                 explicit_school_id=school_id,
                 require_explicit_school_match=True,
-                deny_message="User does not have permission to generate scratch cards for this school.",
+                deny_message="User does not have permission to access scratch cards for this school.",
             )
 
-            # 3. Mode A: Explicit card_ids
+            # Mode A: Explicit card_ids
+            # Canonical lock order: School -> Actor -> UserRole -> AcademicSession -> AcademicTerm -> SchoolClass -> Student -> ScratchCard
             if card_ids is not None:
-                # Lock ScratchCard rows in ascending ID order (FOR SHARE, populate_existing=True)
-                cards_list = (
+                pre_cards_list = (
                     db.session.query(ScratchCard)
-                    .populate_existing()
                     .filter(
                         ScratchCard.id.in_(sorted(validated_ids)),
                         ScratchCard.school_id == school.id,
                     )
-                    .order_by(ScratchCard.id.asc())
-                    .with_for_update(read=True)
                     .all()
                 )
-                cards_by_id = {c.id: c for c in cards_list}
+                pre_cards_by_id = {c.id: c for c in pre_cards_list}
 
-                # Collect all referenced AcademicSession and AcademicTerm IDs before locking
-                # in canonical order: AcademicSession (id ASC) -> AcademicTerm (id ASC).
-                session_ids_to_lock: Set[int] = {c.academic_session_id for c in cards_list}
-                term_ids_to_lock: Set[int] = {c.academic_term_id for c in cards_list}
+                session_ids_to_lock: Set[int] = {c.academic_session_id for c in pre_cards_list}
+                term_ids_to_lock: Set[int] = {c.academic_term_id for c in pre_cards_list}
+                class_ids_to_lock: Set[int] = {c.school_class_id for c in pre_cards_list}
+                student_ids_to_lock: Set[int] = {c.student_id for c in pre_cards_list}
+
                 if academic_session_id is not None:
                     session_ids_to_lock.add(academic_session_id)
 
-                supplied_term_session_id: Optional[int] = None
                 if academic_term_id is not None:
                     supplied_term_session_id = (
                         db.session.query(AcademicTerm.academic_session_id)
@@ -1709,6 +2241,9 @@ class ScratchCardService:
                         raise ValueError(f"Academic term with ID {academic_term_id} not found.")
                     session_ids_to_lock.add(supplied_term_session_id)
                     term_ids_to_lock.add(academic_term_id)
+
+                if school_class_id is not None:
+                    class_ids_to_lock.add(school_class_id)
 
                 locked_sessions_by_id: Dict[int, AcademicSession] = {}
                 if session_ids_to_lock:
@@ -1734,8 +2269,18 @@ class ScratchCardService:
                     )
                     locked_terms_by_id = {t.id: t for t in locked_terms}
 
-                # Validate any explicitly supplied session and term filters against locked records
-                session: Optional[AcademicSession] = None
+                locked_classes_by_id: Dict[int, SchoolClass] = {}
+                if class_ids_to_lock:
+                    locked_classes = (
+                        db.session.query(SchoolClass)
+                        .populate_existing()
+                        .filter(SchoolClass.id.in_(sorted(class_ids_to_lock)))
+                        .order_by(SchoolClass.id.asc())
+                        .with_for_update(read=True)
+                        .all()
+                    )
+                    locked_classes_by_id = {sc.id: sc for sc in locked_classes}
+
                 if academic_session_id is not None:
                     session = locked_sessions_by_id.get(academic_session_id)
                     if not session:
@@ -1758,16 +2303,8 @@ class ScratchCardService:
                     if academic_session_id is not None and term.academic_session_id != academic_session_id:
                         raise ValueError("Academic term does not belong to the specified academic session.")
 
-                # Lock & validate optional SchoolClass filter after AcademicSession -> AcademicTerm
-                target_class: Optional[SchoolClass] = None
                 if school_class_id is not None:
-                    target_class = (
-                        db.session.query(SchoolClass)
-                        .populate_existing()
-                        .filter(SchoolClass.id == school_class_id)
-                        .with_for_update(read=True)
-                        .first()
-                    )
+                    target_class = locked_classes_by_id.get(school_class_id)
                     if not target_class:
                         raise ValueError(f"School class with ID {school_class_id} not found.")
                     if target_class.school_id != school.id:
@@ -1777,62 +2314,41 @@ class ScratchCardService:
                     if term is not None and target_class.academic_session_id != term.academic_session_id:
                         raise ValueError("School class does not belong to the specified academic session.")
 
-                # Lock referenced Students in ascending ID order (FOR SHARE, populate_existing=True)
-                referenced_student_ids = sorted({c.student_id for c in cards_list})
                 student_map: Dict[int, Student] = {}
-                if referenced_student_ids:
+                if student_ids_to_lock:
                     locked_students = (
                         db.session.query(Student)
                         .populate_existing()
-                        .filter(Student.id.in_(referenced_student_ids))
+                        .filter(Student.id.in_(sorted(student_ids_to_lock)))
                         .order_by(Student.id.asc())
                         .with_for_update(read=True)
                         .all()
                     )
                     student_map = {s.id: s for s in locked_students}
 
-                # If class filtering is requested, deterministically lock enrollments & placements
-                # in ascending ID order before assembling the caller-ordered payload.
-                enrollments_by_key: Dict[Tuple[int, int], StudentEnrollment] = {}
-                placements_by_key: Dict[Tuple[int, int], List[StudentTermPlacement]] = {}
-                if target_class is not None and referenced_student_ids:
-                    locked_enrollments = (
-                        db.session.query(StudentEnrollment)
-                        .populate_existing()
-                        .filter(StudentEnrollment.student_id.in_(referenced_student_ids))
-                        .order_by(StudentEnrollment.id.asc())
-                        .with_for_update(read=True)
-                        .all()
+                cards_list = (
+                    db.session.query(ScratchCard)
+                    .populate_existing()
+                    .filter(
+                        ScratchCard.id.in_(sorted(validated_ids)),
+                        ScratchCard.school_id == school.id,
                     )
-                    locked_enrollment_ids: List[int] = []
-                    for enr in locked_enrollments:
-                        enrollments_by_key[(enr.student_id, enr.academic_session_id)] = enr
-                        locked_enrollment_ids.append(enr.id)
-
-                    if locked_enrollment_ids:
-                        locked_placements = (
-                            db.session.query(StudentTermPlacement)
-                            .populate_existing()
-                            .filter(
-                                StudentTermPlacement.student_enrollment_id.in_(
-                                    sorted(locked_enrollment_ids)
-                                )
-                            )
-                            .order_by(StudentTermPlacement.id.asc())
-                            .with_for_update(read=True)
-                            .all()
-                        )
-                        for pl in locked_placements:
-                            placements_by_key.setdefault(
-                                (pl.student_enrollment_id, pl.academic_term_id), []
-                            ).append(pl)
+                    .order_by(ScratchCard.id.asc())
+                    .with_for_update(read=True)
+                    .all()
+                )
+                cards_by_id = {c.id: c for c in cards_list}
 
                 ordered_cards: List[ScratchCard] = []
                 for cid in validated_ids:
                     card = cards_by_id.get(cid)
                     if not card:
-                        # Generic error avoids leaking whether the card ID exists in another school
                         raise ValueError(f"Scratch card with ID {cid} not found.")
+
+                    if cid not in pre_cards_by_id:
+                        raise ValueError(
+                            "Scratch card selection changed concurrently; retry the operation."
+                        )
 
                     if card.status != ScratchCard.STATUS_ACTIVE:
                         raise ValueError(
@@ -1842,9 +2358,8 @@ class ScratchCardService:
 
                     if not card.pin:
                         raise ValueError(
-                            f"Scratch card with ID {cid} was created with legacy hashing and does not have "
-                            f"a stored plaintext PIN. It cannot be reprinted through this endpoint. "
-                            f"Use the card replacement workflow to generate a new card."
+                            f"Scratch card with ID {cid} does not have a valid stored plaintext PIN "
+                            f"and cannot be reprinted through this endpoint."
                         )
 
                     if (
@@ -1858,6 +2373,7 @@ class ScratchCardService:
 
                     card_session = locked_sessions_by_id.get(card.academic_session_id)
                     card_term = locked_terms_by_id.get(card.academic_term_id)
+                    card_class = locked_classes_by_id.get(card.school_class_id)
                     if not card_session or card_session.school_id != school.id:
                         raise ValueError(
                             f"Scratch card with ID {cid} does not belong to a valid school academic session."
@@ -1866,9 +2382,17 @@ class ScratchCardService:
                         raise ValueError(
                             f"Scratch card with ID {cid} has an inconsistent academic term and session relationship."
                         )
+                    if (
+                        not card_class
+                        or card_class.school_id != school.id
+                        or card_class.academic_session_id != card_session.id
+                    ):
+                        raise ValueError(
+                            f"Scratch card with ID {cid} has an inconsistent school class relationship."
+                        )
 
                     card_student = student_map.get(card.student_id)
-                    if not card_student or not card_student.is_active:
+                    if not card_student or card_student.school_id != school.id or not card_student.is_active:
                         raise ValueError(
                             f"Scratch card with ID {cid} is not associated with an active student record."
                         )
@@ -1883,22 +2407,10 @@ class ScratchCardService:
                             f"Scratch card with ID {cid} does not match the requested academic term."
                         )
 
-                    if target_class is not None:
-                        enrollment = enrollments_by_key.get(
-                            (card.student_id, card.academic_session_id)
+                    if school_class_id is not None and card.school_class_id != school_class_id:
+                        raise ValueError(
+                            f"Scratch card with ID {cid} does not match the requested school class."
                         )
-                        placement_match = None
-                        if enrollment and enrollment.status == "active":
-                            term_pls = placements_by_key.get(
-                                (enrollment.id, card.academic_term_id), []
-                            )
-                            current_pls = [pl for pl in term_pls if pl.is_current]
-                            if len(current_pls) == 1 and current_pls[0].school_class_id == target_class.id:
-                                placement_match = current_pls[0]
-                        if not placement_match:
-                            raise ValueError(
-                                f"Scratch card with ID {cid} does not match the requested school class."
-                            )
 
                     ordered_cards.append(card)
 
@@ -1906,40 +2418,37 @@ class ScratchCardService:
                 db.session.commit()
                 return payload
 
-            # 4. Mode B: Criteria-based selection
-            # Pre-validate session/term/class before candidate query without inverting ScratchCard-first lock order
-            pre_session = db.session.get(AcademicSession, academic_session_id, populate_existing=True)
-            if not pre_session:
-                raise ValueError(f"Academic session with ID {academic_session_id} not found.")
-            if pre_session.school_id != school.id:
-                raise ValueError("Academic session does not belong to the specified school.")
+            # Mode B: Criteria-based selection
+            # Canonical lock order: School -> Actor -> UserRole -> AcademicSession -> AcademicTerm -> SchoolClass -> Student -> ScratchCard
+            session, term = cls._lock_and_validate_session_term(
+                school_id=school.id,
+                academic_session_id=academic_session_id,
+                academic_term_id=academic_term_id,
+            )
 
-            pre_term = db.session.get(AcademicTerm, academic_term_id, populate_existing=True)
-            if not pre_term:
-                raise ValueError(f"Academic term with ID {academic_term_id} not found.")
-            if pre_term.academic_session_id != pre_session.id:
-                raise ValueError(
-                    "Academic term does not belong to the specified academic session."
-                )
+            locked_classes_by_id = cls._lock_school_classes_for_session(
+                school_id=school.id,
+                session_id=session.id,
+            )
 
             if school_class_id is not None:
-                pre_class = db.session.get(SchoolClass, school_class_id, populate_existing=True)
-                if not pre_class:
+                target_class = locked_classes_by_id.get(school_class_id)
+                if not target_class:
                     raise ValueError(f"School class with ID {school_class_id} not found.")
-                if pre_class.school_id != school.id:
+                if target_class.school_id != school.id:
                     raise ValueError("School class does not belong to the specified school.")
-                if pre_class.academic_session_id != pre_session.id:
+                if target_class.academic_session_id != session.id:
                     raise ValueError(
                         "School class does not belong to the specified academic session."
                     )
 
             candidate_query = (
-                db.session.query(ScratchCard.id)
+                db.session.query(ScratchCard.id, ScratchCard.student_id)
                 .join(Student, Student.id == ScratchCard.student_id)
                 .filter(
                     ScratchCard.school_id == school.id,
-                    ScratchCard.academic_session_id == pre_session.id,
-                    ScratchCard.academic_term_id == pre_term.id,
+                    ScratchCard.academic_session_id == session.id,
+                    ScratchCard.academic_term_id == term.id,
                     ScratchCard.status == ScratchCard.STATUS_ACTIVE,
                     ScratchCard.pin.isnot(None),
                     ScratchCard.pin != "",
@@ -1948,21 +2457,9 @@ class ScratchCardService:
             )
 
             if school_class_id is not None:
-                placement_subquery = (
-                    db.session.query(StudentEnrollment.student_id)
-                    .join(
-                        StudentTermPlacement,
-                        StudentTermPlacement.student_enrollment_id == StudentEnrollment.id,
-                    )
-                    .filter(
-                        StudentEnrollment.academic_session_id == pre_session.id,
-                        StudentEnrollment.status == "active",
-                        StudentTermPlacement.academic_term_id == pre_term.id,
-                        StudentTermPlacement.school_class_id == school_class_id,
-                        StudentTermPlacement.is_current.is_(True),
-                    )
+                candidate_query = candidate_query.filter(
+                    ScratchCard.school_class_id == school_class_id
                 )
-                candidate_query = candidate_query.filter(ScratchCard.student_id.in_(placement_subquery))
 
             candidate_query = candidate_query.order_by(
                 func.lower(Student.surname).asc(),
@@ -1972,13 +2469,25 @@ class ScratchCardService:
             candidate_query = candidate_query.limit(actual_per_page).offset(
                 (actual_page - 1) * actual_per_page
             )
-            candidate_card_ids = [cid for (cid,) in candidate_query.all()]
+            candidate_rows = candidate_query.all()
 
-            if not candidate_card_ids:
+            if not candidate_rows:
                 db.session.commit()
                 return []
 
-            # Lock candidate ScratchCards in ascending ID order (FOR SHARE, populate_existing=True)
+            candidate_card_ids = [cid for cid, _sid in candidate_rows]
+            referenced_student_ids = sorted({sid for _cid, sid in candidate_rows})
+
+            locked_students = (
+                db.session.query(Student)
+                .populate_existing()
+                .filter(Student.id.in_(referenced_student_ids))
+                .order_by(Student.id.asc())
+                .with_for_update(read=True)
+                .all()
+            )
+            student_map = {s.id: s for s in locked_students}
+
             locked_cards = (
                 db.session.query(ScratchCard)
                 .populate_existing()
@@ -1992,67 +2501,6 @@ class ScratchCardService:
             )
             locked_cards_by_id = {c.id: c for c in locked_cards}
 
-            # Canonical locks after ScratchCard: AcademicSession -> AcademicTerm -> optional SchoolClass
-            session, term = cls._lock_and_validate_session_term(
-                school_id=school.id,
-                academic_session_id=academic_session_id,
-                academic_term_id=academic_term_id,
-            )
-
-            target_class: Optional[SchoolClass] = None
-            if school_class_id is not None:
-                target_class = (
-                    db.session.query(SchoolClass)
-                    .populate_existing()
-                    .filter(SchoolClass.id == school_class_id)
-                    .with_for_update(read=True)
-                    .first()
-                )
-                if not target_class:
-                    raise ValueError(f"School class with ID {school_class_id} not found.")
-                if target_class.school_id != school.id:
-                    raise ValueError("School class does not belong to the specified school.")
-                if target_class.academic_session_id != session.id:
-                    raise ValueError(
-                        "School class does not belong to the specified academic session."
-                    )
-
-            # Lock referenced Students in ascending ID order (FOR SHARE, populate_existing=True)
-            referenced_student_ids = sorted({c.student_id for c in locked_cards})
-            locked_students = (
-                db.session.query(Student)
-                .populate_existing()
-                .filter(Student.id.in_(referenced_student_ids))
-                .order_by(Student.id.asc())
-                .with_for_update(read=True)
-                .all()
-            )
-            student_map = {s.id: s for s in locked_students}
-
-            enrollment_map: Dict[int, StudentEnrollment] = {}
-            placements_by_enrollment_id: Dict[int, List[StudentTermPlacement]] = {}
-            if target_class is not None and referenced_student_ids:
-                enrollment_map = cls._lock_and_validate_enrollments(
-                    sorted_student_ids=referenced_student_ids,
-                    session_id=session.id,
-                )
-                locked_enrollment_ids = sorted(e.id for e in enrollment_map.values())
-                if locked_enrollment_ids:
-                    locked_placements = (
-                        db.session.query(StudentTermPlacement)
-                        .populate_existing()
-                        .filter(
-                            StudentTermPlacement.student_enrollment_id.in_(locked_enrollment_ids),
-                            StudentTermPlacement.academic_term_id == term.id,
-                        )
-                        .order_by(StudentTermPlacement.id.asc())
-                        .with_for_update(read=True)
-                        .all()
-                    )
-                    for pl in locked_placements:
-                        placements_by_enrollment_id.setdefault(pl.student_enrollment_id, []).append(pl)
-
-            # Revalidate locked cards against refreshed state (excluding any concurrently revoked/used/moved card)
             eligible_cards: List[ScratchCard] = []
             for cid in candidate_card_ids:
                 card = locked_cards_by_id.get(cid)
@@ -2069,18 +2517,20 @@ class ScratchCardService:
                 ):
                     continue
 
+                card_class = locked_classes_by_id.get(card.school_class_id)
+                if (
+                    not card_class
+                    or card_class.school_id != school.id
+                    or card_class.academic_session_id != session.id
+                ):
+                    continue
+
+                if school_class_id is not None and card.school_class_id != school_class_id:
+                    continue
+
                 st = student_map.get(card.student_id)
                 if not st or st.school_id != school.id or not st.is_active:
                     continue
-
-                if target_class is not None:
-                    enr = enrollment_map.get(st.id)
-                    if not enr or enr.status != "active":
-                        continue
-                    term_pls = placements_by_enrollment_id.get(enr.id, [])
-                    current_pls = [pl for pl in term_pls if pl.is_current]
-                    if len(current_pls) != 1 or current_pls[0].school_class_id != target_class.id:
-                        continue
 
                 eligible_cards.append(card)
 
@@ -2098,4 +2548,3 @@ class ScratchCardService:
         except Exception:
             db.session.rollback()
             raise
-

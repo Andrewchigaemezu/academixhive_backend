@@ -810,7 +810,7 @@ class TestClassServiceConcurrency(unittest.TestCase):
     def test_is_dependent_fk_violation_helper_accuracy(self):
         """
         Verify that SchoolClassService._is_dependent_fk_violation:
-        - returns True only for the 6 direct SchoolClass dependency FK constraints with SQLSTATE 23503;
+        - returns True only for the 7 direct SchoolClass dependency FK constraints with SQLSTATE 23503;
         - returns False for other SQLSTATEs (23505, 23502);
         - returns False for unrelated FK constraints;
         - returns False when error has no orig.
@@ -827,7 +827,9 @@ class TestClassServiceConcurrency(unittest.TestCase):
                 self.constraint_name = constraint_name
                 self.diag = DummyDiag(sqlstate, constraint_name)
 
-        # 1. Verify all 6 actual dependency FK constraints return True with SQLSTATE 23503
+        # 1. Verify all 7 actual dependency FK constraints return True with SQLSTATE 23503
+        self.assertEqual(len(SchoolClassService.DEPENDENT_FK_CONSTRAINTS), 7)
+        self.assertIn("scratch_cards_school_class_id_fkey", SchoolClassService.DEPENDENT_FK_CONSTRAINTS)
         for fk_name in SchoolClassService.DEPENDENT_FK_CONSTRAINTS:
             err = IntegrityError("statement", {}, DummyOrig("23503", fk_name))
             self.assertTrue(
@@ -854,7 +856,8 @@ class TestClassServiceConcurrency(unittest.TestCase):
     def test_delete_class_reraises_unrelated_integrity_error(self):
         """
         Verify that delete_class() re-raises IntegrityError when the error
-        is NOT one of the six SchoolClass dependency foreign keys.
+        is NOT one of the seven SchoolClass dependency foreign keys (neither an
+        unrelated unique violation nor an unrelated 23503 FK constraint).
         """
         cls_obj = SchoolClassService.create_class(
             calling_user=self.admin_user_id,
@@ -865,28 +868,37 @@ class TestClassServiceConcurrency(unittest.TestCase):
         )
         class_id = cls_obj.id
 
+        class DummyDiag:
+            def __init__(self, sqlstate, constraint_name):
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+
         class DummyOrig(Exception):
-            def __init__(self):
-                self.pgcode = "23505"
-                self.sqlstate = "23505"
-                self.constraint_name = "some_unrelated_unique_idx"
-                self.diag = None
+            def __init__(self, sqlstate="23505", constraint_name="some_unrelated_unique_idx"):
+                self.pgcode = sqlstate
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+                self.diag = DummyDiag(sqlstate, constraint_name)
 
-        unrelated_exc = IntegrityError("unrelated", {}, DummyOrig())
+        for sqlstate, cname in (
+            ("23505", "some_unrelated_unique_idx"),
+            ("23503", "students_school_id_fkey"),
+        ):
+            unrelated_exc = IntegrityError("unrelated", {}, DummyOrig(sqlstate, cname))
+            real_commit = db.session.commit
 
-        real_commit = db.session.commit
-        def failing_commit():
-            raise unrelated_exc
+            def failing_commit():
+                raise unrelated_exc
 
-        db.session.commit = failing_commit
-        try:
-            with self.assertRaises(IntegrityError):
-                SchoolClassService.delete_class(
-                    calling_user=self.admin_user_id,
-                    school_class_id=class_id,
-                )
-        finally:
-            db.session.commit = real_commit
+            db.session.commit = failing_commit
+            try:
+                with self.assertRaises(IntegrityError):
+                    SchoolClassService.delete_class(
+                        calling_user=self.admin_user_id,
+                        school_class_id=class_id,
+                    )
+            finally:
+                db.session.commit = real_commit
 
     # =========================================================================
     # Additional Authorization, Invariant & Concurrency Tests
@@ -1758,6 +1770,546 @@ class TestClassServiceConcurrency(unittest.TestCase):
         )
         db.session.expire_all()
         self.assertIsNotNone(db.session.get(SchoolClass, target_cls.id))
+
+    def test_delete_class_rejects_scratch_card_dependency(self):
+        """
+        SchoolClassService.delete_class rejects deletion when ScratchCard references
+        school_class_id regardless of whether the card status is ACTIVE or REVOKED.
+        """
+        from datetime import date, datetime, timezone
+        from app.models.academic_term import AcademicTerm
+        from app.models.scratch_card import ScratchCard
+        from app.models.student import Student
+        from app.services.result.scratch_card_service import ScratchCardService
+
+        cls_sc = SchoolClassService.create_class(
+            calling_user=self.admin_user_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="SS 2",
+            arm="SCDel",
+        )
+        term_sc = AcademicTerm(
+            academic_session_id=self.session_id,
+            name="SC Dep Term",
+            term_number=3,
+            start_date=date(2026, 4, 20),
+            end_date=date(2026, 7, 15),
+            is_active=False,
+        )
+        st_sc = Student(
+            school_id=self.school_id,
+            registration_number="CLS-SC-DEL-1",
+            surname="Class",
+            first_name="Card",
+            gender="Male",
+            date_of_birth=date(2010, 5, 5),
+            is_active=True,
+        )
+        db.session.add_all([term_sc, st_sc])
+        db.session.flush()
+        card = ScratchCard(
+            school_id=self.school_id,
+            student_id=st_sc.id,
+            school_class_id=cls_sc.id,
+            academic_session_id=self.session_id,
+            academic_term_id=term_sc.id,
+            pin="112233445566",
+            pin_fingerprint=ScratchCardService.generate_pin_fingerprint("112233445566"),
+            status=ScratchCard.STATUS_ACTIVE,
+            created_by=self.admin_user_id,
+        )
+        db.session.add(card)
+        db.session.commit()
+
+        # 1. Blocked when card is ACTIVE
+        with self.assertRaises(ValueError) as ctx_active:
+            SchoolClassService.delete_class(self.admin_user_id, cls_sc.id)
+        self.assertIn("scratch cards", str(ctx_active.exception))
+
+        # 2. Still blocked after card transitions to REVOKED
+        card.revoke(revoked_at=datetime.now(timezone.utc))
+        db.session.commit()
+        with self.assertRaises(ValueError) as ctx_revoked:
+            SchoolClassService.delete_class(self.admin_user_id, cls_sc.id)
+        self.assertIn("scratch cards", str(ctx_revoked.exception))
+        self.assertIsNotNone(db.session.get(SchoolClass, cls_sc.id))
+
+    def test_caller_deactivation_and_role_revocation_race_abort_class_mutations(self):
+        """
+        If the calling staff member is deactivated, loses their UserRole, or loses
+        RolePermission(manage_classes) between pre-lock authorization and transaction commit,
+        _revalidate_caller_in_transaction() aborts class mutations cleanly.
+        """
+        from app.services.auth.staff_management_service import StaffManagementService
+
+        seed_cls = SchoolClassService.create_class(
+            calling_user=self.user_principal_a_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="JS 2",
+            arm="AuthRace",
+        )
+
+        # 1. Concurrent StaffManagementService.deactivate_staff race vs update_class
+        entered_lock = threading.Event()
+        deact_done = threading.Event()
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+        once = {"flag": False}
+        errors = []
+
+        def hook_deact(sid):
+            if not once["flag"]:
+                once["flag"] = True
+                entered_lock.set()
+                self.assertTrue(deact_done.wait(timeout=5))
+            return orig_lock(sid)
+
+        def op_worker():
+            with self.app.app_context():
+                try:
+                    SchoolClassService.update_class(
+                        calling_user=self.user_principal_a_id,
+                        school_class_id=seed_cls.id,
+                        arm="ShouldAbort",
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    db.session.remove()
+
+        def deact_worker():
+            with self.app.app_context():
+                self.assertTrue(entered_lock.wait(timeout=5))
+                StaffManagementService.deactivate_staff(self.admin_user_id, self.user_principal_a_id)
+                deact_done.set()
+                db.session.remove()
+
+        try:
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_deact):
+                t1 = threading.Thread(target=op_worker)
+                t2 = threading.Thread(target=deact_worker)
+                t1.start(); t2.start(); t1.join(timeout=10); t2.join(timeout=10)
+
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], ValueError)
+            self.assertIn("inactive", str(errors[0]).lower())
+        finally:
+            StaffManagementService.reactivate_staff(self.admin_user_id, self.user_principal_a_id)
+
+        # 2. Concurrent UserRole deletion race vs delete_class
+        entered_lock.clear()
+        rev_done = threading.Event()
+        once2 = {"flag": False}
+        role_errors = []
+
+        def hook_role_rev(sid):
+            if not once2["flag"]:
+                once2["flag"] = True
+                entered_lock.set()
+                self.assertTrue(rev_done.wait(timeout=5))
+            return orig_lock(sid)
+
+        def del_worker():
+            with self.app.app_context():
+                try:
+                    SchoolClassService.delete_class(
+                        calling_user=self.user_principal_a_id,
+                        school_class_id=seed_cls.id,
+                    )
+                except Exception as exc:
+                    role_errors.append(exc)
+                finally:
+                    db.session.remove()
+
+        def rev_worker():
+            with self.app.app_context():
+                self.assertTrue(entered_lock.wait(timeout=5))
+                UserRole.query.filter_by(user_id=self.user_principal_a_id).delete(synchronize_session=False)
+                db.session.commit()
+                rev_done.set()
+                db.session.remove()
+
+        try:
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_role_rev):
+                t1 = threading.Thread(target=del_worker)
+                t2 = threading.Thread(target=rev_worker)
+                t1.start(); t2.start(); t1.join(timeout=10); t2.join(timeout=10)
+
+            self.assertEqual(len(role_errors), 1)
+            self.assertIsInstance(role_errors[0], PermissionError)
+        finally:
+            if not UserRole.query.filter_by(user_id=self.user_principal_a_id, role_id=self.role_principal.id).first():
+                db.session.add(
+                    UserRole(user_id=self.user_principal_a_id, role_id=self.role_principal.id, school_id=self.school_id)
+                )
+                db.session.commit()
+
+        # 3. Concurrent RolePermission revocation race vs update_class
+        perm_classes = Permission.query.filter_by(name="manage_classes").one()
+        entered_lock.clear()
+        perm_rev_done = threading.Event()
+        once3 = {"flag": False}
+        perm_errors = []
+
+        def hook_perm_rev(sid):
+            if not once3["flag"]:
+                once3["flag"] = True
+                entered_lock.set()
+                self.assertTrue(perm_rev_done.wait(timeout=5))
+            return orig_lock(sid)
+
+        def perm_upd_worker():
+            with self.app.app_context():
+                try:
+                    SchoolClassService.update_class(
+                        calling_user=self.user_principal_a_id,
+                        school_class_id=seed_cls.id,
+                        arm="ShouldFailPerm",
+                    )
+                except Exception as exc:
+                    perm_errors.append(exc)
+                finally:
+                    db.session.remove()
+
+        def perm_rev_worker():
+            with self.app.app_context():
+                self.assertTrue(entered_lock.wait(timeout=5))
+                RolePermission.query.filter_by(
+                    role_id=self.role_principal.id,
+                    permission_id=perm_classes.id,
+                ).delete(synchronize_session=False)
+                db.session.commit()
+                perm_rev_done.set()
+                db.session.remove()
+
+        try:
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_perm_rev):
+                t1 = threading.Thread(target=perm_upd_worker)
+                t2 = threading.Thread(target=perm_rev_worker)
+                t1.start(); t2.start(); t1.join(timeout=10); t2.join(timeout=10)
+
+            self.assertEqual(len(perm_errors), 1)
+            self.assertIsInstance(perm_errors[0], PermissionError)
+        finally:
+            if not RolePermission.query.filter_by(role_id=self.role_principal.id, permission_id=perm_classes.id).first():
+                db.session.add(RolePermission(role_id=self.role_principal.id, permission_id=perm_classes.id))
+                db.session.commit()
+
+    def test_cross_service_lock_safety_and_historical_class_label_behavior(self):
+        """
+        Verifies in PostgreSQL:
+        - Concurrent SchoolClassService.update_class() by a dual-role user (PRINCIPAL+TEACHER)
+          and FormTeacherService.assign_form_teacher() assigning that same user to the same class
+          completes cleanly with zero (User, SchoolClass) AB-BA deadlock.
+        - Concurrent SchoolClassService.update_class() and StudentPlacementService.bulk_transfer_students()
+          complete without deadlock.
+        - Concurrent SchoolClassService.create_class() and AcademicSessionService.update_session()
+          complete without deadlock.
+        - Updating a class's level/arm preserves ScratchCard.school_class_id and
+          StudentTermPlacement.school_class_id FK bindings while reflecting the current class label
+          on card metadata serialization.
+        """
+        from datetime import date
+        from app.models.scratch_card import ScratchCard
+        from app.models.student import Student
+        from app.models.student_enrollment import StudentEnrollment
+        from app.services.academic.form_teacher_service import FormTeacherService
+        from app.services.academic.student_placement_service import StudentPlacementService
+        from app.services.result.scratch_card_service import ScratchCardService
+
+        cls_a = SchoolClassService.create_class(
+            calling_user=self.admin_user_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="JS 1",
+            arm="CrossLockA",
+        )
+        cls_b = SchoolClassService.create_class(
+            calling_user=self.admin_user_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="JS 1",
+            arm="CrossLockB",
+        )
+        st = Student(
+            school_id=self.school_id,
+            registration_number="CLS-CROSSLOCK-1",
+            surname="Cross",
+            first_name="Lock",
+            gender="Male",
+            date_of_birth=date(2012, 1, 1),
+            is_active=True,
+        )
+        db.session.add(st)
+        db.session.flush()
+        enr = StudentEnrollment(
+            student_id=st.id,
+            academic_session_id=self.session_id,
+            enrollment_date=date(2026, 9, 1),
+            status="active",
+        )
+        db.session.add(enr)
+        db.session.flush()
+        pl = StudentTermPlacement(
+            student_enrollment_id=enr.id,
+            academic_term_id=self.term_id,
+            school_class_id=cls_a.id,
+            placement_date=date(2026, 9, 1),
+            is_current=True,
+        )
+        move_perm = Permission.query.filter_by(name=StudentPlacementService.MOVE_PERMISSION).first()
+        if not move_perm:
+            move_perm = Permission(name=StudentPlacementService.MOVE_PERMISSION, description="Move students")
+            db.session.add(move_perm)
+            db.session.flush()
+        sa_move_rp = RolePermission.query.filter_by(
+            role_id=self.role_super_admin.id, permission_id=move_perm.id
+        ).first()
+        created_move_rp = False
+        if not sa_move_rp:
+            sa_move_rp = RolePermission(role_id=self.role_super_admin.id, permission_id=move_perm.id)
+            db.session.add(sa_move_rp)
+            created_move_rp = True
+
+        # Grant Principal A temporary TEACHER role for dual-role concurrency test
+        teacher_ur = UserRole(
+            user_id=self.user_principal_a_id,
+            role_id=self.role_teacher.id,
+            school_id=self.school_id,
+        )
+        db.session.add_all([pl, teacher_ur])
+        db.session.commit()
+
+        cls_a_id = cls_a.id
+        cls_b_id = cls_b.id
+        st_id = st.id
+        enr_id = enr.id
+        teacher_ur_id = teacher_ur.id
+
+        try:
+            # 1. Dual-role update_class vs FormTeacherService.assign_form_teacher (no deadlock)
+            b_ft = threading.Barrier(2)
+            ft_errs = []
+
+            def w_upd_dual():
+                with self.app.app_context():
+                    try:
+                        b_ft.wait(timeout=5)
+                        SchoolClassService.update_class(
+                            calling_user=self.user_principal_a_id,
+                            school_class_id=cls_a_id,
+                            arm="DualUpdated",
+                        )
+                    except Exception as exc:
+                        ft_errs.append(("upd", exc))
+                    finally:
+                        db.session.remove()
+
+            def w_assign_ft():
+                with self.app.app_context():
+                    try:
+                        b_ft.wait(timeout=5)
+                        FormTeacherService.assign_form_teacher(
+                            calling_user=self.admin_user_id,
+                            teacher_id=self.user_principal_a_id,
+                            school_class_id=cls_a_id,
+                            academic_term_id=self.term_id,
+                        )
+                    except Exception as exc:
+                        ft_errs.append(("ft", exc))
+                    finally:
+                        db.session.remove()
+
+            tf1 = threading.Thread(target=w_upd_dual)
+            tf2 = threading.Thread(target=w_assign_ft)
+            tf1.start(); tf2.start(); tf1.join(timeout=15); tf2.join(timeout=15)
+            self.assertEqual(ft_errs, [])
+
+            # 2. Concurrent update_class vs StudentPlacementService.bulk_transfer_students (no deadlock)
+            b_pl = threading.Barrier(2)
+            pl_errs = []
+
+            def w_upd_pl():
+                with self.app.app_context():
+                    try:
+                        b_pl.wait(timeout=5)
+                        SchoolClassService.update_class(
+                            calling_user=self.admin_user_id,
+                            school_class_id=cls_a_id,
+                            arm="PlacedUpdated",
+                        )
+                    except Exception as exc:
+                        pl_errs.append(("upd_pl", exc))
+                    finally:
+                        db.session.remove()
+
+            def w_move():
+                with self.app.app_context():
+                    try:
+                        b_pl.wait(timeout=5)
+                        StudentPlacementService.bulk_transfer_students(
+                            calling_user=self.admin_user_id,
+                            source_academic_session_id=self.session_id,
+                            source_academic_term_id=self.term_id,
+                            source_school_class_id=cls_a_id,
+                            destination_academic_session_id=self.session_id,
+                            destination_academic_term_id=self.term_id,
+                            destination_school_class_id=cls_b_id,
+                            student_ids=[st_id],
+                        )
+                    except Exception as exc:
+                        pl_errs.append(("move", exc))
+                    finally:
+                        db.session.remove()
+
+            tp1 = threading.Thread(target=w_upd_pl)
+            tp2 = threading.Thread(target=w_move)
+            tp1.start(); tp2.start(); tp1.join(timeout=15); tp2.join(timeout=15)
+            self.assertEqual(pl_errs, [])
+
+            # 3. Concurrent create_class vs AcademicSessionService.update_session (no deadlock)
+            b_sess = threading.Barrier(2)
+            sess_errs = []
+
+            def w_cr_cls():
+                with self.app.app_context():
+                    try:
+                        b_sess.wait(timeout=5)
+                        SchoolClassService.create_class(
+                            calling_user=self.admin_user_id,
+                            school_id=self.school_id,
+                            academic_session_id=self.session_id,
+                            level="JS 3",
+                            arm="SessRace",
+                        )
+                    except Exception as exc:
+                        sess_errs.append(("cr", exc))
+                    finally:
+                        db.session.remove()
+
+            def w_upd_sess():
+                with self.app.app_context():
+                    try:
+                        b_sess.wait(timeout=5)
+                        AcademicSessionService.update_session(
+                            calling_user=self.admin_user_id,
+                            session_id=self.session_id,
+                            name="2026/2027 Test Session A Renamed",
+                        )
+                    except Exception as exc:
+                        sess_errs.append(("sess", exc))
+                    finally:
+                        db.session.remove()
+
+            ts1 = threading.Thread(target=w_cr_cls)
+            ts2 = threading.Thread(target=w_upd_sess)
+            ts1.start(); ts2.start(); ts1.join(timeout=15); ts2.join(timeout=15)
+            self.assertEqual(sess_errs, [])
+
+            # 4. Historical class-label behavior: card retains school_class_id FK while displaying updated label
+            card, _ = ScratchCardService.generate_scratch_card(
+                self.admin_user_id, self.school_id, st_id, self.session_id, self.term_id
+            )
+            self.assertEqual(card.school_class_id, cls_b_id)
+            SchoolClassService.update_class(self.admin_user_id, cls_b_id, level="JS 2", arm="RenamedB")
+            db.session.expire_all()
+            refreshed_card = ScratchCardService.get_scratch_card(self.admin_user_id, card.id)
+            self.assertEqual(refreshed_card.school_class_id, cls_b_id)
+            meta = ScratchCardService.serialize_card_metadata(refreshed_card)
+            self.assertEqual(meta["class_level"], "JS 2")
+            self.assertEqual(meta["class_arm"], "RenamedB")
+        finally:
+            ScratchCard.query.filter_by(school_id=self.school_id).delete(synchronize_session=False)
+            FormTeacherAssignment.query.filter_by(academic_term_id=self.term_id).delete(synchronize_session=False)
+            StudentTermPlacement.query.filter_by(student_enrollment_id=enr_id).delete(synchronize_session=False)
+            StudentEnrollment.query.filter_by(id=enr_id).delete(synchronize_session=False)
+            Student.query.filter_by(id=st_id).delete(synchronize_session=False)
+            UserRole.query.filter_by(id=teacher_ur_id).delete(synchronize_session=False)
+            if created_move_rp:
+                RolePermission.query.filter_by(id=sa_move_rp.id).delete(synchronize_session=False)
+            sess_obj = db.session.get(AcademicSession, self.session_id)
+            if sess_obj:
+                sess_obj.name = "2026/2027 Test Session A"
+            db.session.commit()
+
+
+class TestClassServiceUnitHelpers(unittest.TestCase):
+    """Pure non-DB unit tests for SchoolClassService FK/unique helpers and normalizers."""
+
+    def test_is_dependent_fk_violation_all_seven_constraints(self):
+        class DummyDiag:
+            def __init__(self, sqlstate, constraint_name):
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+
+        class DummyOrig(Exception):
+            def __init__(self, sqlstate, constraint_name):
+                self.pgcode = sqlstate
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+                self.diag = DummyDiag(sqlstate, constraint_name)
+
+        self.assertEqual(len(SchoolClassService.DEPENDENT_FK_CONSTRAINTS), 7)
+        self.assertIn("scratch_cards_school_class_id_fkey", SchoolClassService.DEPENDENT_FK_CONSTRAINTS)
+
+        for fk in SchoolClassService.DEPENDENT_FK_CONSTRAINTS:
+            err = IntegrityError("stmt", {}, DummyOrig("23503", fk))
+            self.assertTrue(SchoolClassService._is_dependent_fk_violation(err))
+
+        # Unrelated FK 23503 and non-FK 23505/23502 must not be translated as dependent class errors
+        self.assertFalse(
+            SchoolClassService._is_dependent_fk_violation(
+                IntegrityError("stmt", {}, DummyOrig("23503", "students_school_id_fkey"))
+            )
+        )
+        self.assertFalse(
+            SchoolClassService._is_dependent_fk_violation(
+                IntegrityError("stmt", {}, DummyOrig("23505", "scratch_cards_school_class_id_fkey"))
+            )
+        )
+        self.assertFalse(
+            SchoolClassService._is_dependent_fk_violation(IntegrityError("stmt", {}, None))
+        )
+
+    def test_is_unique_and_session_fk_helpers_and_normalizers(self):
+        class DummyDiag:
+            def __init__(self, sqlstate, constraint_name):
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+
+        class DummyOrig(Exception):
+            def __init__(self, sqlstate, constraint_name):
+                self.pgcode = sqlstate
+                self.sqlstate = sqlstate
+                self.constraint_name = constraint_name
+                self.diag = DummyDiag(sqlstate, constraint_name)
+
+        self.assertTrue(
+            SchoolClassService._is_unique_violation_error(
+                IntegrityError("stmt", {}, DummyOrig("23505", SchoolClassService.UNIQUE_INDEX_NAME))
+            )
+        )
+        self.assertFalse(
+            SchoolClassService._is_unique_violation_error(
+                IntegrityError("stmt", {}, DummyOrig("23505", "unrelated_unique_idx"))
+            )
+        )
+        for fk in SchoolClassService.SESSION_FK_CONSTRAINTS:
+            self.assertTrue(
+                SchoolClassService._is_session_fk_violation(
+                    IntegrityError("stmt", {}, DummyOrig("23503", fk))
+                )
+            )
+        self.assertFalse(
+            SchoolClassService._is_session_fk_violation(
+                IntegrityError("stmt", {}, DummyOrig("23503", "scratch_cards_school_class_id_fkey"))
+            )
+        )
+        self.assertEqual(SchoolClassService._normalize_and_validate_level("  js 1 "), "JS 1")
+        self.assertEqual(SchoolClassService._normalize_and_validate_arm("  Alpha "), "Alpha")
+        with self.assertRaises(ValueError):
+            SchoolClassService._normalize_and_validate_level("Invalid")
 
 
 if __name__ == "__main__":

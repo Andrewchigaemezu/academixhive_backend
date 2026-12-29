@@ -725,10 +725,11 @@ class TestStudentLifecycle(unittest.TestCase):
         test_pin = "123456789012"
         card = ScratchCard(
             school_id=self.school_a.id,
-            pin_hash=ScratchCardService.hash_pin(test_pin),
+            pin=test_pin,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(test_pin),
             academic_session_id=self.session_a.id,
             academic_term_id=self.term_a.id,
+            school_class_id=self.class_jss1a.id,
             student_id=self.student_1.id,
             status=ScratchCard.STATUS_ACTIVE,
             created_by=self.user_ict_a.id,
@@ -758,6 +759,7 @@ class TestStudentLifecycle(unittest.TestCase):
             download_token = ReportCardTokenService.create_download_token(
                 school_id=tc["school_id"],
                 student_id=tc["student_id"],
+                school_class_id=tc["school_class_id"],
                 academic_session_id=tc["academic_session_id"],
                 academic_term_id=tc["academic_term_id"],
                 student_term_result_id=tc["student_term_result_id"],
@@ -766,11 +768,13 @@ class TestStudentLifecycle(unittest.TestCase):
             token_claims = ReportCardTokenService.verify_download_token(download_token)
             self.assertEqual(token_claims["student_id"], self.student_1.id)
             self.assertEqual(token_claims["school_id"], self.school_a.id)
+            self.assertEqual(token_claims["school_class_id"], self.class_jss1a.id)
 
             # 5. Inactive student can retrieve report card for download using verified claims
             download_payload = PublicResultService.get_report_card_for_download(
                 school_id=token_claims["school_id"],
                 student_id=token_claims["student_id"],
+                school_class_id=token_claims["school_class_id"],
                 academic_session_id=token_claims["academic_session_id"],
                 academic_term_id=token_claims["academic_term_id"],
                 student_term_result_id=token_claims["student_term_result_id"],
@@ -823,10 +827,11 @@ class TestStudentLifecycle(unittest.TestCase):
         test_pin = "999888777666"
         card = ScratchCard(
             school_id=self.school_a.id,
-            pin_hash=ScratchCardService.hash_pin(test_pin),
+            pin=test_pin,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(test_pin),
             academic_session_id=self.session_a.id,
             academic_term_id=self.term_a.id,
+            school_class_id=self.class_jss1a.id,
             student_id=self.student_2.id,
             status=ScratchCard.STATUS_ACTIVE,
             created_by=self.user_ict_a.id,

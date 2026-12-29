@@ -11,6 +11,8 @@ from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.result_computation_run import ResultComputationRun
 from app.models.school import School
 from app.models.score_entry_suspension import ScoreEntrySuspension
+from app.models.scratch_card import ScratchCard
+from app.models.student_psychomotor_evaluation import StudentPsychomotorEvaluation
 from app.models.student_term_placement import StudentTermPlacement
 from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.user import User
@@ -21,6 +23,20 @@ from app.services.auth.target_school_resolver import TargetSchoolResolver
 
 class AcademicTermService:
     PERMISSION_NAME: str = "manage_academic_sessions"
+    PG_FOREIGN_KEY_VIOLATION_CODE: str = "23503"
+    PG_UNIQUE_VIOLATION_CODE: str = "23505"
+    SESSION_NUMBER_UNIQUE_INDEX: str = "uq_academic_term_session_number"
+    SESSION_NAME_CI_UNIQUE_INDEX: str = "uq_academic_term_session_name_ci"
+    DEPENDENT_FK_CONSTRAINTS: tuple[str, ...] = (
+        "student_term_placements_academic_term_id_fkey",
+        "subject_teacher_assignments_academic_term_id_fkey",
+        "form_teacher_assignments_academic_term_id_fkey",
+        "class_subject_offerings_academic_term_id_fkey",
+        "result_computation_runs_academic_term_id_fkey",
+        "score_entry_suspensions_academic_term_id_fkey",
+        "scratch_cards_academic_term_id_fkey",
+        "student_psychomotor_evaluations_academic_term_id_fkey",
+    )
 
     @classmethod
     def _validate_id(cls, value: Any, name: str) -> int:
@@ -130,6 +146,121 @@ class AcademicTermService:
         return user, fresh_school
 
     @classmethod
+    def _revalidate_caller_in_transaction(
+        cls,
+        actor_id: int,
+        locked_school: School,
+    ) -> User:
+        """
+        Refreshes the acting User from the database inside the active transaction
+        after acquiring the School FOR SHARE lock and revalidates active status,
+        platform SUPER_ADMIN ownership or school-bound membership, active-school
+        restrictions, and manage_academic_sessions permission against authoritative DB state.
+
+        Does NOT acquire User or UserRole row locks so AcademicTermService remains
+        deadlock-free with services that acquire School -> SchoolClass -> User
+        (FormTeacherService, SubjectTeacherService) and School -> Actor User ->
+        UserRole -> AcademicSession -> AcademicTerm (ScratchCardService,
+        StudentPsychomotorEvaluationService).
+        """
+        fresh_actor = db.session.get(User, actor_id, populate_existing=True)
+        if not fresh_actor:
+            raise ValueError("Calling user not found.")
+        resolved_actor = TargetSchoolResolver.resolve_calling_user(fresh_actor)
+        cls._enforce_school_access(user=resolved_actor, school=locked_school)
+        if not AuthorizationService.has_permission_for_school(
+            user=resolved_actor,
+            permission_name=cls.PERMISSION_NAME,
+            school_id=locked_school.id,
+        ):
+            raise PermissionError(
+                "User does not have permission to manage academic sessions for this school."
+            )
+        return resolved_actor
+
+    @classmethod
+    def _extract_pg_error_metadata(cls, exc: IntegrityError) -> Optional[Tuple[Optional[str], Optional[str], str]]:
+        orig = getattr(exc, "orig", None)
+        if orig is None:
+            return None
+
+        sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+        diag = getattr(orig, "diag", None)
+        if sqlstate is None and diag is not None:
+            sqlstate = getattr(diag, "sqlstate", None)
+
+        constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
+        if not constraint_name:
+            constraint_name = getattr(orig, "constraint_name", None)
+
+        return sqlstate, constraint_name, str(orig).lower()
+
+    @classmethod
+    def _is_dependent_fk_violation(cls, exc: IntegrityError) -> bool:
+        """
+        Returns True only when IntegrityError is a PostgreSQL foreign-key violation
+        (SQLSTATE 23503) referencing one of the eight tables that depend on
+        academic_terms.id. Unrelated IntegrityError failures return False so callers
+        re-raise them instead of misreporting them as dependency conflicts.
+        """
+        meta = cls._extract_pg_error_metadata(exc)
+        if meta is None:
+            return False
+        sqlstate, constraint_name, error_text = meta
+
+        if sqlstate != cls.PG_FOREIGN_KEY_VIOLATION_CODE:
+            return False
+
+        if constraint_name:
+            return constraint_name in cls.DEPENDENT_FK_CONSTRAINTS
+
+        return any(name in error_text for name in cls.DEPENDENT_FK_CONSTRAINTS)
+
+    @classmethod
+    def _translate_term_uniqueness_violation(
+        cls,
+        exc: IntegrityError,
+        valid_term_number: Optional[int] = None,
+        normalized_name: Optional[str] = None,
+    ) -> Optional[ValueError]:
+        """
+        Translates PostgreSQL unique-constraint violations (SQLSTATE 23505) for
+        uq_academic_term_session_number or uq_academic_term_session_name_ci into
+        clear business ValueErrors. Returns None for all other IntegrityErrors so
+        unrelated failures propagate unchanged.
+        """
+        meta = cls._extract_pg_error_metadata(exc)
+        if meta is None:
+            return None
+        sqlstate, constraint_name, error_text = meta
+
+        if sqlstate != cls.PG_UNIQUE_VIOLATION_CODE:
+            return None
+
+        if constraint_name:
+            matched_constraint = constraint_name
+        elif cls.SESSION_NUMBER_UNIQUE_INDEX in error_text:
+            matched_constraint = cls.SESSION_NUMBER_UNIQUE_INDEX
+        elif cls.SESSION_NAME_CI_UNIQUE_INDEX in error_text:
+            matched_constraint = cls.SESSION_NAME_CI_UNIQUE_INDEX
+        else:
+            return None
+
+        if matched_constraint == cls.SESSION_NUMBER_UNIQUE_INDEX:
+            if valid_term_number is not None:
+                return ValueError(f"Term number {valid_term_number} already exists for this academic session.")
+            return ValueError("Term number already exists for this academic session.")
+
+        if matched_constraint == cls.SESSION_NAME_CI_UNIQUE_INDEX:
+            if normalized_name is not None:
+                return ValueError(
+                    f"An academic term named '{normalized_name}' already exists for this academic session."
+                )
+            return ValueError("An academic term with this name already exists for this academic session.")
+
+        return None
+
+    @classmethod
     def _lock_session(cls, session_id: int, school_id: Optional[int] = None) -> AcademicSession:
         """
         Validates session_id and acquires an exclusive row-level lock on the AcademicSession.
@@ -224,7 +355,10 @@ class AcademicTermService:
         try:
             # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
-            cls._enforce_school_access(user=user, school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
             session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
             normalized_name = cls._normalize_name(name)
@@ -239,7 +373,7 @@ class AcademicTermService:
 
             existing_name = AcademicTerm.query.filter(
                 AcademicTerm.academic_session_id == session.id,
-                func.lower(AcademicTerm.name) == normalized_name.lower(),
+                func.lower(func.btrim(AcademicTerm.name)) == normalized_name.lower(),
             ).first()
             if existing_name:
                 raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
@@ -264,7 +398,18 @@ class AcademicTermService:
                 is_active=False,
             )
             db.session.add(term)
-            db.session.commit()
+            try:
+                db.session.commit()
+            except IntegrityError as exc:
+                db.session.rollback()
+                translated = cls._translate_term_uniqueness_violation(
+                    exc,
+                    valid_term_number=valid_term_number,
+                    normalized_name=normalized_name,
+                )
+                if translated is not None:
+                    raise translated from exc
+                raise
 
             return term
         except Exception:
@@ -377,18 +522,24 @@ class AcademicTermService:
         try:
             # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
-            cls._enforce_school_access(user=user, school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
             session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
             # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
             term = cls._lock_term_in_session(term_id=term_id, session_id=session.id)
+
+            normalized_name: Optional[str] = None
+            valid_term_number: Optional[int] = None
 
             if name is not None:
                 normalized_name = cls._normalize_name(name)
                 existing_name = AcademicTerm.query.filter(
                     AcademicTerm.academic_session_id == session.id,
                     AcademicTerm.id != term.id,
-                    func.lower(AcademicTerm.name) == normalized_name.lower(),
+                    func.lower(func.btrim(AcademicTerm.name)) == normalized_name.lower(),
                 ).first()
                 if existing_name:
                     raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
@@ -424,7 +575,18 @@ class AcademicTermService:
                 if end_date is not None:
                     term.end_date = effective_end_date
 
-            db.session.commit()
+            try:
+                db.session.commit()
+            except IntegrityError as exc:
+                db.session.rollback()
+                translated = cls._translate_term_uniqueness_violation(
+                    exc,
+                    valid_term_number=valid_term_number,
+                    normalized_name=normalized_name,
+                )
+                if translated is not None:
+                    raise translated from exc
+                raise
             return term
         except Exception:
             db.session.rollback()
@@ -467,7 +629,10 @@ class AcademicTermService:
         try:
             # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
-            cls._enforce_school_access(user=user, school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
             session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
             # 3. Acquire AcademicTerm row locks in deterministic ascending ID order
@@ -545,7 +710,10 @@ class AcademicTermService:
         try:
             # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
-            cls._enforce_school_access(user=user, school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
             session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
             # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
@@ -572,10 +740,10 @@ class AcademicTermService:
         - Revalidates school ownership/activity, session ownership, and term parent session under locks
         - Enforces manage_academic_sessions
         - Does NOT cascade-delete academic history
-        - Checks for dependent records: StudentTermPlacement, SubjectTeacherAssignment, FormTeacherAssignment, ClassSubjectOffering, ResultComputationRun, ScoreEntrySuspension
+        - Checks for dependent records: StudentTermPlacement, SubjectTeacherAssignment, FormTeacherAssignment, ClassSubjectOffering, ResultComputationRun, ScoreEntrySuspension, ScratchCard, StudentPsychomotorEvaluation
         - If dependencies exist, rejects deletion with a clear business-level error
         - If there are no dependent records, deletes and commits
-        - Handles concurrent FK insertions with IntegrityError rollback and business-level ValueError
+        - Handles concurrent FK insertions with IntegrityError rollback and translates dependent FK violations to ValueError
         - Returns True on successful deletion
         """
         caller = TargetSchoolResolver.resolve_calling_user(calling_user)
@@ -599,7 +767,10 @@ class AcademicTermService:
         try:
             # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
-            cls._enforce_school_access(user=user, school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
             session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
             # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
@@ -642,19 +813,37 @@ class AcademicTermService:
             if has_score_entry_suspensions:
                 dependencies.append("score entry suspensions")
 
+            has_scratch_cards = (
+                db.session.query(ScratchCard.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_scratch_cards:
+                dependencies.append("scratch cards")
+
+            has_psychomotor_evaluations = (
+                db.session.query(StudentPsychomotorEvaluation.id)
+                .filter_by(academic_term_id=term.id)
+                .first()
+                is not None
+            )
+            if has_psychomotor_evaluations:
+                dependencies.append("student psychomotor evaluations")
+
             if dependencies:
                 raise ValueError(
                     f"Cannot delete academic term with ID {term.id}: dependent {', '.join(dependencies)} exist."
                 )
 
+            target_term_id = term.id
             db.session.delete(term)
             try:
                 db.session.commit()
-            except IntegrityError:
+            except IntegrityError as exc:
                 db.session.rollback()
-                raise ValueError(
-                    f"Cannot delete academic term with ID {term.id}: dependent records exist."
-                )
+                if cls._is_dependent_fk_violation(exc):
+                    raise ValueError(
+                        f"Cannot delete academic term with ID {target_term_id}: dependent records exist."
+                    )
+                raise
 
             return True
         except Exception:

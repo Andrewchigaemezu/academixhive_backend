@@ -30,8 +30,8 @@ logger = logging.getLogger(__name__)
 
 class PublicResultService:
     """
-    Domain service managing public result verification and single-use
-    scratch card redemption for students and parents.
+    Domain service managing public result verification and reusable
+    class-scoped scratch card access for students and parents.
     """
 
     PIN_LENGTH: int = 12
@@ -98,23 +98,27 @@ class PublicResultService:
         pin: str,
     ) -> Dict[str, Any]:
         """
-        Atomically redeems a single-use scratch card for a public student result check:
+        Atomically verifies a reusable, context-locked scratch card for a public student result check:
         1. Validates input types and formats (rejects booleans, ensures 12-digit numeric PIN).
-        2. Acquires canonical root shared lock on School (FOR SHARE).
-        3. Derives HMAC-SHA256 fingerprint and acquires row-level lock (FOR UPDATE, populate_existing)
-           on ScratchCard, verifying ACTIVE status, PIN, school, and academic term.
-        4. Acquires compatible shared locks (FOR SHARE, populate_existing) in canonical order on
-           AcademicSession -> AcademicTerm -> SchoolClass and verifies hierarchy invariants.
-        5. Acquires row-level lock (FOR UPDATE, populate_existing) on active ResultComputationRun
+        2. Acquires canonical root shared lock on School (FOR SHARE) and discovers card context
+           via non-locking fingerprint lookup.
+        3. Acquires compatible shared locks (FOR SHARE, populate_existing) in canonical order on
+           AcademicSession -> AcademicTerm -> SchoolClass.
+        4. Acquires row-level lock (FOR UPDATE, populate_existing) on active ResultComputationRun
            for (school, session, term, class).
-        6. Acquires compatible shared locks (FOR SHARE, populate_existing) on Student ->
+        5. Acquires compatible shared locks (FOR SHARE, populate_existing) on Student ->
            StudentEnrollment -> StudentTermPlacement (ordered by id ASC), confirming registration
-           number, active enrollment, and current placement in the target school class.
-        7. Enforces ResultComputationRun is active and PUBLISHED.
-        8. Acquires row-level lock (FOR UPDATE, populate_existing) on StudentTermResult and enforces
-           is_access_blocked is False.
+           number and active session enrollment.
+        6. Acquires row-level lock (FOR UPDATE, populate_existing) on ScratchCard AFTER Student/placement
+           locks (matching ScratchCardService lifecycle lock ordering), verifying ACTIVE status,
+           PIN, school, academic session, academic term, and immutable class.
+        7. Enforces ResultComputationRun is active, PUBLISHED, and bound to card.school_class_id.
+        8. Acquires row-level lock (FOR UPDATE, populate_existing) on StudentTermResult, enforces
+           is_access_blocked is False, and verifies StudentTermResult's authoritative placement
+           belongs to card.school_class_id and card.academic_term_id.
         9. Assembles public-safe report card data from persisted entities and grading snapshot.
-        10. Transitions card to USED status via card.mark_used() and commits once atomically.
+        10. Records usage telemetry via card.record_use() without deactivating the card
+            (status remains ACTIVE) and commits once atomically.
         """
         # 1. Input validation
         cls._validate_pos_int(school_id, "school ID")
@@ -130,40 +134,42 @@ class PublicResultService:
             except ValueError:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 3. Derive PIN fingerprint and lock ScratchCard row (FOR UPDATE, populate_existing)
+            # 3. Derive PIN fingerprint and perform non-locking lookup to discover immutable context
             pin_fingerprint = ScratchCardService.generate_pin_fingerprint(cleaned_pin)
 
-            card = (
+            pre_card = (
                 db.session.query(ScratchCard)
-                .populate_existing()
                 .filter(ScratchCard.pin_fingerprint == pin_fingerprint)
-                .with_for_update()
                 .first()
             )
-
-            if not card:
+            if not pre_card:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 4. Check lifecycle status and verify credential (plaintext or legacy hash)
-            if card.status != ScratchCard.STATUS_ACTIVE:
+            if pre_card.status != ScratchCard.STATUS_ACTIVE:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
             if not ScratchCardService.verify_pin(
                 pin=cleaned_pin,
-                pin_hash=card.pin_hash,
-                stored_pin=card.pin,
+                stored_pin=pre_card.pin,
             ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 5. Verify card belongs to locked target school and supplied term
-            if card.school_id != school.id or card.academic_term_id != academic_term_id:
+            if (
+                pre_card.school_id != school.id
+                or pre_card.academic_term_id != academic_term_id
+                or pre_card.school_class_id != school_class_id
+            ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 6. Lock AcademicSession -> AcademicTerm -> SchoolClass in canonical order (FOR SHARE)
+            pre_card_id = pre_card.id
+            pre_session_id = pre_card.academic_session_id
+            pre_student_id = pre_card.student_id
+
+            # 4. Lock AcademicSession -> AcademicTerm -> SchoolClass in canonical order (FOR SHARE)
             session = (
                 db.session.query(AcademicSession)
                 .populate_existing()
-                .filter(AcademicSession.id == card.academic_session_id)
+                .filter(AcademicSession.id == pre_session_id)
                 .with_for_update(read=True)
                 .first()
             )
@@ -177,11 +183,7 @@ class PublicResultService:
                 .with_for_update(read=True)
                 .first()
             )
-            if (
-                not term
-                or term.academic_session_id != session.id
-                or card.academic_term_id != term.id
-            ):
+            if not term or term.academic_session_id != session.id:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
             school_class = (
@@ -198,7 +200,7 @@ class PublicResultService:
             ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 7. Lock active ResultComputationRun (FOR UPDATE, populate_existing) before student/placement locks
+            # 5. Lock active ResultComputationRun (FOR UPDATE, populate_existing) before student/placement locks
             #    to match StudentPlacementService & ResultComputationService lock ordering.
             run = (
                 db.session.query(ResultComputationRun)
@@ -214,12 +216,12 @@ class PublicResultService:
                 .first()
             )
 
-            # 8. Lock Student -> StudentEnrollment -> StudentTermPlacement (FOR SHARE, populate_existing)
+            # 6. Lock Student -> StudentEnrollment -> StudentTermPlacement (FOR SHARE, populate_existing)
             #    (inactive students retain historical result access if enrollment/placement match)
             student = (
                 db.session.query(Student)
                 .populate_existing()
-                .filter(Student.id == card.student_id)
+                .filter(Student.id == pre_student_id)
                 .with_for_update(read=True)
                 .first()
             )
@@ -255,23 +257,44 @@ class PublicResultService:
                 .with_for_update(read=True)
                 .all()
             )
-            current_placements = [p for p in term_placements if p.is_current]
-            if len(current_placements) != 1:
+            placements_by_id = {p.id: p for p in term_placements}
+            if not placements_by_id:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            placement = current_placements[0]
+            # 7. Acquire ScratchCard row lock (FOR UPDATE, populate_existing) AFTER Student/placement
+            #    to stay compatible with ScratchCardService lifecycle lock ordering.
+            card = (
+                db.session.query(ScratchCard)
+                .populate_existing()
+                .filter(ScratchCard.id == pre_card_id)
+                .with_for_update()
+                .first()
+            )
             if (
-                placement.student_enrollment_id != enrollment.id
-                or placement.academic_term_id != term.id
-                or placement.school_class_id != school_class.id
+                not card
+                or card.status != ScratchCard.STATUS_ACTIVE
+                or card.pin_fingerprint != pin_fingerprint
+                or not ScratchCardService.verify_pin(pin=cleaned_pin, stored_pin=card.pin)
+                or card.school_id != school.id
+                or card.student_id != student.id
+                or card.academic_session_id != session.id
+                or card.academic_term_id != term.id
+                or card.school_class_id != school_class.id
             ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 9. Verify locked computation run is published
+            # 9. Verify locked computation run is published and strictly matches card context
             if not run or not run.is_active or run.status != ResultComputationRun.STATUS_PUBLISHED:
                 raise ValueError(cls.UNPUBLISHED_RESULT_ERROR)
+            if (
+                run.school_id != card.school_id
+                or run.academic_session_id != card.academic_session_id
+                or run.academic_term_id != card.academic_term_id
+                or run.school_class_id != card.school_class_id
+            ):
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 10. Lock StudentTermResult (FOR UPDATE, populate_existing) and enforce access-block check
+            # 10. Lock StudentTermResult (FOR UPDATE, populate_existing) and enforce placement & access-block checks
             term_result = (
                 db.session.query(StudentTermResult)
                 .populate_existing()
@@ -285,10 +308,24 @@ class PublicResultService:
             if not term_result:
                 raise ValueError(cls.UNPUBLISHED_RESULT_ERROR)
 
+            if term_result.student_enrollment_id != enrollment.id:
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
+            authoritative_placement = placements_by_id.get(
+                term_result.student_term_placement_id
+            )
+            if (
+                not authoritative_placement
+                or authoritative_placement.student_enrollment_id != enrollment.id
+                or authoritative_placement.academic_term_id != card.academic_term_id
+                or authoritative_placement.school_class_id != card.school_class_id
+            ):
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
             if term_result.is_access_blocked:
                 raise ValueError(cls.BLOCKED_RESULT_ERROR)
 
-            # 11. Assemble public-safe report card data before mutating card state
+            # 11. Assemble public-safe report card data before recording usage telemetry
             report_card_payload = cls._assemble_report_card_payload(
                 school=school,
                 session=session,
@@ -299,8 +336,8 @@ class PublicResultService:
                 term_result=term_result,
             )
 
-            # 12. Transition card to USED
-            card.mark_used()
+            # 12. Record reusable verification usage without deactivating card
+            card.record_use()
 
             # 13. Commit transaction
             db.session.commit()
@@ -310,6 +347,7 @@ class PublicResultService:
                 "token_context": {
                     "school_id": school.id,
                     "student_id": student.id,
+                    "school_class_id": school_class.id,
                     "academic_session_id": session.id,
                     "academic_term_id": term.id,
                     "student_term_result_id": term_result.id,
@@ -341,6 +379,7 @@ class PublicResultService:
         cls,
         school_id: int,
         student_id: int,
+        school_class_id: int,
         academic_session_id: int,
         academic_term_id: int,
         student_term_result_id: int,
@@ -349,18 +388,23 @@ class PublicResultService:
         """
         Securely retrieves and reconstructs an authoritative report card payload
         for PDF generation using verified token identifiers:
-        1. Validates all six identifiers as positive integers (rejecting booleans).
+        1. Validates all seven identifiers as positive integers (rejecting booleans).
         2. Acquires canonical root lock on School (FOR SHARE) before any child locks.
-        3. Acquires row-level lock (FOR UPDATE, populate_existing) on ScratchCard and verifies STATUS_USED and token context match.
-        4. Locks/refreshes AcademicSession and AcademicTerm (FOR SHARE, populate_existing), verifying school/session/term links.
-        5. Resolves target run and class IDs from StudentTermResult, locks SchoolClass (FOR SHARE, populate_existing),
-           then locks ResultComputationRun (FOR UPDATE, populate_existing).
-        6. Locks/refreshes Student (FOR SHARE, populate_existing; without requiring is_active) and
-           StudentTermResult (FOR UPDATE, populate_existing), enforcing published run and is_access_blocked is False.
+        3. Acquires row-level lock (FOR UPDATE, populate_existing) on ScratchCard and verifies
+           STATUS_ACTIVE and complete token context match (including school_class_id).
+        4. Locks/refreshes AcademicSession and AcademicTerm (FOR SHARE, populate_existing),
+           verifying school/session/term links.
+        5. Resolves target run and class IDs from StudentTermResult, locks SchoolClass
+           (FOR SHARE, populate_existing) matching card.school_class_id, then locks
+           ResultComputationRun (FOR UPDATE, populate_existing).
+        6. Locks/refreshes Student -> StudentEnrollment -> StudentTermPlacement (FOR SHARE)
+           and StudentTermResult (FOR UPDATE, populate_existing), enforcing published run,
+           immutable placement class match, and is_access_blocked is False.
         7. Reconstructs and returns the public report card payload via _assemble_report_card_payload().
         """
         cls._validate_pos_int(school_id, "school ID")
         cls._validate_pos_int(student_id, "student ID")
+        cls._validate_pos_int(school_class_id, "school class ID")
         cls._validate_pos_int(academic_session_id, "academic session ID")
         cls._validate_pos_int(academic_term_id, "academic term ID")
         cls._validate_pos_int(student_term_result_id, "student term result ID")
@@ -373,26 +417,7 @@ class PublicResultService:
             except ValueError:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 2. Row-level lock on ScratchCard record (populate_existing=True)
-            card = (
-                db.session.query(ScratchCard)
-                .populate_existing()
-                .filter(ScratchCard.id == scratch_card_id)
-                .with_for_update()
-                .first()
-            )
-            if not card or card.status != ScratchCard.STATUS_USED:
-                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
-
-            if (
-                card.school_id != school.id
-                or card.student_id != student_id
-                or card.academic_session_id != academic_session_id
-                or card.academic_term_id != academic_term_id
-            ):
-                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
-
-            # 3. Lock/refresh AcademicSession and AcademicTerm in canonical order
+            # 2. Lock/refresh AcademicSession and AcademicTerm in canonical order
             session = (
                 db.session.query(AcademicSession)
                 .populate_existing()
@@ -413,7 +438,7 @@ class PublicResultService:
             if not term or term.academic_session_id != session.id:
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 4. Pre-lookup StudentTermResult's computation_run_id and SchoolClass ID so canonical
+            # 3. Pre-lookup StudentTermResult's computation_run_id and SchoolClass ID so canonical
             #    SchoolClass -> ResultComputationRun lock ordering is preserved
             run_lookup = (
                 db.session.query(
@@ -435,7 +460,10 @@ class PublicResultService:
 
             run_id, lookup_class_id = run_lookup
 
-            # 5. Lock/refresh SchoolClass (FOR SHARE, populate_existing) before ResultComputationRun
+            if lookup_class_id != school_class_id:
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
+            # 4. Lock/refresh SchoolClass (FOR SHARE, populate_existing) before ResultComputationRun
             school_class = (
                 db.session.query(SchoolClass)
                 .populate_existing()
@@ -447,10 +475,11 @@ class PublicResultService:
                 not school_class
                 or school_class.school_id != school.id
                 or school_class.academic_session_id != session.id
+                or school_class.id != school_class_id
             ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 6. Row-level lock on ResultComputationRun record (populate_existing=True)
+            # 5. Row-level lock on ResultComputationRun record (populate_existing=True)
             run = (
                 db.session.query(ResultComputationRun)
                 .populate_existing()
@@ -469,7 +498,8 @@ class PublicResultService:
             ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
-            # 7. Lock/refresh Student (preserves historical access for inactive students)
+            # 7. Lock/refresh Student -> StudentEnrollment -> StudentTermPlacement
+            #    (preserves historical access for inactive students)
             student = (
                 db.session.query(Student)
                 .populate_existing()
@@ -478,6 +508,52 @@ class PublicResultService:
                 .first()
             )
             if not student or student.school_id != school.id:
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
+            enrollment = (
+                db.session.query(StudentEnrollment)
+                .populate_existing()
+                .filter(
+                    StudentEnrollment.student_id == student.id,
+                    StudentEnrollment.academic_session_id == session.id,
+                )
+                .order_by(StudentEnrollment.id.asc())
+                .with_for_update(read=True)
+                .first()
+            )
+            if not enrollment or enrollment.status != "active":
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
+            term_placements = (
+                db.session.query(StudentTermPlacement)
+                .populate_existing()
+                .filter(
+                    StudentTermPlacement.student_enrollment_id == enrollment.id,
+                    StudentTermPlacement.academic_term_id == term.id,
+                )
+                .order_by(StudentTermPlacement.id.asc())
+                .with_for_update(read=True)
+                .all()
+            )
+            placements_by_id = {p.id: p for p in term_placements}
+
+            # 7. Row-level lock on ScratchCard AFTER Student/placement locks (matching ScratchCardService)
+            card = (
+                db.session.query(ScratchCard)
+                .populate_existing()
+                .filter(ScratchCard.id == scratch_card_id)
+                .with_for_update()
+                .first()
+            )
+            if (
+                not card
+                or card.status != ScratchCard.STATUS_ACTIVE
+                or card.school_id != school.id
+                or card.student_id != student.id
+                or card.school_class_id != school_class.id
+                or card.academic_session_id != session.id
+                or card.academic_term_id != term.id
+            ):
                 raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
             # 8. Row-level lock on StudentTermResult record (populate_existing=True)
@@ -490,6 +566,20 @@ class PublicResultService:
             )
             if not term_result or term_result.student_id != student.id or term_result.computation_run_id != run.id:
                 raise ValueError(cls.UNPUBLISHED_RESULT_ERROR)
+
+            if term_result.student_enrollment_id != enrollment.id:
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
+
+            authoritative_placement = placements_by_id.get(
+                term_result.student_term_placement_id
+            )
+            if (
+                not authoritative_placement
+                or authoritative_placement.student_enrollment_id != enrollment.id
+                or authoritative_placement.academic_term_id != card.academic_term_id
+                or authoritative_placement.school_class_id != card.school_class_id
+            ):
+                raise ValueError(cls.GENERIC_REDEMPTION_ERROR)
 
             if term_result.is_access_blocked:
                 raise ValueError(cls.BLOCKED_RESULT_ERROR)

@@ -52,6 +52,7 @@ from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode, VerificationPurpose
 from app.services.academic.school_service import SchoolService
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.academic.score_entry_suspension_service import ScoreEntrySuspensionService
 from app.services.academic.session_service import AcademicSessionService
 from app.services.academic.student_service import StudentService
@@ -60,6 +61,7 @@ from app.services.academic.subject_teacher_service import SubjectTeacherService
 from app.services.auth.auth_service import AuthService
 from app.services.auth.school_access_code_service import ConflictError
 from app.services.result.public_result_service import PublicResultService
+from app.services.result.result_computation_service import ResultComputationService
 from app.services.result.scratch_card_service import ScratchCardService
 
 
@@ -408,9 +410,10 @@ class TestSchoolDeletion(unittest.TestCase):
         card = ScratchCard(
             school_id=school.id,
             student_id=student.id,
+            school_class_id=sc.id,
             academic_session_id=session.id,
             academic_term_id=term.id,
-            pin_hash=ScratchCardService.hash_pin(pin_raw),
+            pin=pin_raw,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin_raw),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=user_p.id,
@@ -2423,48 +2426,41 @@ class TestSchoolDeletion(unittest.TestCase):
     def test_43_deactivation_financial_preservation_and_concurrent_scratch_card_write(self):
         """
         Verifies:
-        1. Deactivation preserves ACTIVE, USED, and REVOKED ScratchCard records and timestamps,
-           while blocked provenance deletion leaves all ScratchCard records untouched.
-        2. Concurrent SchoolService.delete_school() vs ScratchCardService.generate_scratch_card()
+        1. Deactivation preserves ACTIVE (including usage metrics) and REVOKED ScratchCard
+           records and timestamps, while blocked provenance deletion leaves all ScratchCard
+           records untouched.
+        2. Concurrent SchoolService.delete_school() vs SUPER_ADMIN ScratchCardService.generate_scratch_card()
            never leaves partial deletions or orphaned ScratchCard rows.
         """
-        # Part 1: Provenanced school with ACTIVE, USED, and REVOKED ScratchCards
+        # Part 1: Provenanced school with ACTIVE (used twice) and REVOKED ScratchCards
         prov = self._create_populated_test_school("fin_pres_43", with_approved_application=True)
         prov_school_id = prov["school_id"]
         prov_school_name = prov["school_name"]
 
         now = datetime.now(timezone.utc)
-        used_pin = ScratchCardService.generate_pin()
+        existing_active = ScratchCard.query.filter_by(school_id=prov_school_id, status=ScratchCard.STATUS_ACTIVE).first()
+        self.assertIsNotNone(existing_active)
+        existing_active.record_use(now - timedelta(minutes=2))
+        existing_active.record_use(now - timedelta(minutes=1))
+        active_id = existing_active.id
+
         revoked_pin = ScratchCardService.generate_pin()
-        card_used = ScratchCard(
-            school_id=prov_school_id,
-            student_id=prov["student_id"],
-            academic_session_id=prov["session_id"],
-            academic_term_id=prov["term_id"],
-            pin=used_pin,
-            pin_hash=None,
-            pin_fingerprint=ScratchCardService.generate_pin_fingerprint(used_pin),
-            status=ScratchCard.STATUS_USED,
-            created_by=prov["principal_id"],
-            created_at=now - timedelta(minutes=5),
-            used_at=now,
-        )
         card_revoked = ScratchCard(
             school_id=prov_school_id,
             student_id=prov["student_id"],
+            school_class_id=prov["class_id"],
             academic_session_id=prov["session_id"],
             academic_term_id=prov["term_id"],
             pin=revoked_pin,
-            pin_hash=None,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(revoked_pin),
             status=ScratchCard.STATUS_REVOKED,
-            created_by=prov["principal_id"],
+            created_by=self.user_super_admin.id,
             created_at=now - timedelta(minutes=5),
             revoked_at=now,
         )
-        db.session.add_all([card_used, card_revoked])
+        db.session.add(card_revoked)
         db.session.commit()
-        used_id, revoked_id = card_used.id, card_revoked.id
+        revoked_id = card_revoked.id
 
         # Deactivation succeeds and preserves all ScratchCard states and timestamps
         deactivated = SchoolService.deactivate_school(self.user_super_admin, prov_school_id)
@@ -2472,26 +2468,30 @@ class TestSchoolDeletion(unittest.TestCase):
         # Reactivate & confirm cards remain intact
         SchoolService.reactivate_school(self.user_super_admin, prov_school_id)
         db.session.expire_all()
-        self.assertEqual(ScratchCard.query.filter_by(school_id=prov_school_id).count(), 3)
-        self.assertEqual(db.session.get(ScratchCard, used_id).status, ScratchCard.STATUS_USED)
-        self.assertIsNotNone(db.session.get(ScratchCard, used_id).used_at)
+        self.assertEqual(ScratchCard.query.filter_by(school_id=prov_school_id).count(), 2)
+        refreshed_active = db.session.get(ScratchCard, active_id)
+        self.assertEqual(refreshed_active.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(refreshed_active.usage_count, 2)
+        self.assertIsNotNone(refreshed_active.first_used_at)
+        self.assertIsNotNone(refreshed_active.last_used_at)
         self.assertEqual(db.session.get(ScratchCard, revoked_id).status, ScratchCard.STATUS_REVOKED)
         self.assertIsNotNone(db.session.get(ScratchCard, revoked_id).revoked_at)
 
-        # Permanent deletion blocked by provenance; all 3 ScratchCards untouched
+        # Permanent deletion blocked by provenance; all 2 ScratchCards untouched
         with self.assertRaises(ConflictError):
             SchoolService.delete_school(self.user_super_admin, prov_school_id, prov_school_name)
         db.session.expire_all()
         self.assertIsNotNone(db.session.get(School, prov_school_id))
-        self.assertEqual(ScratchCard.query.filter_by(school_id=prov_school_id).count(), 3)
+        self.assertEqual(ScratchCard.query.filter_by(school_id=prov_school_id).count(), 2)
 
-        # Part 2: Concurrent delete_school() vs ScratchCardService.generate_scratch_card()
+        # Part 2: Concurrent delete_school() vs SUPER_ADMIN ScratchCardService.generate_scratch_card()
         conc = self._create_populated_test_school("fin_conc_43")
         c_school_id = conc["school_id"]
         c_school_name = conc["school_name"]
-        c_ict_id = conc["user_ids"][1]
         c_student_id = conc["student_id"]
         c_session_id = conc["session_id"]
+        c_enr_id = conc["enrollment_id"]
+        c_class_id = conc["class_id"]
         c_term2 = AcademicTerm(
             academic_session_id=c_session_id,
             term_number=2,
@@ -2501,6 +2501,16 @@ class TestSchoolDeletion(unittest.TestCase):
             is_active=False,
         )
         db.session.add(c_term2)
+        db.session.flush()
+        db.session.add(
+            StudentTermPlacement(
+                student_enrollment_id=c_enr_id,
+                academic_term_id=c_term2.id,
+                school_class_id=c_class_id,
+                placement_date=date(2099, 1, 10),
+                is_current=True,
+            )
+        )
         db.session.commit()
         c_term2_id = c_term2.id
         super_admin_id = self.user_super_admin.id
@@ -2528,7 +2538,7 @@ class TestSchoolDeletion(unittest.TestCase):
                 try:
                     barrier.wait(timeout=10)
                     card, _pin = ScratchCardService.generate_scratch_card(
-                        calling_user=c_ict_id,
+                        calling_user=super_admin_id,
                         school_id=c_school_id,
                         student_id=c_student_id,
                         academic_session_id=c_session_id,
@@ -3076,6 +3086,324 @@ class TestSchoolDeletion(unittest.TestCase):
             db.session.commit()
             if db.session.get(School, t_school_id):
                 SchoolService.delete_school(self.user_super_admin, t_school_id, t_school_name)
+
+    def _ensure_block_result_access_permission_for_principal(self):
+        perm = Permission.query.filter_by(name=ResultComputationService.PERMISSION_BLOCK_ACCESS).first()
+        if not perm:
+            perm = Permission(
+                name=ResultComputationService.PERMISSION_BLOCK_ACCESS,
+                description="Block or unblock student term result access",
+            )
+            db.session.add(perm)
+            db.session.flush()
+        rp = RolePermission.query.filter_by(
+            role_id=self.role_principal.id,
+            permission_id=perm.id,
+        ).first()
+        if not rp:
+            db.session.add(
+                RolePermission(role_id=self.role_principal.id, permission_id=perm.id)
+            )
+        db.session.commit()
+
+    def test_49_concurrent_access_block_and_deactivate_school_serialize_atomically(self):
+        """
+        Concurrency test on PostgreSQL:
+        1. set_term_result_access_block() passes unlocked pre-lock checks while school is active,
+           then blocks on School FOR SHARE while deactivate_school() holds School FOR UPDATE and
+           commits is_active=False. Once released, set_term_result_access_block() revalidates the
+           locked school and rejects the school-bound caller with PermissionError, leaving
+           is_access_blocked=False and school.is_active=False.
+        2. When set_term_result_access_block() acquires School FOR SHARE first and pauses before
+           commit, deactivate_school() blocks on School FOR UPDATE until set_term_result_access_block()
+           commits is_access_blocked=True, then commits is_active=False (serializing cleanly with
+           final state school.is_active=False and is_access_blocked=True).
+        """
+        import time
+
+        self._ensure_block_result_access_permission_for_principal()
+        tgt = self._create_populated_test_school("conc_blk_deact_49")
+        c_school_id = tgt["school_id"]
+        c_school_name = tgt["school_name"]
+        c_principal_id = tgt["principal_id"]
+        c_term_result_id = tgt["term_result_id"]
+        super_admin_id = self.user_super_admin.id
+
+        try:
+            # Scenario 1: deactivate_school holds School FOR UPDATE before set_term_result_access_block locks School FOR SHARE
+            deact_locked = threading.Event()
+            prelock_passed = threading.Event()
+            orig_lock_shared = ScoreEntryControlLockService.lock_school_shared
+            orig_reverify = SchoolService._reverify_super_admin_in_transaction
+
+            def hook_wait_before_shared(school_id):
+                if school_id == c_school_id:
+                    prelock_passed.set()
+                    self.assertTrue(deact_locked.wait(timeout=10))
+                return orig_lock_shared(school_id)
+
+            def hook_reverify_in_deact(actor_id, denied_message):
+                auth_user = orig_reverify(actor_id, denied_message)
+                deact_locked.set()
+                time.sleep(0.35)
+                return auth_user
+
+            def deactivate_first_worker():
+                with self.app.app_context():
+                    try:
+                        self.assertTrue(prelock_passed.wait(timeout=10))
+                        school = SchoolService.deactivate_school(super_admin_id, c_school_id)
+                        return ("DEACT_OK", school.is_active)
+                    except Exception as exc:
+                        db.session.rollback()
+                        return ("DEACT_ERR", type(exc).__name__, str(exc))
+                    finally:
+                        db.session.remove()
+
+            def block_after_deact_worker():
+                with self.app.app_context():
+                    try:
+                        res = ResultComputationService.set_term_result_access_block(
+                            calling_user=c_principal_id,
+                            term_result_id=c_term_result_id,
+                            is_access_blocked=True,
+                            school_id=c_school_id,
+                        )
+                        return ("BLOCK_OK", res.is_access_blocked)
+                    except PermissionError as exc:
+                        db.session.rollback()
+                        return ("BLOCK_REJECTED", str(exc))
+                    except Exception as exc:
+                        db.session.rollback()
+                        return ("BLOCK_ERR", type(exc).__name__, str(exc))
+                    finally:
+                        db.session.remove()
+
+            with (
+                patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_wait_before_shared),
+                patch.object(SchoolService, "_reverify_super_admin_in_transaction", side_effect=hook_reverify_in_deact),
+            ):
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    f_blk = executor.submit(block_after_deact_worker)
+                    f_deact = executor.submit(deactivate_first_worker)
+                    deact_res = f_deact.result(timeout=20)
+                    blk_res = f_blk.result(timeout=20)
+
+            self.assertEqual(deact_res, ("DEACT_OK", False), f"Unexpected deact result: {deact_res}")
+            self.assertEqual(blk_res[0], "BLOCK_REJECTED", f"Expected PermissionError rejection, got: {blk_res}")
+            self.assertIn("deactivated", blk_res[1].lower())
+            db.session.expire_all()
+            self.assertFalse(db.session.get(School, c_school_id).is_active)
+            self.assertFalse(db.session.get(StudentTermResult, c_term_result_id).is_access_blocked)
+
+            # Scenario 2: Reactivate school, then set_term_result_access_block holds School FOR SHARE first
+            SchoolService.reactivate_school(super_admin_id, c_school_id)
+            db.session.commit()
+
+            block_holding_lock = threading.Event()
+
+            def hook_hold_shared(school_id):
+                locked = orig_lock_shared(school_id)
+                if school_id == c_school_id:
+                    block_holding_lock.set()
+                    time.sleep(0.35)
+                return locked
+
+            def block_first_worker():
+                with self.app.app_context():
+                    try:
+                        res = ResultComputationService.set_term_result_access_block(
+                            calling_user=c_principal_id,
+                            term_result_id=c_term_result_id,
+                            is_access_blocked=True,
+                            school_id=c_school_id,
+                        )
+                        return ("BLOCK_OK", res.is_access_blocked)
+                    except Exception as exc:
+                        db.session.rollback()
+                        return ("BLOCK_ERR", type(exc).__name__, str(exc))
+                    finally:
+                        db.session.remove()
+
+            def deactivate_second_worker():
+                with self.app.app_context():
+                    try:
+                        self.assertTrue(block_holding_lock.wait(timeout=10))
+                        school = SchoolService.deactivate_school(super_admin_id, c_school_id)
+                        return ("DEACT_OK", school.is_active)
+                    except Exception as exc:
+                        db.session.rollback()
+                        return ("DEACT_ERR", type(exc).__name__, str(exc))
+                    finally:
+                        db.session.remove()
+
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_hold_shared):
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    f_blk2 = executor.submit(block_first_worker)
+                    f_deact2 = executor.submit(deactivate_second_worker)
+                    blk2_res = f_blk2.result(timeout=20)
+                    deact2_res = f_deact2.result(timeout=20)
+
+            self.assertEqual(blk2_res, ("BLOCK_OK", True), f"Unexpected block result: {blk2_res}")
+            self.assertEqual(deact2_res, ("DEACT_OK", False), f"Unexpected deact result: {deact2_res}")
+            db.session.expire_all()
+            self.assertFalse(db.session.get(School, c_school_id).is_active)
+            self.assertTrue(db.session.get(StudentTermResult, c_term_result_id).is_access_blocked)
+        finally:
+            if db.session.get(School, c_school_id):
+                SchoolService.delete_school(super_admin_id, c_school_id, c_school_name)
+
+    def test_50_concurrent_access_block_and_delete_school_serialize_atomically(self):
+        """
+        Concurrency test on PostgreSQL:
+        1. set_term_result_access_block() acquires School FOR SHARE first and holds it briefly;
+           SchoolService.delete_school() blocks on School FOR UPDATE until the block update commits,
+           then deletes the school and StudentTermResult cleanly with zero orphans or deadlocks.
+        2. delete_school() holds School FOR UPDATE while set_term_result_access_block() passes
+           unlocked pre-lookup and blocks on School FOR SHARE; once deletion commits,
+           set_term_result_access_block() rejects cleanly with ValueError without leaving stale rows.
+        """
+        import time
+
+        self._ensure_block_result_access_permission_for_principal()
+        super_admin_id = self.user_super_admin.id
+        orig_lock_shared = ScoreEntryControlLockService.lock_school_shared
+
+        # Scenario 1: set_term_result_access_block holds School FOR SHARE before delete_school acquires School FOR UPDATE
+        tgt1 = self._create_populated_test_school("conc_blk_del1_50")
+        s1_id = tgt1["school_id"]
+        s1_name = tgt1["school_name"]
+        s1_principal_id = tgt1["principal_id"]
+        s1_tr_id = tgt1["term_result_id"]
+
+        blk1_locked = threading.Event()
+
+        def hook_hold_shared_del1(school_id):
+            locked = orig_lock_shared(school_id)
+            if school_id == s1_id:
+                blk1_locked.set()
+                time.sleep(0.35)
+            return locked
+
+        def block_first_s1():
+            with self.app.app_context():
+                try:
+                    res = ResultComputationService.set_term_result_access_block(
+                        calling_user=s1_principal_id,
+                        term_result_id=s1_tr_id,
+                        is_access_blocked=True,
+                        school_id=s1_id,
+                    )
+                    return ("BLOCK_OK", res.is_access_blocked)
+                except Exception as exc:
+                    db.session.rollback()
+                    return ("BLOCK_ERR", type(exc).__name__, str(exc))
+                finally:
+                    db.session.remove()
+
+        def delete_second_s1():
+            with self.app.app_context():
+                try:
+                    self.assertTrue(blk1_locked.wait(timeout=10))
+                    res = SchoolService.delete_school(super_admin_id, s1_id, s1_name)
+                    return ("DELETE_OK", res["deleted"])
+                except Exception as exc:
+                    db.session.rollback()
+                    return ("DELETE_ERR", type(exc).__name__, str(exc))
+                finally:
+                    db.session.remove()
+
+        try:
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_hold_shared_del1):
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    f_blk1 = executor.submit(block_first_s1)
+                    f_del1 = executor.submit(delete_second_s1)
+                    blk1_res = f_blk1.result(timeout=20)
+                    del1_res = f_del1.result(timeout=20)
+
+            self.assertEqual(blk1_res, ("BLOCK_OK", True), f"Unexpected block result: {blk1_res}")
+            self.assertEqual(del1_res, ("DELETE_OK", True), f"Unexpected delete result: {del1_res}")
+            db.session.expire_all()
+            self.assertIsNone(db.session.get(School, s1_id))
+            self.assertEqual(StudentTermResult.query.filter_by(id=s1_tr_id).count(), 0)
+        finally:
+            if db.session.get(School, s1_id):
+                SchoolService.delete_school(super_admin_id, s1_id, s1_name)
+
+        # Scenario 2: delete_school locks School FOR UPDATE first; set_term_result_access_block blocks on School FOR SHARE
+        tgt2 = self._create_populated_test_school("conc_blk_del2_50")
+        s2_id = tgt2["school_id"]
+        s2_name = tgt2["school_name"]
+        s2_principal_id = tgt2["principal_id"]
+        s2_tr_id = tgt2["term_result_id"]
+
+        prelock_ready = threading.Event()
+        delete_locked = threading.Event()
+        orig_reverify_del = SchoolService._reverify_super_admin_in_transaction
+
+        def hook_wait_during_delete(school_id):
+            if school_id == s2_id:
+                prelock_ready.set()
+                self.assertTrue(delete_locked.wait(timeout=10))
+            return orig_lock_shared(school_id)
+
+        def hook_reverify_in_delete(actor_id, denied_message):
+            auth_user = orig_reverify_del(actor_id, denied_message)
+            delete_locked.set()
+            time.sleep(0.35)
+            return auth_user
+
+        def delete_first_s2():
+            with self.app.app_context():
+                try:
+                    self.assertTrue(prelock_ready.wait(timeout=10))
+                    res = SchoolService.delete_school(super_admin_id, s2_id, s2_name)
+                    return ("DELETE_OK", res["deleted"])
+                except Exception as exc:
+                    db.session.rollback()
+                    return ("DELETE_ERR", type(exc).__name__, str(exc))
+                finally:
+                    db.session.remove()
+
+        def block_after_delete_s2():
+            with self.app.app_context():
+                try:
+                    res = ResultComputationService.set_term_result_access_block(
+                        calling_user=s2_principal_id,
+                        term_result_id=s2_tr_id,
+                        is_access_blocked=True,
+                        school_id=s2_id,
+                    )
+                    return ("BLOCK_OK", res.is_access_blocked)
+                except ValueError as exc:
+                    db.session.rollback()
+                    return ("BLOCK_NOT_FOUND", str(exc))
+                except Exception as exc:
+                    db.session.rollback()
+                    return ("BLOCK_ERR", type(exc).__name__, str(exc))
+                finally:
+                    db.session.remove()
+
+        try:
+            with (
+                patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_wait_during_delete),
+                patch.object(SchoolService, "_reverify_super_admin_in_transaction", side_effect=hook_reverify_in_delete),
+            ):
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    f_blk2 = executor.submit(block_after_delete_s2)
+                    f_del2 = executor.submit(delete_first_s2)
+                    del2_res = f_del2.result(timeout=20)
+                    blk2_res = f_blk2.result(timeout=20)
+
+            self.assertEqual(del2_res, ("DELETE_OK", True), f"Unexpected delete result: {del2_res}")
+            self.assertEqual(blk2_res[0], "BLOCK_NOT_FOUND", f"Expected ValueError not-found rejection, got: {blk2_res}")
+            self.assertIn("not found", blk2_res[1].lower())
+            db.session.expire_all()
+            self.assertIsNone(db.session.get(School, s2_id))
+            self.assertEqual(StudentTermResult.query.filter_by(id=s2_tr_id).count(), 0)
+        finally:
+            if db.session.get(School, s2_id):
+                SchoolService.delete_school(super_admin_id, s2_id, s2_name)
 
 
 

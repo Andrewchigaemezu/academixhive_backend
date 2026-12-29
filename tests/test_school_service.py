@@ -627,6 +627,66 @@ class TestSchoolService(unittest.TestCase):
         self.assertEqual(db.session.get(School, self.school_alpha.id).owner_id, initial_owner_alpha)
         self.assertEqual(db.session.get(School, self.school_beta.id).owner_id, initial_owner_beta)
 
+    def test_20_get_school_rejects_user_with_malformed_cross_school_role(self):
+        """
+        get_school(): user belonging to School Alpha (User.school_id = Alpha)
+        with a malformed school-scoped role assignment for School Beta
+        must be rejected from accessing School Beta.
+        """
+        malformed_user = User(
+            full_name="Cross Scope Teacher",
+            email="cross_scope_teacher_svc@test.com",
+            phone="08089999031",
+            school_id=self.school_alpha.id,
+            password_hash=generate_password_hash(self.test_password),
+            is_active=True,
+        )
+        db.session.add(malformed_user)
+        db.session.flush()
+
+        role_a_teacher = UserRole(
+            user_id=malformed_user.id,
+            role_id=self.role_teacher.id,
+            school_id=self.school_alpha.id,
+        )
+        malformed_role_b_principal = UserRole(
+            user_id=malformed_user.id,
+            role_id=self.role_principal.id,
+            school_id=self.school_beta.id,
+        )
+        malformed_role_b_sa = UserRole(
+            user_id=malformed_user.id,
+            role_id=self.role_super_admin.id,
+            school_id=self.school_beta.id,
+        )
+        db.session.add_all([role_a_teacher, malformed_role_b_principal, malformed_role_b_sa])
+        db.session.commit()
+
+        malformed_user_id = malformed_user.id
+        try:
+            # Both ORM User instance and integer ID must reject access to School Beta
+            for caller in (malformed_user, malformed_user_id):
+                with self.assertRaises(PermissionError):
+                    SchoolService.get_school(
+                        calling_user=caller,
+                        school_id=self.school_beta.id,
+                    )
+
+            # Accessing own school (Alpha) still requires valid manage_school permission in Alpha
+            with self.assertRaises(PermissionError):
+                SchoolService.get_school(
+                    calling_user=malformed_user_id,
+                    school_id=self.school_alpha.id,
+                )
+        finally:
+            db.session.query(UserRole).filter_by(user_id=malformed_user_id).delete(
+                synchronize_session=False
+            )
+            db.session.query(User).filter_by(id=malformed_user_id).delete(
+                synchronize_session=False
+            )
+            db.session.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -333,19 +333,24 @@ class TestPublicResultRoutes(unittest.TestCase):
     def tearDownClass(cls):
         teardown_isolated_schema(cls)
 
+    def setUp(self):
+        db.session.rollback()
+        ScratchCard.query.filter_by(school_id=self.school.id).delete(synchronize_session=False)
+        db.session.commit()
+
     def _create_active_card_for_student(self, student_id: int) -> tuple[ScratchCard, str]:
         pin = ScratchCardService.generate_pin()
         fp = ScratchCardService.generate_pin_fingerprint(pin)
-        pin_hash = ScratchCardService.hash_pin(pin)
         card = ScratchCard(
             school_id=self.school.id,
             student_id=student_id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
-            pin_hash=pin_hash,
+            pin=pin,
             pin_fingerprint=fp,
             status=ScratchCard.STATUS_ACTIVE,
-            created_by=self.user_principal.id,
+            created_by=self.user_super_admin.id,
             created_at=datetime.now(timezone.utc),
         )
         db.session.add(card)
@@ -421,22 +426,32 @@ class TestPublicResultRoutes(unittest.TestCase):
         }
         resp = self.client.post("/api/public/results/redeem", json=payload)
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            resp.headers.get("Cache-Control"),
+            "no-store, no-cache, must-revalidate, max-age=0",
+        )
+        self.assertEqual(resp.headers.get("Pragma"), "no-cache")
         data = resp.get_json()
 
         self.assertIn("report_card", data)
         self.assertIn("download_token", data)
         self.assertEqual(data["download_url"], "/api/public/results/report-cards/download")
 
-        # Verify download token can be validated
+        # Verify download token can be validated with full scope including school_class_id
         token_claims = ReportCardTokenService.verify_download_token(data["download_token"])
         self.assertEqual(token_claims["student_id"], self.student_active.id)
+        self.assertEqual(token_claims["school_class_id"], self.school_class.id)
         self.assertEqual(token_claims["scratch_card_id"], card.id)
 
-        # Verify card is now marked USED in database
+        # Verify card remains ACTIVE and increments usage telemetry
+        db.session.expire_all()
         db_card = db.session.get(ScratchCard, card.id)
-        self.assertEqual(db_card.status, ScratchCard.STATUS_USED)
+        self.assertEqual(db_card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(db_card.usage_count, 1)
+        self.assertIsNotNone(db_card.first_used_at)
+        self.assertIsNotNone(db_card.last_used_at)
 
-    def test_redeem_result_consumes_card_only_once(self):
+    def test_redeem_result_is_reusable_across_multiple_checks(self):
         card, pin = self._create_active_card_for_student(self.student_active.id)
 
         payload = {
@@ -446,15 +461,49 @@ class TestPublicResultRoutes(unittest.TestCase):
             "registration_number": self.student_active.registration_number,
             "pin": pin,
         }
-        # First redemption
+        # First verification succeeds
         resp1 = self.client.post("/api/public/results/redeem", json=payload)
         self.assertEqual(resp1.status_code, 200)
 
-        # Second redemption with same card & PIN fails with generic redemption error
+        # Second verification succeeds
+        resp2 = self.client.post("/api/public/results/redeem", json=payload)
+        self.assertEqual(resp2.status_code, 200)
+
+        # Third verification succeeds
+        resp3 = self.client.post("/api/public/results/redeem", json=payload)
+        self.assertEqual(resp3.status_code, 200)
+
+        db.session.expire_all()
+        db_card = db.session.get(ScratchCard, card.id)
+        self.assertEqual(db_card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(db_card.usage_count, 3)
+
+    def test_redeem_result_fails_after_card_revoked(self):
+        card, pin = self._create_active_card_for_student(self.student_active.id)
+        payload = {
+            "school_id": self.school.id,
+            "academic_term_id": self.term.id,
+            "school_class_id": self.school_class.id,
+            "registration_number": self.student_active.registration_number,
+            "pin": pin,
+        }
+        resp1 = self.client.post("/api/public/results/redeem", json=payload)
+        self.assertEqual(resp1.status_code, 200)
+        download_token = resp1.get_json()["download_token"]
+
+        ScratchCardService.revoke_scratch_card(self.user_super_admin, card.id)
+
         resp2 = self.client.post("/api/public/results/redeem", json=payload)
         self.assertEqual(resp2.status_code, 400)
-        data2 = resp2.get_json()
-        self.assertEqual(data2["error"], PublicResultService.GENERIC_REDEMPTION_ERROR)
+        self.assertEqual(resp2.get_json()["error"], PublicResultService.GENERIC_REDEMPTION_ERROR)
+
+        # Previously issued download token also fails once card is revoked
+        dl_resp = self.client.get(
+            "/api/public/results/report-cards/download",
+            headers={"Authorization": f"Bearer {download_token}"},
+        )
+        self.assertEqual(dl_resp.status_code, 400)
+        self.assertEqual(dl_resp.get_json()["error"], GENERIC_DOWNLOAD_ERROR)
 
     def test_redeem_result_invalid_pin_format(self):
         card, pin = self._create_active_card_for_student(self.student_active.id)
@@ -597,9 +646,11 @@ class TestPublicResultRoutes(unittest.TestCase):
             resp = self.client.post("/api/public/results/redeem", json=payload)
             self.assertEqual(resp.status_code, 500)
 
-        # Card MUST remain USED and NOT reactivated
+        # Card remains ACTIVE even if token creation fails post-commit
+        db.session.expire_all()
         db_card = db.session.get(ScratchCard, card.id)
-        self.assertEqual(db_card.status, ScratchCard.STATUS_USED)
+        self.assertEqual(db_card.status, ScratchCard.STATUS_ACTIVE)
+        self.assertEqual(db_card.usage_count, 1)
 
     # =========================================================================
     # 3. Public Download Endpoint Tests: GET /api/public/results/report-cards/download
@@ -678,6 +729,7 @@ class TestPublicResultRoutes(unittest.TestCase):
                 "token_type": "report_card_download",
                 "school_id": self.school.id,
                 "student_id": self.student_active.id,
+                "school_class_id": self.school_class.id,
                 "academic_session_id": self.session.id,
                 "academic_term_id": self.term.id,
                 "student_term_result_id": self.term_result_active.id,
@@ -697,12 +749,13 @@ class TestPublicResultRoutes(unittest.TestCase):
         from datetime import timedelta
         from flask_jwt_extended import create_access_token
         expired_token = create_access_token(
-            identity=f"report_card_download:{self.term_result_active.id}:1",
+            identity=f"report_card_download:1:{self.term_result_active.id}",
             expires_delta=timedelta(seconds=-10),
             additional_claims={
                 "token_type": "report_card_download",
                 "school_id": self.school.id,
                 "student_id": self.student_active.id,
+                "school_class_id": self.school_class.id,
                 "academic_session_id": self.session.id,
                 "academic_term_id": self.term.id,
                 "student_term_result_id": self.term_result_active.id,
@@ -721,15 +774,13 @@ class TestPublicResultRoutes(unittest.TestCase):
         self.assertIn("Query parameters are not permitted", resp.get_json()["error"])
 
     def test_download_report_card_pdf_eligibility_rejection_for_blocked_result(self):
-        # Create a used card for student_blocked
+        # Create an active card for student_blocked (reusable model allows download lookup on ACTIVE cards, but blocked result rejects)
         card, pin = self._create_active_card_for_student(self.student_blocked.id)
-        card.status = ScratchCard.STATUS_USED
-        card.used_at = datetime.now(timezone.utc)
-        db.session.commit()
 
         token = ReportCardTokenService.create_download_token(
             school_id=self.school.id,
             student_id=self.student_blocked.id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
             student_term_result_id=self.term_result_blocked.id,
@@ -743,13 +794,16 @@ class TestPublicResultRoutes(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.get_json()["error"], GENERIC_DOWNLOAD_ERROR)
 
-    def test_download_report_card_pdf_eligibility_rejection_for_active_unconsumed_card(self):
-        # Token pointing to an ACTIVE (not USED) scratch card
+    def test_download_report_card_pdf_eligibility_rejection_for_revoked_card(self):
+        # Token pointing to a REVOKED scratch card
         card, pin = self._create_active_card_for_student(self.student_active.id)
+        card.revoke()
+        db.session.commit()
 
         token = ReportCardTokenService.create_download_token(
             school_id=self.school.id,
             student_id=self.student_active.id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
             student_term_result_id=self.term_result_active.id,
@@ -765,13 +819,11 @@ class TestPublicResultRoutes(unittest.TestCase):
 
     def test_download_report_card_pdf_generator_empty_output_handling(self):
         card, pin = self._create_active_card_for_student(self.student_active.id)
-        card.status = ScratchCard.STATUS_USED
-        card.used_at = datetime.now(timezone.utc)
-        db.session.commit()
 
         token = ReportCardTokenService.create_download_token(
             school_id=self.school.id,
             student_id=self.student_active.id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
             student_term_result_id=self.term_result_active.id,
@@ -789,13 +841,11 @@ class TestPublicResultRoutes(unittest.TestCase):
 
     def test_download_report_card_pdf_filename_fallback_when_metadata_missing(self):
         card, pin = self._create_active_card_for_student(self.student_active.id)
-        card.status = ScratchCard.STATUS_USED
-        card.used_at = datetime.now(timezone.utc)
-        db.session.commit()
 
         token = ReportCardTokenService.create_download_token(
             school_id=self.school.id,
             student_id=self.student_active.id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
             student_term_result_id=self.term_result_active.id,
@@ -824,13 +874,11 @@ class TestPublicResultRoutes(unittest.TestCase):
     def test_download_token_rejected_by_staff_endpoints(self):
         """A report card download token cannot authenticate ordinary protected staff routes."""
         card, pin = self._create_active_card_for_student(self.student_active.id)
-        card.status = ScratchCard.STATUS_USED
-        card.used_at = datetime.now(timezone.utc)
-        db.session.commit()
 
         download_token = ReportCardTokenService.create_download_token(
             school_id=self.school.id,
             student_id=self.student_active.id,
+            school_class_id=self.school_class.id,
             academic_session_id=self.session.id,
             academic_term_id=self.term.id,
             student_term_result_id=self.term_result_active.id,

@@ -17,12 +17,15 @@ from tests.test_schema_isolation_helper import (
 
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
+from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_class import SchoolClass
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.form_teacher_service import FormTeacherService
 from app.services.academic.term_service import AcademicTermService
 
 
@@ -791,6 +794,463 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
             db.session.commit()
 
         db.session.rollback()
+
+    def test_12_concurrent_duplicate_term_number_and_case_insensitive_name(self):
+        """
+        Concurrency test:
+        - Simultaneous create_term requests with the same term_number must allow only one creation.
+        - Simultaneous create_term requests with case/whitespace-equivalent names must allow only one creation.
+        """
+        app = create_app("testing")
+        conc_session = AcademicSession(
+            school_id=self.school_a.id,
+            name="2028/2029 Concurrent Dup Session",
+            start_date=date(2028, 9, 1),
+            end_date=date(2029, 7, 20),
+            is_active=False,
+        )
+        db.session.add(conc_session)
+        db.session.commit()
+        conc_session_id = conc_session.id
+
+        try:
+            # Subtest A: Concurrent duplicate term_number
+            barrier_num = threading.Barrier(2)
+            num_results = []
+
+            def _create_same_num(name_label: str):
+                with app.app_context():
+                    try:
+                        barrier_num.wait(timeout=5)
+                        created = AcademicTermService.create_term(
+                            calling_user=self.user_super_admin.id,
+                            academic_session_id=conc_session_id,
+                            name=name_label,
+                            term_number=1,
+                            start_date=date(2028, 9, 1),
+                            end_date=date(2028, 12, 15),
+                        )
+                        num_results.append(("ok", created.id))
+                    except Exception as exc:
+                        db.session.rollback()
+                        num_results.append(("err", type(exc).__name__, str(exc)))
+                    finally:
+                        db.session.remove()
+
+            t1 = threading.Thread(target=_create_same_num, args=("Term One Alpha",))
+            t2 = threading.Thread(target=_create_same_num, args=("Term One Beta",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+
+            self.assertEqual(len(num_results), 2)
+            ok_num = [r for r in num_results if r[0] == "ok"]
+            err_num = [r for r in num_results if r[0] == "err"]
+            self.assertEqual(len(ok_num), 1, f"Expected exactly 1 success for duplicate term_number: {num_results}")
+            self.assertEqual(len(err_num), 1, f"Expected exactly 1 failure for duplicate term_number: {num_results}")
+
+            # Subtest B: Concurrent case-insensitive duplicate name on distinct term_numbers
+            barrier_name = threading.Barrier(2)
+            name_results = []
+
+            def _create_same_name(term_num: int, name_variant: str, start_d: date, end_d: date):
+                with app.app_context():
+                    try:
+                        barrier_name.wait(timeout=5)
+                        created = AcademicTermService.create_term(
+                            calling_user=self.user_super_admin.id,
+                            academic_session_id=conc_session_id,
+                            name=name_variant,
+                            term_number=term_num,
+                            start_date=start_d,
+                            end_date=end_d,
+                        )
+                        name_results.append(("ok", created.id))
+                    except Exception as exc:
+                        db.session.rollback()
+                        name_results.append(("err", type(exc).__name__, str(exc)))
+                    finally:
+                        db.session.remove()
+
+            t3 = threading.Thread(
+                target=_create_same_name,
+                args=(2, "Special Concurrent Term", date(2029, 1, 5), date(2029, 4, 1)),
+            )
+            t4 = threading.Thread(
+                target=_create_same_name,
+                args=(3, "  special concurrent term ", date(2029, 4, 15), date(2029, 7, 15)),
+            )
+            t3.start()
+            t4.start()
+            t3.join(timeout=15)
+            t4.join(timeout=15)
+
+            self.assertEqual(len(name_results), 2)
+            ok_name = [r for r in name_results if r[0] == "ok"]
+            err_name = [r for r in name_results if r[0] == "err"]
+            self.assertEqual(len(ok_name), 1, f"Expected exactly 1 success for case-insensitive duplicate name: {name_results}")
+            self.assertEqual(len(err_name), 1, f"Expected exactly 1 failure for case-insensitive duplicate name: {name_results}")
+        finally:
+            db.session.rollback()
+            AcademicTerm.query.filter_by(academic_session_id=conc_session_id).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=conc_session_id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_13_concurrent_term_activation_serializes_cleanly(self):
+        """
+        Concurrency test:
+        Two threads simultaneously activating two different terms in the same
+        academic session must serialize cleanly without deadlocks or unique-index
+        violations and leave strictly one active term.
+        """
+        app = create_app("testing")
+        act_session = AcademicSession(
+            school_id=self.school_a.id,
+            name="2029/2030 Concurrent Act Session",
+            start_date=date(2029, 9, 1),
+            end_date=date(2030, 7, 20),
+            is_active=True,
+        )
+        db.session.add(act_session)
+        db.session.flush()
+        term_1 = AcademicTerm(
+            academic_session_id=act_session.id,
+            name="First Term",
+            term_number=1,
+            start_date=date(2029, 9, 1),
+            end_date=date(2029, 12, 15),
+            is_active=False,
+        )
+        term_2 = AcademicTerm(
+            academic_session_id=act_session.id,
+            name="Second Term",
+            term_number=2,
+            start_date=date(2030, 1, 5),
+            end_date=date(2030, 4, 10),
+            is_active=False,
+        )
+        db.session.add_all([term_1, term_2])
+        db.session.commit()
+
+        act_session_id, t1_id, t2_id = act_session.id, term_1.id, term_2.id
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def _activate(tid: int):
+            with app.app_context():
+                try:
+                    barrier.wait(timeout=5)
+                    activated = AcademicTermService.activate_term(
+                        calling_user=self.user_super_admin.id,
+                        term_id=tid,
+                    )
+                    outcomes.append(("ok", activated.id))
+                except Exception as exc:
+                    db.session.rollback()
+                    outcomes.append(("err", type(exc).__name__, str(exc)))
+                finally:
+                    db.session.remove()
+
+        try:
+            th1 = threading.Thread(target=_activate, args=(t1_id,))
+            th2 = threading.Thread(target=_activate, args=(t2_id,))
+            th1.start()
+            th2.start()
+            th1.join(timeout=15)
+            th2.join(timeout=15)
+
+            self.assertEqual(len(outcomes), 2)
+            self.assertTrue(all(o[0] == "ok" for o in outcomes), f"Unexpected activation error: {outcomes}")
+
+            db.session.rollback()
+            active_terms = AcademicTerm.query.filter_by(
+                academic_session_id=act_session_id,
+                is_active=True,
+            ).all()
+            self.assertEqual(len(active_terms), 1)
+        finally:
+            db.session.rollback()
+            AcademicTerm.query.filter_by(academic_session_id=act_session_id).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=act_session_id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_14_concurrent_delete_term_racing_with_dependent_insertion(self):
+        """
+        Concurrency test:
+        Races AcademicTermService.delete_term against FormTeacherService.assign_form_teacher
+        on the same AcademicTerm. Both threads hold School (FOR SHARE) concurrently;
+        post-commit state must remain strictly consistent (either the term was deleted
+        with zero assignments, or the assignment exists and term deletion was rejected).
+        """
+        app = create_app("testing")
+        race_session = AcademicSession(
+            school_id=self.school_a.id,
+            name="2030/2031 Delete Race Session",
+            start_date=date(2030, 9, 1),
+            end_date=date(2031, 7, 20),
+            is_active=False,
+        )
+        db.session.add(race_session)
+        db.session.flush()
+        race_term = AcademicTerm(
+            academic_session_id=race_session.id,
+            name="First Term",
+            term_number=1,
+            start_date=date(2030, 9, 1),
+            end_date=date(2030, 12, 15),
+            is_active=False,
+        )
+        race_class = SchoolClass(
+            school_id=self.school_a.id,
+            academic_session_id=race_session.id,
+            level="JSS1",
+            arm="DeleteRace",
+        )
+        db.session.add_all([race_term, race_class])
+        db.session.commit()
+
+        race_session_id, race_term_id, race_class_id = (
+            race_session.id,
+            race_term.id,
+            race_class.id,
+        )
+        barrier = threading.Barrier(2)
+        del_result = []
+        ins_result = []
+
+        def _do_delete():
+            with app.app_context():
+                try:
+                    barrier.wait(timeout=5)
+                    AcademicTermService.delete_term(self.user_super_admin.id, race_term_id)
+                    del_result.append(("deleted", True))
+                except Exception as exc:
+                    db.session.rollback()
+                    del_result.append(("rejected", type(exc).__name__, str(exc)))
+                finally:
+                    db.session.remove()
+
+        def _do_insert():
+            with app.app_context():
+                try:
+                    barrier.wait(timeout=5)
+                    assignment = FormTeacherService.assign_form_teacher(
+                        calling_user=self.user_super_admin.id,
+                        teacher_id=self.user_teacher_a.id,
+                        school_class_id=race_class_id,
+                        academic_term_id=race_term_id,
+                        is_portfolio=True,
+                    )
+                    ins_result.append(("created", assignment.id))
+                except Exception as exc:
+                    db.session.rollback()
+                    ins_result.append(("rejected", type(exc).__name__, str(exc)))
+                finally:
+                    db.session.remove()
+
+        try:
+            t_del = threading.Thread(target=_do_delete)
+            t_ins = threading.Thread(target=_do_insert)
+            t_del.start()
+            t_ins.start()
+            t_del.join(timeout=15)
+            t_ins.join(timeout=15)
+
+            self.assertEqual(len(del_result), 1)
+            self.assertEqual(len(ins_result), 1)
+
+            db.session.rollback()
+            term_after = db.session.get(AcademicTerm, race_term_id, populate_existing=True)
+            assignments_after = FormTeacherAssignment.query.filter_by(
+                academic_term_id=race_term_id
+            ).all()
+
+            if del_result[0][0] == "deleted":
+                self.assertEqual(ins_result[0][0], "rejected")
+                self.assertIsNone(term_after)
+                self.assertEqual(len(assignments_after), 0)
+            else:
+                self.assertEqual(del_result[0][1], "ValueError")
+                self.assertEqual(ins_result[0][0], "created")
+                self.assertIsNotNone(term_after)
+                self.assertEqual(len(assignments_after), 1)
+        finally:
+            db.session.rollback()
+            FormTeacherAssignment.query.filter_by(academic_term_id=race_term_id).delete(synchronize_session=False)
+            SchoolClass.query.filter_by(id=race_class_id).delete(synchronize_session=False)
+            AcademicTerm.query.filter_by(id=race_term_id).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=race_session_id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_15_concurrent_term_update_number_and_case_insensitive_name(self):
+        """
+        Concurrency test:
+        - Two threads concurrently updating different terms in the same session to
+          the same target term_number must allow only one update.
+        - Two threads concurrently updating different terms in the same session to
+          case/whitespace-equivalent names must allow only one update.
+        """
+        app = create_app("testing")
+        upd_session = AcademicSession(
+            school_id=self.school_a.id,
+            name="2031/2032 Concurrent Update Session",
+            start_date=date(2031, 9, 1),
+            end_date=date(2032, 7, 20),
+            is_active=False,
+        )
+        db.session.add(upd_session)
+        db.session.flush()
+        term_1 = AcademicTerm(
+            academic_session_id=upd_session.id,
+            name="First Term",
+            term_number=1,
+            start_date=date(2031, 9, 1),
+            end_date=date(2031, 12, 15),
+            is_active=False,
+        )
+        term_2 = AcademicTerm(
+            academic_session_id=upd_session.id,
+            name="Second Term",
+            term_number=2,
+            start_date=date(2032, 1, 5),
+            end_date=date(2032, 4, 10),
+            is_active=False,
+        )
+        db.session.add_all([term_1, term_2])
+        db.session.commit()
+
+        upd_session_id, t1_id, t2_id = upd_session.id, term_1.id, term_2.id
+        try:
+            # Subtest A: Concurrent update to the same term_number=3
+            barrier_num = threading.Barrier(2)
+            num_outcomes = []
+
+            def _update_num(tid: int):
+                with app.app_context():
+                    try:
+                        barrier_num.wait(timeout=5)
+                        updated = AcademicTermService.update_term(
+                            calling_user=self.user_super_admin.id,
+                            term_id=tid,
+                            term_number=3,
+                        )
+                        num_outcomes.append(("ok", updated.id))
+                    except ValueError as exc:
+                        db.session.rollback()
+                        num_outcomes.append(("val_err", str(exc)))
+                    except Exception as exc:
+                        db.session.rollback()
+                        num_outcomes.append(("err", type(exc).__name__, str(exc)))
+                    finally:
+                        db.session.remove()
+
+            th1 = threading.Thread(target=_update_num, args=(t1_id,))
+            th2 = threading.Thread(target=_update_num, args=(t2_id,))
+            th1.start()
+            th2.start()
+            th1.join(timeout=15)
+            th2.join(timeout=15)
+
+            self.assertEqual(len([r for r in num_outcomes if r[0] == "ok"]), 1, num_outcomes)
+            self.assertEqual(len([r for r in num_outcomes if r[0] == "val_err"]), 1, num_outcomes)
+
+            # Subtest B: Concurrent update to whitespace/case-equivalent names
+            barrier_name = threading.Barrier(2)
+            name_outcomes = []
+
+            def _update_name(tid: int, new_name: str):
+                with app.app_context():
+                    try:
+                        barrier_name.wait(timeout=5)
+                        updated = AcademicTermService.update_term(
+                            calling_user=self.user_super_admin.id,
+                            term_id=tid,
+                            name=new_name,
+                        )
+                        name_outcomes.append(("ok", updated.id))
+                    except ValueError as exc:
+                        db.session.rollback()
+                        name_outcomes.append(("val_err", str(exc)))
+                    except Exception as exc:
+                        db.session.rollback()
+                        name_outcomes.append(("err", type(exc).__name__, str(exc)))
+                    finally:
+                        db.session.remove()
+
+            th3 = threading.Thread(target=_update_name, args=(t1_id, "Unified Term Name"))
+            th4 = threading.Thread(target=_update_name, args=(t2_id, "  unified term name  "))
+            th3.start()
+            th4.start()
+            th3.join(timeout=15)
+            th4.join(timeout=15)
+
+            self.assertEqual(len([r for r in name_outcomes if r[0] == "ok"]), 1, name_outcomes)
+            self.assertEqual(len([r for r in name_outcomes if r[0] == "val_err"]), 1, name_outcomes)
+        finally:
+            db.session.rollback()
+            AcademicTerm.query.filter_by(academic_session_id=upd_session_id).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=upd_session_id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_16_database_unique_indexes_enforce_number_and_ci_name(self):
+        """
+        Verifies PostgreSQL database-level enforcement of:
+        - uq_academic_term_session_number on (academic_session_id, term_number)
+        - uq_academic_term_session_name_ci on (academic_session_id, lower(btrim(name)))
+        """
+        db_session = AcademicSession(
+            school_id=self.school_a.id,
+            name="2032/2033 DB Constraint Session",
+            start_date=date(2032, 9, 1),
+            end_date=date(2033, 7, 20),
+            is_active=False,
+        )
+        db.session.add(db_session)
+        db.session.flush()
+        db_term = AcademicTerm(
+            academic_session_id=db_session.id,
+            name="First Term",
+            term_number=1,
+            start_date=date(2032, 9, 1),
+            end_date=date(2032, 12, 15),
+            is_active=False,
+        )
+        db.session.add(db_term)
+        db.session.commit()
+
+        sid = db_session.id
+        try:
+            # 1. Duplicate term_number at DB level must raise IntegrityError
+            with self.assertRaises(IntegrityError):
+                db.session.execute(
+                    text(
+                        "INSERT INTO academic_terms "
+                        "(academic_session_id, name, term_number, start_date, end_date, is_active, created_at) "
+                        "VALUES (:sid, 'Distinct Name', 1, '2033-01-05', '2033-04-01', FALSE, NOW())"
+                    ),
+                    {"sid": sid},
+                )
+                db.session.commit()
+            db.session.rollback()
+
+            # 2. Case/whitespace-equivalent name at DB level must raise IntegrityError
+            with self.assertRaises(IntegrityError):
+                db.session.execute(
+                    text(
+                        "INSERT INTO academic_terms "
+                        "(academic_session_id, name, term_number, start_date, end_date, is_active, created_at) "
+                        "VALUES (:sid, '  FIRST TERM ', 2, '2033-01-05', '2033-04-01', FALSE, NOW())"
+                    ),
+                    {"sid": sid},
+                )
+                db.session.commit()
+            db.session.rollback()
+        finally:
+            db.session.rollback()
+            AcademicTerm.query.filter_by(academic_session_id=sid).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=sid).delete(synchronize_session=False)
+            db.session.commit()
 
 
 if __name__ == "__main__":

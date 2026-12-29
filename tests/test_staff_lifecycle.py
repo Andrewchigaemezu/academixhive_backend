@@ -1897,9 +1897,10 @@ class TestStaffLifecycle(unittest.TestCase):
         hist_card = ScratchCard(
             school_id=self.school_a.id,
             student_id=student.id,
+            school_class_id=self.class_a.id,
             academic_session_id=self.session_a.id,
             academic_term_id=self.term_a.id,
-            pin_hash="historical_pin_hash_123",
+            pin="123456789012",
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint("123456789012"),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=self.user_principal_a.id,

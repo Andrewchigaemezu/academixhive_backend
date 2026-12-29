@@ -104,9 +104,10 @@ class SchoolService:
         ):
             raise ValueError("Valid school ID is required.")
 
-        school = db.session.get(School, school_id)
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        school = TargetSchoolResolver.resolve_resource_school(
+            calling_user=user,
+            resource_school_id=school_id,
+        )
 
         if not AuthorizationService.has_permission_for_school(
             user=user,
@@ -114,12 +115,6 @@ class SchoolService:
             school_id=school.id,
         ):
             raise PermissionError("User does not have permission to view this school.")
-
-        if AuthorizationService.is_super_admin(user):
-            if school.owner_id != user.id:
-                raise PermissionError("Access denied: You do not own this school.")
-        elif not school.is_active:
-            raise PermissionError("School is deactivated. Contact platform administration.")
 
         return school
 
@@ -1077,10 +1072,12 @@ class SchoolService:
             else:
                 school_run_grading_band_ids = []
 
-            # 11. ScratchCard <-> Student, Session, Term, User
+            # 11. ScratchCard <-> Student, Class, Session, Term, User
             card_any_target = [ScratchCard.school_id == target_school_id]
             if school_student_ids:
                 card_any_target.append(ScratchCard.student_id.in_(school_student_ids))
+            if school_class_ids:
+                card_any_target.append(ScratchCard.school_class_id.in_(school_class_ids))
             if school_session_ids:
                 card_any_target.append(ScratchCard.academic_session_id.in_(school_session_ids))
             if school_term_ids:
@@ -1088,7 +1085,7 @@ class SchoolService:
             if school_user_ids:
                 card_any_target.append(ScratchCard.created_by.in_(school_user_ids))
 
-            if not (school_student_ids and school_session_ids and school_term_ids):
+            if not (school_student_ids and school_class_ids and school_session_ids and school_term_ids):
                 inconsistent_card = db.session.query(ScratchCard).filter(
                     or_(*card_any_target)
                 ).first()
@@ -1100,6 +1097,8 @@ class SchoolService:
                         ScratchCard.school_id != target_school_id,
                         ScratchCard.student_id.is_(None),
                         ~ScratchCard.student_id.in_(school_student_ids),
+                        ScratchCard.school_class_id.is_(None),
+                        ~ScratchCard.school_class_id.in_(school_class_ids),
                         ScratchCard.academic_session_id.is_(None),
                         ~ScratchCard.academic_session_id.in_(school_session_ids),
                         ScratchCard.academic_term_id.is_(None),
@@ -1133,6 +1132,8 @@ class SchoolService:
             foreign_card_check = []
             if school_student_ids:
                 foreign_card_check.append(ScratchCard.student_id.in_(school_student_ids))
+            if school_class_ids:
+                foreign_card_check.append(ScratchCard.school_class_id.in_(school_class_ids))
             if school_session_ids:
                 foreign_card_check.append(ScratchCard.academic_session_id.in_(school_session_ids))
             if school_term_ids:

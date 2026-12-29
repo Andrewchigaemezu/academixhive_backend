@@ -15,6 +15,13 @@ class StudentTermPlacement(db.Model):
 
     __table_args__ = (
         db.Index(
+            "uq_student_term_placement_enrollment_term_current",
+            "student_enrollment_id",
+            "academic_term_id",
+            unique=True,
+            postgresql_where=db.text("is_current = TRUE"),
+        ),
+        db.Index(
             "ix_student_term_placements_class_term_current",
             "school_class_id",
             "academic_term_id",

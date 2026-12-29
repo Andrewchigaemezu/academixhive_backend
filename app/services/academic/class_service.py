@@ -9,6 +9,7 @@ from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.result_computation_run import ResultComputationRun
 from app.models.school import School
 from app.models.school_class import SchoolClass
+from app.models.scratch_card import ScratchCard
 from app.models.student_term_placement import StudentTermPlacement
 from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.score_entry_suspension import ScoreEntrySuspension
@@ -37,6 +38,7 @@ class SchoolClassService:
         "subject_teacher_assignments_school_class_id_fkey",
         "result_computation_runs_school_class_id_fkey",
         "score_entry_suspensions_school_class_id_fkey",
+        "scratch_cards_school_class_id_fkey",
     )
 
     ALLOWED_LEVELS: tuple[str, ...] = (
@@ -151,6 +153,43 @@ class SchoolClassService:
         return user
 
     @classmethod
+    def _revalidate_caller_in_transaction(
+        cls,
+        actor_id: int,
+        locked_school: School,
+        explicit_school_id: Optional[int] = None,
+        require_explicit_school_match: bool = False,
+    ) -> User:
+        """
+        Refreshes the calling User with populate_existing=True (without acquiring a User or
+        UserRole row lock across AcademicSession/SchoolClass locks, avoiding (User, SchoolClass)
+        AB-BA deadlocks with FormTeacherService, SubjectTeacherService, and
+        StudentPsychomotorEvaluationService) and revalidates active status, school
+        ownership/active status, and manage_classes permission against live database state.
+        """
+        fresh_actor = db.session.get(User, actor_id, populate_existing=True)
+        resolved_actor = TargetSchoolResolver.resolve_calling_user(fresh_actor)
+
+        cls._enforce_school_access(user=resolved_actor, school=locked_school)
+
+        if require_explicit_school_match:
+            resolved = TargetSchoolResolver.resolve_target_school(
+                calling_user=resolved_actor,
+                explicit_school_id=explicit_school_id,
+            )
+            if resolved.id != locked_school.id:
+                raise PermissionError("Target school access changed concurrently; retry the operation.")
+
+        if not AuthorizationService.has_permission_for_school(
+            user=resolved_actor,
+            permission_name=cls.PERMISSION_NAME,
+            school_id=locked_school.id,
+        ):
+            raise PermissionError("User does not have permission to manage classes for this school.")
+
+        return resolved_actor
+
+    @classmethod
     def _validate_academic_session(cls, academic_session_id: Any, school_id: int) -> AcademicSession:
         cls._validate_positive_int(academic_session_id, "academic session ID")
 
@@ -250,7 +289,15 @@ class SchoolClassService:
     def _is_dependent_fk_violation(cls, error: IntegrityError) -> bool:
         """
         Inspects an IntegrityError to determine whether it was caused by a foreign-key
-        violation (SQLSTATE 23503) on one of the six direct SchoolClass dependency relationships.
+        violation (SQLSTATE 23503) on one of the seven direct SchoolClass dependency
+        relationships:
+        - student_term_placements (student_term_placements_school_class_id_fkey)
+        - class_subject_offerings (class_subject_offerings_school_class_id_fkey)
+        - form_teacher_assignments (form_teacher_assignments_school_class_id_fkey)
+        - subject_teacher_assignments (subject_teacher_assignments_school_class_id_fkey)
+        - result_computation_runs (result_computation_runs_school_class_id_fkey)
+        - score_entry_suspensions (score_entry_suspensions_school_class_id_fkey)
+        - scratch_cards (scratch_cards_school_class_id_fkey)
         """
         orig = getattr(error, "orig", None)
         if orig is None:
@@ -303,8 +350,13 @@ class SchoolClassService:
         try:
             # Canonical root lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(school_id)
-            cls._enforce_school_access(user=user, school=locked_school)
             session = cls._lock_academic_session(academic_session_id, locked_school.id)
+            cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+                explicit_school_id=school_id,
+                require_explicit_school_match=True,
+            )
 
             existing = SchoolClass.query.filter(
                 SchoolClass.school_id == school_id,
@@ -440,7 +492,6 @@ class SchoolClassService:
         try:
             # 3. Canonical lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(pre_class.school_id)
-            cls._enforce_school_access(user=user, school=locked_school)
             school_class = (
                 db.session.query(SchoolClass)
                 .filter(SchoolClass.id == school_class_id)
@@ -452,6 +503,10 @@ class SchoolClassService:
                 raise ValueError(f"School class with ID {school_class_id} not found.")
             if school_class.school_id != locked_school.id:
                 raise ValueError("School class does not belong to the authorized school.")
+            cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
 
             # 4. Calculate target level/arm from authoritative state
             target_level = cls._normalize_and_validate_level(level) if level is not None else school_class.level
@@ -505,6 +560,7 @@ class SchoolClassService:
           - SubjectTeacherAssignment
           - ResultComputationRun
           - ScoreEntrySuspension
+          - ScratchCard
         - Rejects deletion with a clear business-level error if dependencies exist
         - Deletes and commits if clean
         - Handles concurrent FK insertions with IntegrityError rollback and business-level ValueError
@@ -524,7 +580,6 @@ class SchoolClassService:
         try:
             # 3. Canonical lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(pre_class.school_id)
-            cls._enforce_school_access(user=user, school=locked_school)
             school_class = (
                 db.session.query(SchoolClass)
                 .filter(SchoolClass.id == school_class_id)
@@ -536,6 +591,10 @@ class SchoolClassService:
                 raise ValueError(f"School class with ID {school_class_id} not found.")
             if school_class.school_id != locked_school.id:
                 raise ValueError("School class does not belong to the authorized school.")
+            cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
 
             # 4. Dependency checks
             dependencies = []
@@ -575,12 +634,17 @@ class SchoolClassService:
             if has_score_entry_suspensions:
                 dependencies.append("score entry suspensions")
 
+            has_scratch_cards = (
+                db.session.query(ScratchCard.id).filter_by(school_class_id=school_class.id).first() is not None
+            )
+            if has_scratch_cards:
+                dependencies.append("scratch cards")
+
             if dependencies:
                 raise ValueError(
                     f"Cannot delete class with ID {school_class.id}: dependent {', '.join(dependencies)} exist."
                 )
 
-            target_class_id = school_class.id
             db.session.delete(school_class)
             db.session.commit()
             return True

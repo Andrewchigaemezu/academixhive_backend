@@ -32,9 +32,9 @@ Strict Safety & Privacy Rules:
    - Optional '--include-pii' flag may be passed explicitly when authorized.
    - Never queries for display or logs passwords, hashes, tokens, access-code
      secrets, PINs, PIN fingerprints, or credentials in any mode.
-4. Verified Financial / Card Inventory Scope (at revision c5d6e7f8a9b0):
-   - Reports ScratchCard totals and lifecycle status breakdown (ACTIVE, USED
-     [in-row card redemption with non-null used_at], REVOKED) plus
+4. Verified Financial / Card Inventory Scope:
+   - Reports ScratchCard totals, status breakdown (ACTIVE, REVOKED), and usage
+     statistics (cards with usage_count > 0 and valid timestamps) plus
      SchoolAccessCodeRedemption counts.
    - Verified across app.models and all migrations up to c5d6e7f8a9b0: separate
      ScratchCardPurchase, ScratchCardRedemption, wallet balance, wallet transaction,
@@ -371,16 +371,18 @@ def audit_school(school: School, include_pii: bool = False) -> Dict[str, Any]:
     )
     scratch_cards_by_status = {status: count for status, count in scratch_card_rows}
     scratch_card_count = sum(scratch_cards_by_status.values())
-    scratch_cards_used_with_used_at = ScratchCard.query.filter(
+    scratch_cards_used_at_least_once = ScratchCard.query.filter(
         ScratchCard.school_id == sid,
-        ScratchCard.status == ScratchCard.STATUS_USED,
-        ScratchCard.used_at.isnot(None),
-        ScratchCard.revoked_at.is_(None),
+        ScratchCard.usage_count > 0,
+        ScratchCard.first_used_at.isnot(None),
+        ScratchCard.last_used_at.isnot(None),
     ).count()
-    scratch_cards_inconsistent_used = ScratchCard.query.filter(
+    scratch_cards_inconsistent_usage = ScratchCard.query.filter(
         ScratchCard.school_id == sid,
-        ScratchCard.status == ScratchCard.STATUS_USED,
-        (ScratchCard.used_at.is_(None)) | (ScratchCard.revoked_at.isnot(None)),
+        (
+            ((ScratchCard.usage_count == 0) & (ScratchCard.first_used_at.isnot(None) | ScratchCard.last_used_at.isnot(None)))
+            | ((ScratchCard.usage_count > 0) & (ScratchCard.first_used_at.is_(None) | ScratchCard.last_used_at.is_(None)))
+        ),
     ).count()
 
     vc_filters = [VerificationCode.school_id == sid]
@@ -492,8 +494,8 @@ def audit_school(school: School, include_pii: bool = False) -> Dict[str, Any]:
         "suspension_count": suspension_count,
         "scratch_card_count": scratch_card_count,
         "scratch_cards_by_status": scratch_cards_by_status,
-        "scratch_cards_used_with_used_at": scratch_cards_used_with_used_at,
-        "scratch_cards_inconsistent_used": scratch_cards_inconsistent_used,
+        "scratch_cards_used_at_least_once": scratch_cards_used_at_least_once,
+        "scratch_cards_inconsistent_usage": scratch_cards_inconsistent_usage,
         "verification_code_count": verification_code_count,
         "redemption_count": len(redemptions_list),
         "redemptions": redemptions_list,
@@ -649,8 +651,8 @@ def run_audit(include_pii: bool = False) -> None:
                 print(
                     f"  Scratch Cards    : {inv['scratch_card_count']} total "
                     f"(By Status: {inv['scratch_cards_by_status']} | "
-                    f"Valid USED: {inv['scratch_cards_used_with_used_at']} | "
-                    f"Inconsistent USED: {inv['scratch_cards_inconsistent_used']})"
+                    f"Used (>=1x): {inv['scratch_cards_used_at_least_once']} | "
+                    f"Inconsistent Usage: {inv['scratch_cards_inconsistent_usage']})"
                 )
                 print(f"  Verification Code: {inv['verification_code_count']} | User-Issued Codes: {inv['school_user_access_code_count']}")
                 print(f"  Redemptions      : count={inv['redemption_count']} | records={inv['redemptions']}")
@@ -678,11 +680,10 @@ def run_audit(include_pii: bool = False) -> None:
             print(f"Access Code Redemptions     : {platform_data['total_access_code_redemptions']}")
             print(f"Registration Applications   : {platform_data['registration_applications_by_status']}")
             print(
-                "Financial/Wallet Note       : Verified at revision c5d6e7f8a9b0: separate "
-                "ScratchCardPurchase, ScratchCardRedemption, wallet balance, wallet transaction, "
-                "financial transaction, and financial transaction entry tables do not exist in "
-                "app.models or migrations; ScratchCard (status=USED) and SchoolAccessCodeRedemption "
-                "counts are reported above."
+                "Financial/Wallet Note       : Separate ScratchCardPurchase, "
+                "ScratchCardRedemption, wallet balance, wallet transaction, financial transaction, "
+                "and financial transaction entry tables do not exist in app.models; "
+                "ScratchCard lifecycle/usage metrics and SchoolAccessCodeRedemption counts are reported above."
             )
             print("=" * 70)
             audit_succeeded = True

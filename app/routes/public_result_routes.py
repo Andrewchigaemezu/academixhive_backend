@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 public_result_bp = Blueprint("public_result", __name__)
 
 MAX_SEARCH_LENGTH: int = 100
+MAX_PUBLIC_SCHOOLS_LIMIT: int = 200
 GENERIC_DOWNLOAD_ERROR: str = (
     "Unable to retrieve report card for download. The result is unavailable or the request is invalid."
 )
@@ -160,7 +161,11 @@ def list_public_schools():
                     School.name.ilike(f"%{escaped_search}%", escape="\\")
                 )
 
-        schools = query.order_by(School.name.asc(), School.id.asc()).all()
+        schools = (
+            query.order_by(School.name.asc(), School.id.asc())
+            .limit(MAX_PUBLIC_SCHOOLS_LIMIT)
+            .all()
+        )
 
         return jsonify([
             {
@@ -186,8 +191,7 @@ def list_public_school_terms(school_id: int):
     """
     try:
         _validate_no_query_params()
-        if school_id <= 0:
-            raise ValueError("school_id must be a positive integer.")
+        school_id = _parse_pos_int(school_id, "school_id")
 
         terms = PublicResultService.list_published_terms(school_id=school_id)
         return jsonify(terms), 200
@@ -224,8 +228,7 @@ def list_public_school_classes(school_id: int):
         ), 400
 
     try:
-        if school_id <= 0:
-            raise ValueError("school_id must be a positive integer.")
+        school_id = _parse_pos_int(school_id, "school_id")
 
         academic_term_id = _parse_pos_int_query_param("academic_term_id")
 
@@ -248,9 +251,10 @@ def list_public_school_classes(school_id: int):
 @public_result_bp.post("/public/results/redeem")
 def redeem_result():
     """
-    Public scratch card redemption and result verification.
-    Atomically validates and marks a single-use scratch card as USED,
-    issuing a short-lived download token alongside the student report card payload.
+    Public scratch card verification and result retrieval.
+    Atomically verifies a reusable, context-locked scratch card and updates usage statistics
+    while keeping the card ACTIVE, issuing a short-lived download token alongside the
+    student report card payload.
     """
     # 1. Route-level request and format validation
     try:
@@ -320,6 +324,7 @@ def redeem_result():
         download_token = ReportCardTokenService.create_download_token(
             school_id=token_context["school_id"],
             student_id=token_context["student_id"],
+            school_class_id=token_context["school_class_id"],
             academic_session_id=token_context["academic_session_id"],
             academic_term_id=token_context["academic_term_id"],
             student_term_result_id=token_context["student_term_result_id"],
@@ -334,11 +339,15 @@ def redeem_result():
         )
         return jsonify({"error": "An unexpected error occurred while processing result redemption."}), 500
 
-    return jsonify({
+    response = jsonify({
         "report_card": redemption["report_card"],
         "download_token": download_token,
         "download_url": "/api/public/results/report-cards/download",
-    }), 200
+    })
+    response.status_code = 200
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
 
 
 @public_result_bp.get("/public/results/report-cards/download")
@@ -381,6 +390,7 @@ def download_report_card_pdf():
         report_card_payload = PublicResultService.get_report_card_for_download(
             school_id=token_claims["school_id"],
             student_id=token_claims["student_id"],
+            school_class_id=token_claims["school_class_id"],
             academic_session_id=token_claims["academic_session_id"],
             academic_term_id=token_claims["academic_term_id"],
             student_term_result_id=token_claims["student_term_result_id"],

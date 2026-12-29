@@ -1313,8 +1313,10 @@ class ResultComputationService:
         - Accepts only a real Python boolean for is_access_blocked (rejects integers 0/1, strings, None)
         - Validates term_result_id as positive integer
         - Resolves calling user via TargetSchoolResolver
-        - Loads the specified StudentTermResult with row-level locking
-        - Determines its school scope using model relationships (run.school_id / student.school_id)
+        - Performs unlocked lookup of StudentTermResult to identify target school/class/run scope
+        - Acquires canonical row lock hierarchy:
+          School (FOR SHARE) -> SchoolClass (FOR SHARE) -> ResultComputationRun (FOR SHARE) -> StudentTermResult (FOR UPDATE)
+        - Revalidates caller and locked School against live database state after acquiring School lock
         - Enforces block_result_access permission and school-isolation rules via _authorize_resource
         - If optional school_id is provided, validates that it matches the result's school
         - Updates StudentTermResult.is_access_blocked
@@ -1332,41 +1334,114 @@ class ResultComputationService:
             cls._validate_positive_int(school_id, "school_id")
 
         try:
-            term_result = (
-                db.session.query(StudentTermResult)
-                .filter(StudentTermResult.id == term_result_id)
-                .with_for_update()
-                .first()
-            )
-            if not term_result:
+            # 1. Unlocked pre-lookup to determine school and academic hierarchy scope
+            initial_term_result = db.session.get(StudentTermResult, term_result_id)
+            if not initial_term_result:
                 raise ValueError(f"Student term result with ID {term_result_id} not found.")
 
-            # Determine school scope using existing model relationships
-            resource_school_id = None
-            if term_result.computation_run:
-                resource_school_id = term_result.computation_run.school_id
-            elif term_result.student:
-                resource_school_id = term_result.student.school_id
-            else:
-                run = db.session.get(ResultComputationRun, term_result.computation_run_id)
-                if run:
-                    resource_school_id = run.school_id
-                else:
-                    student = db.session.get(Student, term_result.student_id)
-                    if student:
-                        resource_school_id = student.school_id
+            pre_run = (
+                db.session.get(ResultComputationRun, initial_term_result.computation_run_id)
+                if initial_term_result.computation_run_id is not None
+                else None
+            )
+            pre_student = (
+                db.session.get(Student, initial_term_result.student_id)
+                if pre_run is None and initial_term_result.student_id is not None
+                else None
+            )
 
+            resource_school_id = (
+                pre_run.school_id
+                if pre_run is not None
+                else (pre_student.school_id if pre_student is not None else None)
+            )
             if resource_school_id is None:
                 raise ValueError("Could not determine school scope for the specified student term result.")
 
             if school_id is not None and school_id != resource_school_id:
                 raise PermissionError("User does not have permission to access resources from another school.")
 
+            # Pre-lock authorization check
             cls._authorize_resource(
                 calling_user=user,
                 resource_school_id=resource_school_id,
                 permission_name=cls.PERMISSION_BLOCK_ACCESS,
             )
+
+            pre_run_id = pre_run.id if pre_run is not None else None
+            pre_class_id = pre_run.school_class_id if pre_run is not None else None
+
+            # 2. Acquire canonical School shared root lock first
+            locked_school = ScoreEntryControlLockService.lock_school_shared(resource_school_id)
+
+            # 3. Revalidate caller and locked School against live DB state (without locking User across SchoolClass)
+            fresh_user = db.session.get(User, user.id, populate_existing=True)
+            resolved_user = TargetSchoolResolver.resolve_calling_user(fresh_user)
+
+            if school_id is not None and school_id != locked_school.id:
+                raise PermissionError("User does not have permission to access resources from another school.")
+
+            _, authorized_school = cls._authorize_resource(
+                calling_user=resolved_user,
+                resource_school_id=locked_school.id,
+                permission_name=cls.PERMISSION_BLOCK_ACCESS,
+            )
+            if authorized_school.id != locked_school.id:
+                raise PermissionError("Target school access changed concurrently; retry the operation.")
+
+            # 4. Acquire canonical child locks: SchoolClass (FOR SHARE) -> ResultComputationRun (FOR SHARE)
+            locked_class = None
+            if pre_class_id is not None:
+                locked_class = (
+                    db.session.query(SchoolClass)
+                    .filter(SchoolClass.id == pre_class_id)
+                    .populate_existing()
+                    .with_for_update(read=True)
+                    .first()
+                )
+                if not locked_class or locked_class.school_id != locked_school.id:
+                    raise ValueError(
+                        "School class for student term result not found or belongs to another school."
+                    )
+
+            locked_run = None
+            if pre_run_id is not None:
+                locked_run = (
+                    db.session.query(ResultComputationRun)
+                    .filter(ResultComputationRun.id == pre_run_id)
+                    .populate_existing()
+                    .with_for_update(read=True)
+                    .first()
+                )
+                if not locked_run or locked_run.school_id != locked_school.id:
+                    raise ValueError(
+                        "Result computation run for student term result not found or belongs to another school."
+                    )
+                if locked_class is not None and locked_run.school_class_id != locked_class.id:
+                    raise ValueError("Result computation run and school class belong to different scopes.")
+
+            # 5. Lock StudentTermResult (FOR UPDATE, populate_existing)
+            term_result = (
+                db.session.query(StudentTermResult)
+                .filter(StudentTermResult.id == term_result_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not term_result:
+                raise ValueError(f"Student term result with ID {term_result_id} not found.")
+
+            if pre_run_id is not None:
+                if term_result.computation_run_id != pre_run_id:
+                    raise ValueError("Student term result scope changed concurrently; retry the operation.")
+            else:
+                fresh_student = (
+                    db.session.get(Student, term_result.student_id, populate_existing=True)
+                    if term_result.student_id is not None
+                    else None
+                )
+                if not fresh_student or fresh_student.school_id != locked_school.id:
+                    raise ValueError("Student term result scope changed concurrently; retry the operation.")
 
             term_result.is_access_blocked = is_access_blocked
             db.session.commit()

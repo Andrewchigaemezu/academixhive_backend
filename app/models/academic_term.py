@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from sqlalchemy import func
 from app.extensions import db
 
 
@@ -21,6 +22,18 @@ class AcademicTerm(db.Model):
             "academic_session_id",
             unique=True,
             postgresql_where=db.text("is_active = TRUE"),
+        ),
+        db.Index(
+            "uq_academic_term_session_number",
+            "academic_session_id",
+            "term_number",
+            unique=True,
+        ),
+        db.Index(
+            "uq_academic_term_session_name_ci",
+            "academic_session_id",
+            func.lower(func.btrim(name)),
+            unique=True,
         ),
     )
 

@@ -661,9 +661,10 @@ class TestAcademicSessionService(unittest.TestCase):
         card = ScratchCard(
             school_id=self.school_a_id,
             student_id=self.student_a_id,
+            school_class_id=sc.id,
             academic_session_id=s_card.id,
             academic_term_id=term.id,
-            pin_hash="hash_placeholder",
+            pin="123456789012",
             pin_fingerprint=hashlib.sha256(b"SESS_DEP_PIN").hexdigest(),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=self.principal_a_id,

@@ -1,5 +1,4 @@
 import unittest
-from werkzeug.security import generate_password_hash
 
 from app import create_app
 from app.services.result.scratch_card_service import ScratchCardService
@@ -9,8 +8,7 @@ class TestScratchCardVerifyPin(unittest.TestCase):
     """
     Focused unit tests for ScratchCardService.verify_pin().
     Validates plaintext PIN verification, leading zero preservation, strict 12 ASCII
-    digits enforcement, no-normalization policy, legacy hash fallback, and strict
-    no-fallback on plaintext mismatch.
+    digits enforcement, and strict no-normalization policy.
     """
 
     @classmethod
@@ -34,7 +32,6 @@ class TestScratchCardVerifyPin(unittest.TestCase):
             ScratchCardService.verify_pin(
                 pin=pin,
                 stored_pin=pin,
-                pin_hash=None,
             )
         )
 
@@ -53,7 +50,6 @@ class TestScratchCardVerifyPin(unittest.TestCase):
                     ScratchCardService.verify_pin(
                         pin=p,
                         stored_pin=p,
-                        pin_hash=None,
                     )
                 )
 
@@ -73,7 +69,6 @@ class TestScratchCardVerifyPin(unittest.TestCase):
                     ScratchCardService.verify_pin(
                         pin=pin,
                         stored_pin=bad_p,
-                        pin_hash=None,
                     )
                 )
 
@@ -197,90 +192,14 @@ class TestScratchCardVerifyPin(unittest.TestCase):
                 )
 
     # =========================================================================
-    # 5. Legacy Salted Hash Verification (stored_pin is None)
+    # 5. Missing or Malformed Stored PIN Returns False
     # =========================================================================
 
-    def test_legacy_hash_verification_success_when_stored_pin_is_none(self):
-        """When stored_pin is None, verify_pin verifies correctly against legacy hash."""
-        pin = "012345678901"
-        pw_hash = generate_password_hash(pin)
-        self.assertTrue(
-            ScratchCardService.verify_pin(
-                pin=pin,
-                stored_pin=None,
-                pin_hash=pw_hash,
-            )
-        )
-
-    def test_legacy_hash_verification_failure_on_incorrect_pin(self):
-        """When stored_pin is None, incorrect PIN fails check_password_hash and returns False."""
-        correct_pin = "012345678901"
-        incorrect_pin = "012345678902"
-        pw_hash = generate_password_hash(correct_pin)
-        self.assertFalse(
-            ScratchCardService.verify_pin(
-                pin=incorrect_pin,
-                stored_pin=None,
-                pin_hash=pw_hash,
-            )
-        )
-
-    def test_legacy_hash_malformed_or_empty_rejected(self):
-        """Malformed, empty, or non-string pin_hash returns False when stored_pin is None."""
-        pin = "012345678901"
-        bad_hashes = [
-            None,
-            "",
-            "   ",
-            True,
-            False,
-            12345,
-            "invalid_non_hash_format",
-        ]
-        for bh in bad_hashes:
-            with self.subTest(bad_hash=repr(bh)):
-                self.assertFalse(
-                    ScratchCardService.verify_pin(
-                        pin=pin,
-                        stored_pin=None,
-                        pin_hash=bh,
-                    )
-                )
-
-    # =========================================================================
-    # 6. Strict Precedence: NO Fallback to Hash on Plaintext Mismatch
-    # =========================================================================
-
-    def test_no_fallback_to_hash_on_plaintext_pin_mismatch(self):
-        """
-        When stored_pin is populated, if submitted pin mismatches stored_pin,
-        verify_pin MUST return False and MUST NOT fall back to pin_hash even
-        if pin_hash matches the submitted pin!
-        """
+    def test_rejection_of_malformed_or_missing_stored_pin(self):
+        """When stored_pin is missing or malformed, verify_pin strictly returns False."""
         submitted_pin = "012345678901"
-        wrong_stored_pin = "999999999999"
-        # Create a hash that DOES match submitted_pin
-        matching_hash = generate_password_hash(submitted_pin)
-
-        # Because stored_pin is populated and mismatches, it must return False immediately!
-        result = ScratchCardService.verify_pin(
-            pin=submitted_pin,
-            stored_pin=wrong_stored_pin,
-            pin_hash=matching_hash,
-        )
-        self.assertFalse(
-            result,
-            "verify_pin must NOT fall back to pin_hash when stored_pin is populated and fails comparison.",
-        )
-
-    def test_no_fallback_to_hash_on_malformed_stored_pin(self):
-        """
-        When stored_pin is populated with a malformed value, verify_pin returns False
-        and does NOT fall back to pin_hash.
-        """
-        submitted_pin = "012345678901"
-        matching_hash = generate_password_hash(submitted_pin)
         malformed_stored_pins = [
+            None,
             "bad_pin",
             "123",
             "12345678901",    # 11 digits
@@ -296,23 +215,8 @@ class TestScratchCardVerifyPin(unittest.TestCase):
                     ScratchCardService.verify_pin(
                         pin=submitted_pin,
                         stored_pin=msp,
-                        pin_hash=matching_hash,
                     )
                 )
-
-    # =========================================================================
-    # 7. Missing Credentials
-    # =========================================================================
-
-    def test_missing_credentials_returns_false(self):
-        """When neither stored_pin nor pin_hash is provided, verify_pin returns False."""
-        self.assertFalse(
-            ScratchCardService.verify_pin(
-                pin="012345678901",
-                stored_pin=None,
-                pin_hash=None,
-            )
-        )
 
 
 if __name__ == "__main__":

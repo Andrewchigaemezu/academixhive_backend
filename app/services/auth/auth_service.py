@@ -9,6 +9,7 @@ from app.services.auth.authorization_service import AuthorizationService
 
 class AuthService:
     MIN_PASSWORD_LENGTH: int = 6
+    USER_ACCESS_TOKEN_TYPE: str = "user_access"
 
     @classmethod
     def authenticate_user(cls, email: str, password: str) -> User:
@@ -47,11 +48,15 @@ class AuthService:
     def create_access_token(cls, user: Union[User, int]) -> str:
         """
         Creates a JWT access token using Flask-JWT-Extended with
-        the authenticated user's database ID as the token identity.
+        the authenticated user's database ID as the token identity and
+        an explicit token_type='user_access' purpose claim.
         Returns the encoded JWT access token string.
         """
         user_id = user.id if isinstance(user, User) else user
-        return create_access_token(identity=str(user_id))
+        return create_access_token(
+            identity=str(user_id),
+            additional_claims={"token_type": cls.USER_ACCESS_TOKEN_TYPE},
+        )
 
     @classmethod
     def get_authenticated_user_context(cls, user: Union[User, int]) -> dict:

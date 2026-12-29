@@ -768,9 +768,10 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         card = ScratchCard(
             school_id=self.school_a.id,
             student_id=self.student_a1.id,
+            school_class_id=self.class_a.id,
             academic_session_id=self.session_a.id,
             academic_term_id=self.term_a.id,
-            pin_hash=ScratchCardService.hash_pin(raw_pin),
+            pin=raw_pin,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(raw_pin),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=self.user_principal_a.id,

@@ -86,6 +86,13 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
                     "pin ~ '^[0-9]{12}$'",
                     "pin GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'",
                 )
+            if "pin_fingerprint ~ '^[0-9a-fA-F]{64}$'" in statement:
+                statement = statement.replace(
+                    "pin_fingerprint ~ '^[0-9a-fA-F]{64}$'",
+                    "pin_fingerprint NOT GLOB '*[^0-9a-fA-F]*'",
+                )
+            if "CREATE UNIQUE INDEX uq_scratch_cards_active_student_scope " in statement and "WHERE" not in statement:
+                statement = f"{statement} WHERE status = 'ACTIVE'"
             if "CREATE UNIQUE INDEX uq_active_result_computation_run_class_term " in statement and "WHERE" not in statement:
                 statement = f"{statement} WHERE is_active = 1"
             elif "CREATE UNIQUE INDEX uq_academic_session_one_active_per_school " in statement and "WHERE" not in statement:
@@ -309,10 +316,10 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
         card = ScratchCard(
             school_id=ctx["school"].id,
             student_id=ctx["student"].id,
+            school_class_id=ctx["school_class"].id,
             academic_session_id=ctx["session"].id,
             academic_term_id=ctx["term"].id,
             pin=pin,
-            pin_hash=ScratchCardService.hash_pin(pin),
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=ctx["principal"].id,
@@ -702,20 +709,15 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
             display_order=2,
         )
 
-        def _sqlite_mark_used(card_self, timestamp=None):
-            card_self.status = ScratchCard.STATUS_USED
-            card_self.used_at = (timestamp or datetime.now(timezone.utc)).replace(tzinfo=None)
-
         # 1-4, 6-7. Redeem scratch card & download report card: historical grading_scale & subject grades unchanged
         card, pin = self._issue_scratch_card(ctx)
-        with patch.object(ScratchCard, "mark_used", _sqlite_mark_used):
-            redeemed = PublicResultService.redeem_scratch_card(
-                school_id=ctx["school"].id,
-                academic_term_id=ctx["term"].id,
-                school_class_id=ctx["school_class"].id,
-                registration_number=ctx["student"].registration_number,
-                pin=pin,
-            )
+        redeemed = PublicResultService.redeem_scratch_card(
+            school_id=ctx["school"].id,
+            academic_term_id=ctx["term"].id,
+            school_class_id=ctx["school_class"].id,
+            registration_number=ctx["student"].registration_number,
+            pin=pin,
+        )
         report_card = redeemed["report_card"]
         self.assertEqual(
             report_card["grading_scale"],
@@ -772,24 +774,23 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
         card2 = ScratchCard(
             school_id=ctx["school"].id,
             student_id=student2.id,
+            school_class_id=class2.id,
             academic_session_id=ctx["session"].id,
             academic_term_id=term2.id,
             pin="222233334444",
-            pin_hash=ScratchCardService.hash_pin("222233334444"),
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint("222233334444"),
             status=ScratchCard.STATUS_ACTIVE,
             created_by=ctx["principal"].id,
         )
         db.session.add(card2)
         db.session.commit()
-        with patch.object(ScratchCard, "mark_used", _sqlite_mark_used):
-            redeemed2 = PublicResultService.redeem_scratch_card(
-                school_id=ctx["school"].id,
-                academic_term_id=term2.id,
-                school_class_id=class2.id,
-                registration_number=student2.registration_number,
-                pin="222233334444",
-            )
+        redeemed2 = PublicResultService.redeem_scratch_card(
+            school_id=ctx["school"].id,
+            academic_term_id=term2.id,
+            school_class_id=class2.id,
+            registration_number=student2.registration_number,
+            pin="222233334444",
+        )
         self.assertEqual(
             [b["grade"] for b in redeemed2["report_card"]["grading_scale"]],
             ["A*", "D", "F"],
@@ -807,6 +808,7 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
             PublicResultService.get_report_card_for_download(
                 school_id=token_ctx["school_id"],
                 student_id=token_ctx["student_id"],
+                school_class_id=token_ctx["school_class_id"],
                 academic_session_id=token_ctx["academic_session_id"],
                 academic_term_id=token_ctx["academic_term_id"],
                 student_term_result_id=token_ctx["student_term_result_id"],

@@ -8,6 +8,7 @@ from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.result_computation_run import ResultComputationRun
 from app.models.school import School
 from app.models.school_class import SchoolClass
+from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_subject_score import StudentSubjectScore
@@ -42,6 +43,33 @@ class StudentPlacementService:
             raise PermissionError("User does not have permission to access resources from another school.")
         if not locked_school.is_active:
             raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _revalidate_caller_in_transaction(
+        cls,
+        actor_id: int,
+        locked_school: School,
+    ) -> User:
+        """
+        Refreshes the calling User with populate_existing=True (without acquiring a User or
+        UserRole row lock across AcademicSession/AcademicTerm/SchoolClass locks, avoiding
+        (User, SchoolClass) AB-BA deadlocks with FormTeacherService and SubjectTeacherService)
+        and revalidates active status, school ownership/membership, active-school status,
+        and move_students permission against live database state.
+        """
+        fresh_actor = db.session.get(User, actor_id, populate_existing=True)
+        resolved_actor = TargetSchoolResolver.resolve_calling_user(fresh_actor)
+
+        cls._enforce_locked_school_access(user=resolved_actor, locked_school=locked_school)
+
+        if not AuthorizationService.has_permission_for_school(
+            user=resolved_actor,
+            permission_name=cls.MOVE_PERMISSION,
+            school_id=locked_school.id,
+        ):
+            raise PermissionError("User does not have permission to move students for this school.")
+
+        return resolved_actor
 
     @classmethod
     def bulk_transfer_students(
@@ -163,7 +191,10 @@ class StudentPlacementService:
             # School (FOR SHARE) -> AcademicSession (id ASC, FOR SHARE) ->
             # AcademicTerm (id ASC, FOR SHARE) -> SchoolClass (id ASC, FOR UPDATE)
             locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
-            cls._enforce_locked_school_access(user=user, locked_school=locked_school)
+            user = cls._revalidate_caller_in_transaction(
+                actor_id=user.id,
+                locked_school=locked_school,
+            )
 
             # Lock and refresh AcademicSession rows in ascending ID order
             locked_sessions_by_id: Dict[int, AcademicSession] = {}
@@ -369,24 +400,53 @@ class StudentPlacementService:
                     "placement": source_placement,
                 }
 
-            # 9. Raw score deletion for same-term movement
+            # 8b. Protect immutable ScratchCard scope on same-term transfers
             if is_same_term:
-                scores_to_delete = (
-                    db.session.query(StudentSubjectScore)
-                    .join(
-                        ClassSubjectOffering,
-                        ClassSubjectOffering.id == StudentSubjectScore.class_subject_offering_id,
-                    )
+                active_cards = (
+                    db.session.query(ScratchCard.student_id, ScratchCard.school_class_id)
                     .filter(
-                        StudentSubjectScore.student_id.in_(student_ids),
+                        ScratchCard.school_id == locked_school.id,
+                        ScratchCard.student_id.in_(sorted_student_ids),
+                        ScratchCard.academic_session_id == source_session.id,
+                        ScratchCard.academic_term_id == source_term.id,
+                        ScratchCard.status == ScratchCard.STATUS_ACTIVE,
+                    )
+                    .all()
+                )
+                if active_cards:
+                    blocked_ids = sorted({s_id for s_id, _ in active_cards})
+                    ids_str = ", ".join(str(s_id) for s_id in blocked_ids)
+                    raise ValueError(
+                        f"Cannot move student(s) within the same term while active scratch cards exist "
+                        f"for Student ID(s): {ids_str}. Revoke the active scratch card(s) first and "
+                        f"issue replacements after the transfer."
+                    )
+
+            # 9. Raw score deletion for same-term movement
+            # Scope strictly to ClassSubjectOfferings for (source_class.id, source_term.id)
+            # and lock only StudentSubjectScore rows in ascending ID order, preserving canonical
+            # School -> ... -> SchoolClass -> ResultComputationRun -> ... -> StudentSubjectScore order.
+            if is_same_term:
+                source_offering_ids = [
+                    offering_id
+                    for (offering_id,) in db.session.query(ClassSubjectOffering.id)
+                    .filter(
                         ClassSubjectOffering.academic_term_id == source_term.id,
                         ClassSubjectOffering.school_class_id == source_class.id,
+                    )
+                    .all()
+                ]
+                scores_to_delete = (
+                    db.session.query(StudentSubjectScore)
+                    .filter(
+                        StudentSubjectScore.student_id.in_(sorted_student_ids),
+                        StudentSubjectScore.class_subject_offering_id.in_(source_offering_ids),
                     )
                     .order_by(StudentSubjectScore.id.asc())
                     .populate_existing()
                     .with_for_update()
                     .all()
-                )
+                ) if source_offering_ids else []
                 if scores_to_delete:
                     if confirm_score_deletion is not True:
                         raise ValueError(

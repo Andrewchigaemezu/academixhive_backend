@@ -69,12 +69,17 @@ def _extract_optional_school_id(data: Dict[str, Any]) -> Optional[int]:
 
 
 def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
-    if val is None or not val.strip():
+    if val is None:
+        raise ValueError(
+            f"Invalid value for {param_name} query parameter. Expected a positive integer."
+        )
+    cleaned = val.strip()
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
         raise ValueError(
             f"Invalid value for {param_name} query parameter. Expected a positive integer."
         )
     try:
-        parsed = int(val.strip())
+        parsed = int(cleaned)
         if parsed <= 0:
             raise ValueError()
         return parsed
@@ -388,15 +393,93 @@ def generate_scratch_cards_for_class_roster():
         return jsonify({"error": "An unexpected error occurred while processing the request."}), 500
 
 
+@scratch_card_bp.post("/scratch-cards/school")
+@auth_required
+def generate_scratch_cards_for_school():
+    """
+    Generate reusable scratch cards for all eligible students across an entire school
+    for the selected academic session and term (owning platform SUPER_ADMIN only).
+    Skips students who already hold an ACTIVE card in the exact selected school/session/term.
+    """
+    try:
+        _validate_no_query_params()
+        data = _get_json_dict()
+
+        allowed_fields = {
+            "school_id",
+            "academic_session_id",
+            "academic_term_id",
+        }
+        disallowed = [k for k in data if k not in allowed_fields]
+        if disallowed:
+            raise ValueError(f"Fields not allowed: {', '.join(sorted(disallowed))}")
+
+        required_fields = ["academic_session_id", "academic_term_id"]
+        for field in required_fields:
+            if field not in data:
+                raise ValueError(f"{field} is required.")
+
+        academic_session_id = _parse_pos_int(
+            data["academic_session_id"], "academic_session_id"
+        )
+        academic_term_id = _parse_pos_int(
+            data["academic_term_id"], "academic_term_id"
+        )
+        explicit_school_id = _extract_optional_school_id(data)
+
+        target_school = TargetSchoolResolver.resolve_target_school(
+            calling_user=g.current_user,
+            explicit_school_id=explicit_school_id,
+        )
+
+        result = ScratchCardService.generate_scratch_cards_for_school(
+            calling_user=g.current_user,
+            school_id=target_school.id,
+            academic_session_id=academic_session_id,
+            academic_term_id=academic_term_id,
+        )
+
+        items = [
+            {
+                "card": ScratchCardService.serialize_card_metadata(card),
+                "pin": pin,
+            }
+            for card, pin in result["items"]
+        ]
+
+        status_code = 201 if result["generated_count"] > 0 else 200
+        return _no_cache_json({
+            "school_id": result["school_id"],
+            "academic_session_id": result["academic_session_id"],
+            "academic_term_id": result["academic_term_id"],
+            "generated_count": result["generated_count"],
+            "skipped_existing_count": result["skipped_existing_count"],
+            "skipped_existing": result["skipped_existing"],
+            "skipped_ineligible_count": result["skipped_ineligible_count"],
+            "skipped_ineligible": result["skipped_ineligible"],
+            "items": items,
+        }, status_code)
+
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception:
+        logger.exception("Unexpected error occurred while generating scratch cards for school.")
+        return jsonify({"error": "An unexpected error occurred while processing the request."}), 500
+
+
 @scratch_card_bp.get("/scratch-cards")
 @auth_required
 def list_scratch_cards():
     """
-    List scratch cards with optional filters and bounded pagination.
+    List scratch cards with optional filters (including original school_class_id)
+    and bounded pagination (owning platform SUPER_ADMIN only).
     """
     allowed_params = {
         "school_id",
         "student_id",
+        "school_class_id",
         "academic_session_id",
         "academic_term_id",
         "status",
@@ -426,6 +509,12 @@ def list_scratch_cards():
         if "student_id" in request.args:
             student_id = _parse_pos_int_query_param(
                 request.args["student_id"], "student_id"
+            )
+
+        school_class_id: Optional[int] = None
+        if "school_class_id" in request.args:
+            school_class_id = _parse_pos_int_query_param(
+                request.args["school_class_id"], "school_class_id"
             )
 
         academic_session_id: Optional[int] = None
@@ -473,6 +562,7 @@ def list_scratch_cards():
             calling_user=g.current_user,
             school_id=target_school.id,
             student_id=student_id,
+            school_class_id=school_class_id,
             academic_session_id=academic_session_id,
             academic_term_id=academic_term_id,
             status=status,
@@ -501,8 +591,7 @@ def get_scratch_card(card_id: int):
     """
     try:
         _validate_no_query_params()
-        if card_id <= 0:
-            raise ValueError("card_id must be a positive integer.")
+        card_id = _parse_pos_int(card_id, "card_id")
 
         card = ScratchCardService.get_scratch_card(
             calling_user=g.current_user,
@@ -527,8 +616,7 @@ def replace_scratch_card(card_id: int):
     """
     try:
         _validate_no_query_params()
-        if card_id <= 0:
-            raise ValueError("card_id must be a positive integer.")
+        card_id = _parse_pos_int(card_id, "card_id")
 
         _validate_empty_body()
 
@@ -559,8 +647,7 @@ def revoke_scratch_card(card_id: int):
     """
     try:
         _validate_no_query_params()
-        if card_id <= 0:
-            raise ValueError("card_id must be a positive integer.")
+        card_id = _parse_pos_int(card_id, "card_id")
 
         _validate_empty_body()
 
@@ -584,7 +671,12 @@ def revoke_scratch_card(card_id: int):
 @auth_required
 def reprint_scratch_cards():
     """
-    Retrieve existing scratch-card credentials and metadata for authorized printing/reprinting.
+    Retrieve existing ACTIVE scratch-card credentials and metadata for authorized printing/reprinting.
+    Supports two explicit modes:
+    - Explicit card_ids mode: rejects pagination (page, per_page); validates any supplied
+      academic_session_id, academic_term_id, or school_class_id against each card's stored scope.
+    - Criteria mode (card_ids omitted): requires both academic_session_id and academic_term_id;
+      supports optional school_class_id, page, and per_page with deterministic ordering.
     """
     try:
         _validate_no_query_params()
@@ -664,6 +756,11 @@ def reprint_scratch_cards():
                 raise ValueError(
                     f"per_page cannot exceed {ScratchCardService.MAX_REPRINT_BATCH_SIZE}."
                 )
+
+        if card_ids is not None and (page is not None or per_page is not None):
+            raise ValueError(
+                "Pagination parameters (page, per_page) are not allowed when explicit card_ids are provided."
+            )
 
         if card_ids is None and academic_session_id is None and academic_term_id is None:
             raise ValueError(

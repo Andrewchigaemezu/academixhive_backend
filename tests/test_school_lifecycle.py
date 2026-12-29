@@ -387,42 +387,45 @@ class TestSchoolLifecycle(unittest.TestCase):
         cls.pin_valid = "123456789012"
         cls.card_valid = ScratchCard(
             school_id=cls.school_target.id,
-            pin_hash=ScratchCardService.hash_pin(cls.pin_valid),
+            pin=cls.pin_valid,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(cls.pin_valid),
             academic_session_id=cls.session_target.id,
             academic_term_id=cls.term_target.id,
+            school_class_id=cls.class_target.id,
             student_id=cls.student_target.id,
             status=ScratchCard.STATUS_ACTIVE,
-            created_by=cls.user_principal_target.id,
+            created_by=cls.user_super_admin.id,
         )
-        cls.pin_used = "987654321098"
+        cls.pin_revoked = "987654321098"
         now = datetime.now(timezone.utc)
-        cls.card_used = ScratchCard(
+        cls.card_revoked = ScratchCard(
             school_id=cls.school_target.id,
-            pin_hash=ScratchCardService.hash_pin(cls.pin_used),
-            pin_fingerprint=ScratchCardService.generate_pin_fingerprint(cls.pin_used),
+            pin=cls.pin_revoked,
+            pin_fingerprint=ScratchCardService.generate_pin_fingerprint(cls.pin_revoked),
             academic_session_id=cls.session_target.id,
             academic_term_id=cls.term_target.id,
+            school_class_id=cls.class_target.id,
             student_id=cls.student_target.id,
-            status=ScratchCard.STATUS_USED,
+            status=ScratchCard.STATUS_REVOKED,
             created_at=now - timedelta(hours=1),
-            used_at=now,
-            created_by=cls.user_principal_target.id,
+            revoked_at=now,
+            created_by=cls.user_super_admin.id,
         )
         cls.pin_unpublished = "111222333444"
         cls.card_unpublished = ScratchCard(
             school_id=cls.school_target.id,
-            pin_hash=ScratchCardService.hash_pin(cls.pin_unpublished),
+            pin=cls.pin_unpublished,
             pin_fingerprint=ScratchCardService.generate_pin_fingerprint(cls.pin_unpublished),
             academic_session_id=cls.session_target.id,
             academic_term_id=cls.term_unpublished.id,
+            school_class_id=cls.class_target.id,
             student_id=cls.student_target.id,
             status=ScratchCard.STATUS_ACTIVE,
-            created_by=cls.user_principal_target.id,
+            created_by=cls.user_super_admin.id,
         )
-        db.session.add_all([cls.card_valid, cls.card_used, cls.card_unpublished])
+        db.session.add_all([cls.card_valid, cls.card_revoked, cls.card_unpublished])
         db.session.flush()
-        cls.created_card_ids.extend([cls.card_valid.id, cls.card_used.id, cls.card_unpublished.id])
+        cls.created_card_ids.extend([cls.card_valid.id, cls.card_revoked.id, cls.card_unpublished.id])
 
         db.session.commit()
 
@@ -822,10 +825,13 @@ class TestSchoolLifecycle(unittest.TestCase):
                 self.student_target.registration_number,
             )
 
-            # Card transitioned to USED in DB
+            # Reusable card stays ACTIVE and increments usage_count in DB
             db.session.expire_all()
             card = db.session.get(ScratchCard, self.card_valid.id)
-            self.assertEqual(card.status, ScratchCard.STATUS_USED)
+            self.assertEqual(card.status, ScratchCard.STATUS_ACTIVE)
+            self.assertGreaterEqual(card.usage_count, 1)
+            self.assertIsNotNone(card.first_used_at)
+            self.assertIsNotNone(card.last_used_at)
         finally:
             SchoolService.reactivate_school(self.user_super_admin, self.school_target.id)
 
@@ -834,10 +840,11 @@ class TestSchoolLifecycle(unittest.TestCase):
         download_token = ReportCardTokenService.create_download_token(
             school_id=self.school_target.id,
             student_id=self.student_target.id,
+            school_class_id=self.class_target.id,
             academic_session_id=self.session_target.id,
             academic_term_id=self.term_target.id,
             student_term_result_id=self.term_result_target.id,
-            scratch_card_id=self.card_used.id,
+            scratch_card_id=self.card_valid.id,
         )
 
         SchoolService.deactivate_school(self.user_super_admin, self.school_target.id)
@@ -885,23 +892,23 @@ class TestSchoolLifecycle(unittest.TestCase):
         finally:
             SchoolService.reactivate_school(self.user_super_admin, self.school_target.id)
 
-    def test_17_invalid_and_used_scratch_cards_rejected_for_deactivated_school(self):
-        """Invalid PINs, already-used cards, and tampered download tokens continue to be rejected."""
+    def test_17_invalid_and_revoked_scratch_cards_rejected_for_deactivated_school(self):
+        """Invalid PINs, revoked cards, and tampered download tokens continue to be rejected."""
         SchoolService.deactivate_school(self.user_super_admin, self.school_target.id)
         try:
-            # 1. Already-used scratch card rejected
-            resp_used = self.client.post(
+            # 1. Revoked scratch card rejected
+            resp_revoked = self.client.post(
                 "/api/public/results/redeem",
                 json={
                     "school_id": self.school_target.id,
                     "academic_term_id": self.term_target.id,
                     "school_class_id": self.class_target.id,
                     "registration_number": self.student_target.registration_number,
-                    "pin": self.pin_used,
+                    "pin": self.pin_revoked,
                 },
             )
-            self.assertEqual(resp_used.status_code, 400)
-            self.assertEqual(resp_used.get_json().get("error"), PublicResultService.GENERIC_REDEMPTION_ERROR)
+            self.assertEqual(resp_revoked.status_code, 400)
+            self.assertEqual(resp_revoked.get_json().get("error"), PublicResultService.GENERIC_REDEMPTION_ERROR)
 
             # 2. Non-existent / invalid PIN rejected
             resp_bad_pin = self.client.post(

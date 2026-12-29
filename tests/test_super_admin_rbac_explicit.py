@@ -1045,11 +1045,11 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             )
 
     # =========================================================================
-    # 11. print_scratch_cards
+    # 11. print_scratch_cards (SUPER_ADMIN-only)
     # =========================================================================
     def test_11_print_scratch_cards(self):
-        """11. print_scratch_cards: Super Admin generates and lists cards with mapping, denied without mapping, tenant isolation."""
-        # A. Positive: Super Admin generates and lists cards
+        """11. print_scratch_cards: Owning platform SUPER_ADMIN only; PRINCIPAL, ICT_ADMIN, TEACHER, non-owner denied."""
+        # A. Positive: Owning platform SUPER_ADMIN generates and lists cards
         card, pin = ScratchCardService.generate_scratch_card(
             calling_user=self.user_super_admin,
             school_id=self.school_a.id,
@@ -1058,6 +1058,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             academic_term_id=self.term_a.id,
         )
         self.assertIsNotNone(card.id)
+        self.assertEqual(card.school_class_id, self.class_a.id)
         self.assertEqual(len(pin), 12)
 
         cards = ScratchCardService.list_scratch_cards(
@@ -1090,7 +1091,23 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
                 school_id=None,
             )
 
-        # D. Tenant isolation: Principal Alpha cannot generate or list cards for School Beta
+        # D. School-bound roles (PRINCIPAL, ICT_ADMIN, TEACHER) unconditionally denied
+        for staff_user in (self.user_principal_a, self.user_ict_a, self.user_teacher_a):
+            with self.assertRaises(PermissionError):
+                ScratchCardService.generate_scratch_card(
+                    calling_user=staff_user,
+                    school_id=self.school_a.id,
+                    student_id=self.student_a.id,
+                    academic_session_id=self.session_a.id,
+                    academic_term_id=self.term_a.id,
+                )
+            with self.assertRaises(PermissionError):
+                ScratchCardService.list_scratch_cards(
+                    calling_user=staff_user,
+                    school_id=self.school_a.id,
+                )
+
+        # E. Cross-school tenant isolation: Principal Alpha denied for School Beta
         with self.assertRaises(PermissionError):
             ScratchCardService.generate_scratch_card(
                 calling_user=self.user_principal_a,

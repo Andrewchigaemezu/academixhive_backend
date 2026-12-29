@@ -22,6 +22,7 @@ class ReportCardTokenService:
     REQUIRED_IDENTIFIERS = (
         "school_id",
         "student_id",
+        "school_class_id",
         "academic_session_id",
         "academic_term_id",
         "student_term_result_id",
@@ -88,6 +89,7 @@ class ReportCardTokenService:
         cls,
         school_id: int,
         student_id: int,
+        school_class_id: int,
         academic_session_id: int,
         academic_term_id: int,
         student_term_result_id: int,
@@ -100,10 +102,11 @@ class ReportCardTokenService:
         Parameters:
             school_id: Database ID of the school.
             student_id: Database ID of the student.
+            school_class_id: Immutable school class ID bound to the scratch card/result.
             academic_session_id: Database ID of the academic session.
             academic_term_id: Database ID of the academic term.
             student_term_result_id: Database ID of the student's term result.
-            scratch_card_id: Database ID of the redeemed scratch card.
+            scratch_card_id: Database ID of the active scratch card.
             expires_delta: Optional custom expiration timedelta.
 
         Returns:
@@ -115,6 +118,9 @@ class ReportCardTokenService:
         """
         validated_school_id = cls._validate_positive_integer(school_id, "school_id")
         validated_student_id = cls._validate_positive_integer(student_id, "student_id")
+        validated_class_id = cls._validate_positive_integer(
+            school_class_id, "school_class_id"
+        )
         validated_session_id = cls._validate_positive_integer(
             academic_session_id, "academic_session_id"
         )
@@ -134,6 +140,7 @@ class ReportCardTokenService:
             "token_type": cls.TOKEN_TYPE,
             "school_id": validated_school_id,
             "student_id": validated_student_id,
+            "school_class_id": validated_class_id,
             "academic_session_id": validated_session_id,
             "academic_term_id": validated_term_id,
             "student_term_result_id": validated_term_result_id,
@@ -165,6 +172,7 @@ class ReportCardTokenService:
                 - token_type: str ("report_card_download")
                 - school_id: int
                 - student_id: int
+                - school_class_id: int
                 - academic_session_id: int
                 - academic_term_id: int
                 - student_term_result_id: int
