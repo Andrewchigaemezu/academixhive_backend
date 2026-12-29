@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import threading
 import unittest
 from datetime import date
@@ -47,26 +51,9 @@ class TestTeacherSelfContext(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test schools
-        cls.school_1 = School(
-            name="Teacher Context Test School 1",
-            email="school1_teacher_ctx@test.com",
-            phone="08051111111",
-            address="1 Teacher Way",
-        )
-        cls.school_2 = School(
-            name="Teacher Context Test School 2",
-            email="school2_teacher_ctx@test.com",
-            phone="08052222222",
-            address="2 Teacher Way",
-        )
-        db.session.add_all([cls.school_1, cls.school_2])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
         cls.created_user_ids = []
 
-        # 3. Create test users
+        # 2. Create SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Context Super Admin",
             email="superadmin_ctx@test.com",
@@ -80,6 +67,24 @@ class TestTeacherSelfContext(unittest.TestCase):
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
+        cls.school_1 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Teacher Context Test School 1",
+            email="school1_teacher_ctx@test.com",
+            phone="08051111111",
+            address="1 Teacher Way",
+        )
+        cls.school_2 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Teacher Context Test School 2",
+            email="school2_teacher_ctx@test.com",
+            phone="08052222222",
+            address="2 Teacher Way",
+        )
+
+        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
+
+        # 3. Create school-bound test users
         cls.user_principal = User(
             full_name="Context Principal",
             email="principal_ctx@test.com",
@@ -89,9 +94,6 @@ class TestTeacherSelfContext(unittest.TestCase):
             is_active=True,
         )
         db.session.add(cls.user_principal)
-        db.session.flush()
-        cls.school_1.owner_id = cls.user_super_admin.id
-        cls.school_2.owner_id = cls.user_super_admin.id
         db.session.flush()
         cls.created_user_ids.append(cls.user_principal.id)
         db.session.add(UserRole(user_id=cls.user_principal.id, role_id=cls.role_principal.id, school_id=cls.school_1.id))

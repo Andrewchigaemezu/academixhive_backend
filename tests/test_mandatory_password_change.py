@@ -1,5 +1,7 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+import hashlib
 import unittest
+from datetime import datetime, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask import Blueprint, jsonify
 
@@ -7,6 +9,7 @@ from app import create_app
 from app.extensions import db
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode, VerificationPurpose
@@ -34,22 +37,53 @@ class TestMandatoryPasswordChange(unittest.TestCase):
         hashed_initial_password = generate_password_hash(cls.initial_password)
 
         # 1. Fetch system roles
+        cls.role_super_admin = Role.query.filter_by(name="SUPER_ADMIN").first()
         cls.role_teacher = Role.query.filter_by(name="TEACHER").first()
-        if not cls.role_teacher:
-            raise RuntimeError("Required system role 'TEACHER' missing from test database.")
+        if not cls.role_super_admin or not cls.role_teacher:
+            raise RuntimeError("Required system roles are missing from test database.")
 
-        # 2. Create isolated test school
+        cls.created_user_ids = []
+        cls.created_school_ids = []
+
+        # 2. Create SUPER_ADMIN owner and isolated single-use access code first
+        cls.user_super_admin = User(
+            full_name="Super Admin Mandatory Pwd",
+            email="superadmin_mandatory_pwd@test.com",
+            phone="08010000000",
+            school_id=None,
+            password_hash=hashed_initial_password,
+            is_active=True,
+            must_change_password=False,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        cls.created_user_ids.append(cls.user_super_admin.id)
+        db.session.add(
+            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None)
+        )
+
+        cls.school_access_code = SchoolAccessCode(
+            code_prefix="TESTMPW1",
+            code_hash=hashlib.sha256(b"TESTMPW1-MPWD-CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(cls.school_access_code)
+        db.session.flush()
+
+        # 3. Create isolated test school bound to issuer & access code
         cls.school = School(
             name="Password Change Test School",
             email="pwd_school@test.com",
             phone="08012345678",
             address="123 Test Street",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.school_access_code.id,
         )
         db.session.add(cls.school)
         db.session.flush()
-
-        cls.created_user_ids = []
-        cls.created_school_ids = [cls.school.id]
+        cls.created_school_ids.append(cls.school.id)
 
         # 3. Create test users:
         # A. Normal user (must_change_password=False)

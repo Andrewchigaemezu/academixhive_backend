@@ -6,36 +6,36 @@ class SchoolAccessCode(db.Model):
     __tablename__ = "school_access_codes"
 
     STATUS_ACTIVE = "ACTIVE"
-    STATUS_EXHAUSTED = "EXHAUSTED"
+    STATUS_RESERVED = "RESERVED"
+    STATUS_REDEEMED = "REDEEMED"
     STATUS_REVOKED = "REVOKED"
     STATUS_EXPIRED = "EXPIRED"
 
     VALID_STATUSES = {
         STATUS_ACTIVE,
-        STATUS_EXHAUSTED,
+        STATUS_RESERVED,
+        STATUS_REDEEMED,
         STATUS_REVOKED,
         STATUS_EXPIRED,
     }
 
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
-    # Standalone index=True removed; uq_school_access_codes_code_hash unique constraint
-    # provides the required lookup index without a duplicate standalone index.
     code_hash = db.Column(db.String(64), nullable=False)
     code_prefix = db.Column(db.String(32), nullable=False)
     issuer_id = db.Column(
         db.Integer,
-        db.ForeignKey("users.id", ondelete="RESTRICT"),
+        db.ForeignKey("users.id", name="fk_school_access_codes_issuer_id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )
     status = db.Column(db.String(20), default=STATUS_ACTIVE, nullable=False)
-    max_uses = db.Column(db.Integer, default=1, nullable=False)
-    times_redeemed = db.Column(db.Integer, default=0, nullable=False)
     expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    reserved_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    redeemed_at = db.Column(db.DateTime(timezone=True), nullable=True)
     revoked_at = db.Column(db.DateTime(timezone=True), nullable=True)
     revoked_by_id = db.Column(
         db.Integer,
-        db.ForeignKey("users.id", ondelete="SET NULL"),
+        db.ForeignKey("users.id", name="fk_school_access_codes_revoked_by_id", ondelete="SET NULL"),
         nullable=True,
     )
     revocation_reason = db.Column(db.Text, nullable=True)
@@ -50,25 +50,13 @@ class SchoolAccessCode(db.Model):
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    last_redeemed_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         db.UniqueConstraint("code_hash", name="uq_school_access_codes_code_hash"),
+        db.UniqueConstraint("id", "issuer_id", name="uq_school_access_codes_id_issuer"),
         db.CheckConstraint(
-            "status IN ('ACTIVE', 'EXHAUSTED', 'REVOKED', 'EXPIRED')",
+            "status IN ('ACTIVE', 'RESERVED', 'REDEEMED', 'REVOKED', 'EXPIRED')",
             name="ck_school_access_codes_status_valid",
-        ),
-        db.CheckConstraint(
-            "max_uses > 0",
-            name="ck_school_access_codes_max_uses_positive",
-        ),
-        db.CheckConstraint(
-            "times_redeemed >= 0",
-            name="ck_school_access_codes_times_redeemed_non_negative",
-        ),
-        db.CheckConstraint(
-            "times_redeemed <= max_uses",
-            name="ck_school_access_codes_times_redeemed_lte_max_uses",
         ),
         db.Index(
             "ix_school_access_codes_issuer_status",
@@ -77,21 +65,30 @@ class SchoolAccessCode(db.Model):
         ),
     )
 
-    issuer = db.relationship("User", foreign_keys=[issuer_id], backref=db.backref("issued_access_codes", lazy="dynamic"))
+    issuer = db.relationship(
+        "User",
+        foreign_keys=[issuer_id],
+        backref=db.backref("issued_access_codes", lazy="dynamic"),
+    )
     revoked_by = db.relationship("User", foreign_keys=[revoked_by_id])
-    redemptions = db.relationship(
-        "SchoolAccessCodeRedemption",
+    reservations = db.relationship(
+        "SchoolAccessCodeReservation",
         back_populates="access_code",
         passive_deletes="all",
-        order_by="SchoolAccessCodeRedemption.redeemed_at.desc()",
+        order_by="SchoolAccessCodeReservation.reserved_at.desc()",
+    )
+    redemption = db.relationship(
+        "SchoolAccessCodeRedemption",
+        back_populates="access_code",
+        uselist=False,
+        passive_deletes="all",
     )
 
     @property
     def is_expired(self) -> bool:
         """
         Evaluates whether the access code has expired.
-        Safely normalizes both timezone-naive and timezone-aware datetimes to UTC
-        to prevent comparison TypeErrors across database dialects (PostgreSQL, SQLite).
+        Safely normalizes both timezone-naive and timezone-aware datetimes to UTC.
         """
         if self.expires_at is None:
             return False
@@ -105,14 +102,9 @@ class SchoolAccessCode(db.Model):
     @property
     def is_eligible(self) -> bool:
         """
-        Convenience property reflecting passive code eligibility based on current attributes.
-
-        IMPORTANT:
-        This model property alone does NOT enforce caller authorization or concurrency control.
-        Authorization (verifying the caller is an active Super Admin or authorized applicant)
-        and race-condition prevention (acquiring row-level database locks via SELECT ... FOR UPDATE)
-        must strictly be enforced by the service layer (e.g. SchoolRegistrationService and
-        SchoolAccessCodeService) within an atomic database transaction.
+        Passive check indicating whether this single-use access code is currently
+        available to validate and authorize a new school registration application.
+        Service-layer row locking (SELECT ... FOR UPDATE) enforces exclusivity.
         """
         if self.status != self.STATUS_ACTIVE:
             return False
@@ -120,9 +112,115 @@ class SchoolAccessCode(db.Model):
             return False
         if self.is_expired:
             return False
-        if self.times_redeemed >= self.max_uses:
-            return False
         return True
+
+
+class SchoolAccessCodeReservation(db.Model):
+    """
+    Explicit pending reservation linking one single-use SchoolAccessCode
+    to one PENDING SchoolRegistrationApplication prior to approval.
+    """
+
+    __tablename__ = "school_access_code_reservations"
+
+    STATUS_ACTIVE = "ACTIVE"
+    STATUS_CONVERTED = "CONVERTED"
+    STATUS_RELEASED = "RELEASED"
+
+    VALID_STATUSES = {
+        STATUS_ACTIVE,
+        STATUS_CONVERTED,
+        STATUS_RELEASED,
+    }
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    access_code_id = db.Column(
+        db.Integer,
+        db.ForeignKey(
+            "school_access_codes.id",
+            name="fk_school_access_code_reservations_access_code_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+        index=True,
+    )
+    application_id = db.Column(
+        db.Integer,
+        db.ForeignKey(
+            "school_registration_applications.id",
+            name="fk_school_access_code_reservations_application_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    applicant_email = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.String(20), default=STATUS_ACTIVE, nullable=False)
+    reserved_at = db.Column(
+        db.DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    released_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    converted_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint(
+            "application_id",
+            name="uq_school_access_code_reservations_application_id",
+        ),
+        db.ForeignKeyConstraint(
+            ["application_id", "access_code_id"],
+            [
+                "school_registration_applications.id",
+                "school_registration_applications.access_code_id",
+            ],
+            name="fk_school_access_code_reservations_app_code_match",
+            ondelete="RESTRICT",
+        ),
+        db.CheckConstraint(
+            "status IN ('ACTIVE', 'CONVERTED', 'RELEASED')",
+            name="ck_school_access_code_reservations_status_valid",
+        ),
+        db.CheckConstraint(
+            "released_at IS NULL OR status = 'RELEASED'",
+            name="ck_school_access_code_reservations_released_status",
+        ),
+        db.CheckConstraint(
+            "status != 'RELEASED' OR released_at IS NOT NULL",
+            name="ck_school_access_code_reservations_released_has_timestamp",
+        ),
+        db.CheckConstraint(
+            "converted_at IS NULL OR status = 'CONVERTED'",
+            name="ck_school_access_code_reservations_converted_status",
+        ),
+        db.CheckConstraint(
+            "status != 'CONVERTED' OR converted_at IS NOT NULL",
+            name="ck_school_access_code_reservations_converted_has_timestamp",
+        ),
+        db.CheckConstraint(
+            "NOT (released_at IS NOT NULL AND converted_at IS NOT NULL)",
+            name="ck_school_access_code_reservations_exclusive_terminal_ts",
+        ),
+        db.Index(
+            "uq_school_access_code_reservations_active_code",
+            "access_code_id",
+            unique=True,
+            postgresql_where=db.text("status IN ('ACTIVE', 'CONVERTED')"),
+            sqlite_where=db.text("status IN ('ACTIVE', 'CONVERTED')"),
+        ),
+    )
+
+    access_code = db.relationship(
+        "SchoolAccessCode",
+        back_populates="reservations",
+        passive_deletes="all",
+    )
+    application = db.relationship(
+        "SchoolRegistrationApplication",
+        foreign_keys=[application_id],
+        backref=db.backref("reservation", uselist=False, passive_deletes="all"),
+        passive_deletes="all",
+    )
 
 
 class SchoolAccessCodeRedemption(db.Model):
@@ -131,21 +229,30 @@ class SchoolAccessCodeRedemption(db.Model):
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     access_code_id = db.Column(
         db.Integer,
-        db.ForeignKey("school_access_codes.id", ondelete="RESTRICT"),
+        db.ForeignKey(
+            "school_access_codes.id",
+            name="fk_school_access_code_redemptions_access_code_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
-        index=True,
     )
     school_id = db.Column(
         db.Integer,
-        db.ForeignKey("schools.id", ondelete="CASCADE"),
+        db.ForeignKey(
+            "schools.id",
+            name="fk_school_access_code_redemptions_school_id",
+            ondelete="CASCADE",
+        ),
         nullable=False,
     )
-    # Standalone index=True removed; uq_school_access_code_redemptions_application_id
-    # provides the required lookup index without a duplicate standalone index.
     application_id = db.Column(
         db.Integer,
-        db.ForeignKey("school_registration_applications.id", ondelete="SET NULL"),
-        nullable=True,
+        db.ForeignKey(
+            "school_registration_applications.id",
+            name="fk_school_access_code_redemptions_application_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
     )
     redeemed_by_applicant_email = db.Column(db.String(255), nullable=False)
     redeemed_at = db.Column(
@@ -155,8 +262,27 @@ class SchoolAccessCodeRedemption(db.Model):
     )
 
     __table_args__ = (
-        db.UniqueConstraint("school_id", name="uq_school_access_code_redemptions_school_id"),
-        db.UniqueConstraint("application_id", name="uq_school_access_code_redemptions_application_id"),
+        db.UniqueConstraint(
+            "access_code_id",
+            name="uq_school_access_code_redemptions_access_code_id",
+        ),
+        db.UniqueConstraint(
+            "school_id",
+            name="uq_school_access_code_redemptions_school_id",
+        ),
+        db.UniqueConstraint(
+            "application_id",
+            name="uq_school_access_code_redemptions_application_id",
+        ),
+        db.ForeignKeyConstraint(
+            ["application_id", "access_code_id"],
+            [
+                "school_registration_applications.id",
+                "school_registration_applications.access_code_id",
+            ],
+            name="fk_school_access_code_redemptions_app_code_match",
+            ondelete="RESTRICT",
+        ),
         db.Index(
             "ix_school_access_code_redemptions_code_redeemed_at",
             "access_code_id",
@@ -166,7 +292,7 @@ class SchoolAccessCodeRedemption(db.Model):
 
     access_code = db.relationship(
         "SchoolAccessCode",
-        back_populates="redemptions",
+        back_populates="redemption",
         passive_deletes="all",
     )
     school = db.relationship(
@@ -180,6 +306,7 @@ class SchoolAccessCodeRedemption(db.Model):
     )
     application = db.relationship(
         "SchoolRegistrationApplication",
-        backref=db.backref("redemption", uselist=False, passive_deletes=True),
-        passive_deletes=True,
+        foreign_keys=[application_id],
+        backref=db.backref("redemption", uselist=False, passive_deletes="all"),
+        passive_deletes="all",
     )

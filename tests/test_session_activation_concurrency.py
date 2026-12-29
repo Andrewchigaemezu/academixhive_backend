@@ -1,7 +1,8 @@
+import hashlib
 import threading
 import time
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from werkzeug.security import generate_password_hash
 
 from sqlalchemy import inspect, text
@@ -16,6 +17,7 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.academic.session_service import AcademicSessionService
@@ -69,28 +71,11 @@ class TestSessionActivationConcurrency(unittest.TestCase):
             db.session.commit()
             cls.created_index_in_test = True
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Session Concurrency School A",
-            email="session_conc_a@test.com",
-            phone="08051111111",
-            address="1 Concurrency Way A",
-        )
-        cls.school_b = School(
-            name="Session Concurrency School B",
-            email="session_conc_b@test.com",
-            phone="08052222222",
-            address="2 Concurrency Way B",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+        cls.created_school_ids = []
         cls.created_user_ids = []
         cls.created_session_ids = []
 
-        # 3. Create test users
-        # SUPER_ADMIN
+        # 2. Create SUPER_ADMIN first, then single-use access codes and test schools
         cls.user_super_admin = User(
             full_name="Concurrency Super Admin",
             email="superadmin_conc@test.com",
@@ -101,11 +86,49 @@ class TestSessionActivationConcurrency(unittest.TestCase):
         )
         db.session.add(cls.user_super_admin)
         db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-        db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        now = datetime.now(timezone.utc)
+        code_a = SchoolAccessCode(
+            code_prefix="ACX-SESSA",
+            code_hash=hashlib.sha256(b"SESS_CONC_SCHOOL_A").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        code_b = SchoolAccessCode(
+            code_prefix="ACX-SESSB",
+            code_hash=hashlib.sha256(b"SESS_CONC_SCHOOL_B").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([code_a, code_b])
+        db.session.flush()
+
+        cls.school_a = School(
+            name="Session Concurrency School A",
+            email="session_conc_a@test.com",
+            phone="08051111111",
+            address="1 Concurrency Way A",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_a.id,
+            is_active=True,
+        )
+        cls.school_b = School(
+            name="Session Concurrency School B",
+            email="session_conc_b@test.com",
+            phone="08052222222",
+            address="2 Concurrency Way B",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_b.id,
+            is_active=True,
+        )
+        db.session.add_all([cls.school_a, cls.school_b])
+        db.session.flush()
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
 
         # PRINCIPAL for School A
         cls.user_principal_a = User(

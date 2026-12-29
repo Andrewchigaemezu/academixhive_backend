@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from datetime import date
 from werkzeug.security import generate_password_hash
@@ -49,21 +53,33 @@ class TestFormTeacherByTeacher(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test schools
-        cls.school_1 = School(
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
+        cls.user_super_admin = User(
+            full_name="FT By Teacher Super Admin",
+            email="superadmin_ft_byteacher@test.com",
+            phone="08039999000",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        cls.school_1 = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="FT By Teacher School 1",
             email="s1_ft_byteacher@test.com",
             phone="08031111111",
             address="1 Form Teacher Way",
         )
-        cls.school_2 = School(
+        cls.school_2 = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="FT By Teacher School 2",
             email="s2_ft_byteacher@test.com",
             phone="08032222222",
             address="2 Form Teacher Way",
         )
-        db.session.add_all([cls.school_1, cls.school_2])
-        db.session.flush()
 
         cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
         cls.created_user_ids = []

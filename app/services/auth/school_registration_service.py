@@ -6,9 +6,10 @@ import secrets
 import string
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Optional, Union
 
-import sqlalchemy as sa
+from flask import current_app, has_app_context
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
@@ -17,12 +18,20 @@ from app.extensions import db
 from app.integrations.ses import EmailDeliveryError, send_email
 from app.models.role import Role
 from app.models.school import School
-from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.user import User
 from app.models.user_role import UserRole
-from app.models.verification_code import VerificationPurpose
+from app.models.verification_code import VerificationCode, VerificationPurpose
 from app.services.auth.authorization_service import AuthorizationService
+from app.services.auth.school_access_code_service import (
+    ConflictError,
+    SchoolAccessCodeService,
+)
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.auth.verification_service import VerificationService
 
@@ -31,19 +40,23 @@ logger = logging.getLogger(__name__)
 
 class SchoolRegistrationService:
     """
-    Service layer orchestrating the end-to-end self-service school registration workflow:
-    1. Pre-submission applicant email verification code generation and dispatch.
-    2. Public school registration application submission with atomic verification consumption.
-    3. Super Admin listing and inspection of registration applications with bounded pagination.
-    4. Super Admin approval with atomic provisioning of School, Principal, and UserRole records.
-    5. Super Admin rejection with mandatory rejection reason and silent notification policy.
-    6. Super Admin resend of temporary credentials for unactivated Principal accounts.
+    Canonical service layer orchestrating the mandatory single-use access-code
+    school registration and approval lifecycle:
+    1. Public access-code validation (read-only, non-reserving).
+    2. Principal email OTP dispatch and mandatory signed verification-token binding.
+    3. Canonical school registration application submission (PENDING + atomic reservation).
+    4. Issuer-isolated SUPER_ADMIN application listing and inspection.
+    5. Atomic issuer-only approval: provisions School, Principal, UserRole, and permanent redemption.
+    6. Atomic issuer-only rejection: releases reservation and restores ACTIVE/EXPIRED/REVOKED state.
+    7. Issuer-only credential resend for unactivated Principal accounts.
     """
 
     EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     ROLE_PRINCIPAL: str = "PRINCIPAL"
     DEFAULT_PAGE_SIZE: int = 20
     MAX_PAGE_SIZE: int = 100
+    VERIFICATION_TOKEN_SALT: str = "academixhive-school-registration-email-verified"
+    VERIFICATION_TOKEN_MAX_AGE_SECONDS: int = 1800  # 30 minutes
 
     PUBLIC_SERIALIZED_FIELDS: tuple = (
         "id",
@@ -55,31 +68,34 @@ class SchoolRegistrationService:
         "applicant_email",
         "applicant_phone",
         "status",
+        "principal_email_verified",
+        "principal_email_verified_at",
+        "access_code_id",
+        "access_code_prefix",
         "created_at",
     )
     ADMIN_SERIALIZED_FIELDS: tuple = PUBLIC_SERIALIZED_FIELDS + (
+        "access_code_status",
+        "issuing_super_admin_id",
         "rejection_reason",
         "reviewed_by_user_id",
         "reviewed_at",
         "created_school_id",
+        "created_school_name",
         "created_principal_id",
+        "created_principal_name",
         "credential_email_sent",
         "credential_email_error",
         "credential_email_sent_at",
-        "access_code_id",
         "updated_at",
     )
 
     # =========================================================================
-    # Internal Validation and Authorization Helpers
+    # Internal Validation, Authorization & Token Helpers
     # =========================================================================
 
     @classmethod
     def _require_super_admin(cls, calling_user: Union[User, int]) -> User:
-        """
-        Resolves the calling user and strictly enforces universal SUPER_ADMIN authorization.
-        Rejects non-super-admin users, inactive accounts, and invalid caller references.
-        """
         actor = TargetSchoolResolver.resolve_calling_user(calling_user)
         if not AuthorizationService.is_super_admin(actor):
             raise PermissionError("Only platform administrators can perform this action.")
@@ -87,10 +103,6 @@ class SchoolRegistrationService:
 
     @classmethod
     def _normalize_email(cls, email: str, field_name: str = "Email") -> str:
-        """
-        Validates and normalizes an email address according to functional unique index rules:
-        lower(trim(email)). Enforces formatting and maximum length.
-        """
         if not email or not isinstance(email, str) or not email.strip():
             raise ValueError(f"{field_name} is required.")
         normalized = email.strip().lower()
@@ -102,7 +114,6 @@ class SchoolRegistrationService:
     def _validate_required_string(
         cls, value: Any, field_name: str, max_length: int = 255
     ) -> str:
-        """Validates that a field is a non-empty string within bounded character length."""
         if not value or not isinstance(value, str) or not value.strip():
             raise ValueError(f"{field_name} is required.")
         cleaned = value.strip()
@@ -112,7 +123,6 @@ class SchoolRegistrationService:
 
     @classmethod
     def _validate_phone(cls, phone: Any, field_name: str = "Phone number") -> str:
-        """Validates that a telephone number is a non-empty string up to 30 characters."""
         if not phone or not isinstance(phone, str) or not phone.strip():
             raise ValueError(f"{field_name} is required.")
         cleaned = phone.strip()
@@ -122,7 +132,6 @@ class SchoolRegistrationService:
 
     @classmethod
     def _validate_verification_code(cls, code: Any) -> str:
-        """Validates that a verification code is a non-empty numeric string."""
         if not code or not isinstance(code, str) or not str(code).strip():
             raise ValueError("Verification code is required.")
         cleaned = str(code).strip()
@@ -132,7 +141,6 @@ class SchoolRegistrationService:
 
     @classmethod
     def _validate_id(cls, entity_id: Any, field_name: str = "ID") -> int:
-        """Validates that an identifier is a strictly positive integer."""
         if (
             entity_id is None
             or isinstance(entity_id, bool)
@@ -144,11 +152,6 @@ class SchoolRegistrationService:
 
     @classmethod
     def _generate_temporary_password(cls, length: int = 16) -> str:
-        """
-        Generates a cryptographically secure temporary password using secrets (CSPRNG):
-        - Guarantees at least one uppercase letter, one lowercase letter, one digit, and one special character.
-        - Fills the remaining characters from the combined set and shuffles using CSPRNG.
-        """
         if length < 8:
             length = 16
         special_chars = "!@#$%^&*"
@@ -162,28 +165,109 @@ class SchoolRegistrationService:
         combined = guaranteed_chars + [
             secrets.choice(alphabet) for _ in range(length - len(guaranteed_chars))
         ]
-        # Fisher-Yates shuffle with CSPRNG
         for i in range(len(combined) - 1, 0, -1):
             j = secrets.randbelow(i + 1)
             combined[i], combined[j] = combined[j], combined[i]
         return "".join(combined)
 
+    @classmethod
+    def _get_token_serializer(cls) -> URLSafeTimedSerializer:
+        secret = None
+        if has_app_context():
+            secret = (
+                current_app.config.get("JWT_SECRET_KEY")
+                or current_app.config.get("SECRET_KEY")
+            )
+            if not secret and current_app.config.get("TESTING") is True:
+                secret = "academixhive-isolated-testing-verification-key"
+        if not secret:
+            raise RuntimeError("Server signing secret is not configured.")
+        return URLSafeTimedSerializer(secret_key=secret, salt=cls.VERIFICATION_TOKEN_SALT)
+
+    @classmethod
+    def _create_verification_token(
+        cls,
+        vc_id: int,
+        applicant_email: str,
+        access_code_id: int,
+    ) -> str:
+        serializer = cls._get_token_serializer()
+        return serializer.dumps(
+            {
+                "purpose": "school_registration_email_verified",
+                "vc_id": vc_id,
+                "email": applicant_email,
+                "access_code_id": access_code_id,
+            }
+        )
+
+    @classmethod
+    def _parse_verification_token(cls, token: str) -> Dict[str, Any]:
+        if not token or not isinstance(token, str) or not token.strip():
+            raise ValueError("Valid verification token is required.")
+        serializer = cls._get_token_serializer()
+        try:
+            payload = serializer.loads(
+                token.strip(),
+                max_age=cls.VERIFICATION_TOKEN_MAX_AGE_SECONDS,
+            )
+        except SignatureExpired:
+            raise ValueError("Email verification session has expired. Please verify your email again.")
+        except BadSignature:
+            raise ValueError("Invalid verification token.")
+
+        if (
+            not isinstance(payload, dict)
+            or payload.get("purpose") != "school_registration_email_verified"
+            or not isinstance(payload.get("vc_id"), int)
+            or not isinstance(payload.get("email"), str)
+            or not isinstance(payload.get("access_code_id"), int)
+        ):
+            raise ValueError("Invalid verification token payload.")
+        return payload
+
+    @classmethod
+    def _format_utc_iso(cls, dt: Optional[datetime]) -> Optional[str]:
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+
     # =========================================================================
-    # Public Service Interface
+    # Stages 2, 3 & 4: Access Code Validation, Email Verification & Submission
     # =========================================================================
 
     @classmethod
-    def send_applicant_verification_code(cls, applicant_email: str) -> bool:
+    def _assert_public_access_code_eligible(
+        cls,
+        code_obj: Optional[SchoolAccessCode],
+    ) -> None:
         """
-        Sends an email verification code to a prospective school registration applicant:
-        - Validates and normalizes the applicant email address.
-        - Issues a verification code via VerificationService.send_verification_email.
-        - Scoped to purpose SCHOOL_REGISTRATION, school_id=None, and exact_scope=True.
-        - Passes templates containing {code} which VerificationService replaces with the generated CSPRNG code.
-        - Does not create an application or user record.
-        - Does not expose the verification code in return values or logs.
-        - Propagates EmailDeliveryError if email transport fails.
+        Validates that an access code is active, unrevoked, unexpired, and issued
+        by an active SUPER_ADMIN without revealing internal lifecycle states or
+        issuer details to public registration callers.
         """
+        try:
+            SchoolAccessCodeService._verify_code_available_and_issuer_active(
+                code_obj, require_active=True
+            )
+        except (ValueError, ConflictError):
+            raise ValueError("Invalid or ineligible access code.")
+
+    @classmethod
+    def send_applicant_verification_code(
+        cls,
+        applicant_email: str,
+        access_code: str,
+    ) -> bool:
+        """
+        Stage 3 Step A:
+        Requires a valid ACTIVE single-use access code before sending a one-time
+        verification code to the proposed Principal's email.
+        Does NOT reserve or redeem the access code.
+        """
+        SchoolAccessCodeService.validate_public_access_code(access_code)
         normalized_email = cls._normalize_email(applicant_email, "Applicant email")
 
         subject = "AcademixHive School Registration Verification Code"
@@ -214,37 +298,95 @@ class SchoolRegistrationService:
         return True
 
     @classmethod
-    def register_school_with_access_code(
+    def verify_applicant_email(
         cls,
-        data: Dict[str, Any],
+        applicant_email: str,
+        access_code: str,
+        verification_code: str,
     ) -> Dict[str, Any]:
         """
-        Executes atomic self-service school registration using a valid Super Admin Access Code:
-        1. Validates registration payload fields and access_code presence/types.
-        2. Computes access code hash and acquires row-level lock on SchoolAccessCode (with_for_update()).
-        3. Validates access code eligibility: active status, not revoked, not expired, usage limit not exhausted.
-        4. Rechecks school email and applicant email uniqueness against active records.
-        5. Atomically verifies applicant email verification code with commit=False BEFORE staging writes.
-        6. Resolves code's issuing Super Admin (code.issuer_id) as the permanent School owner.
-        7. Provisions School (with permanent owner_id=code.issuer_id and access_code_id=code.id),
-           Principal User, and UserRole records in a single database transaction.
-        8. Provisions SchoolRegistrationApplication record with status APPROVED.
-        9. Consumes access code: increments times_redeemed, updates last_redeemed_at, sets status EXHAUSTED if limit met.
-        10. Records redemption audit in SchoolAccessCodeRedemption.
-        11. Commits all records atomically in one database transaction.
-        12. Dispatches temporary credentials email post-commit.
-        13. Returns structured dictionary containing provisioned entities and ownership metadata.
+        Stage 3 Step B:
+        Verifies the principal's email OTP and issues a signed, single-use
+        verification token bound strictly to (verification_code_id, email, access_code_id).
+        Does NOT create a School or User and does NOT reserve the access code.
+        """
+        normalized_email = cls._normalize_email(applicant_email, "Applicant email")
+        clean_otp = cls._validate_verification_code(verification_code)
+
+        if not access_code or not isinstance(access_code, str) or not access_code.strip():
+            raise ValueError("access_code is required.")
+
+        code_hash = SchoolAccessCodeService._hash_code(access_code)
+        code_obj = SchoolAccessCode.query.filter_by(code_hash=code_hash).first()
+        cls._assert_public_access_code_eligible(code_obj)
+
+        vc_record = VerificationService.verify_code_and_get_record(
+            email=normalized_email,
+            code=clean_otp,
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            school_id=None,
+            exact_scope=True,
+            commit=True,
+        )
+        if vc_record is None:
+            raise ValueError("Invalid or expired verification code.")
+
+        token = cls._create_verification_token(
+            vc_id=vc_record.id,
+            applicant_email=normalized_email,
+            access_code_id=code_obj.id,
+        )
+
+        return {
+            "verified": True,
+            "applicant_email": normalized_email,
+            "access_code_prefix": code_obj.code_prefix,
+            "verification_token": token,
+            "expires_in_seconds": cls.VERIFICATION_TOKEN_MAX_AGE_SECONDS,
+        }
+
+    @classmethod
+    def submit_application(cls, data: Dict[str, Any]) -> SchoolRegistrationApplication:
+        """
+        Stages 4 & 5 — Canonical School Registration Application Submission:
+        - Requires a valid ACTIVE single-use access code (rejects missing/null/empty/whitespace
+          and normalizes unavailable code errors at the public boundary).
+        - Requires a signed `verification_token` from verify_applicant_email strictly
+          bound to the submitted email and exact access code; rejects direct `verification_code`.
+        - Atomically creates a PENDING SchoolRegistrationApplication + SchoolAccessCodeReservation
+          and marks SchoolAccessCode as RESERVED under PostgreSQL FOR UPDATE row lock.
+        - NEVER creates a School, Principal User, UserRole, or SchoolAccessCodeRedemption.
         """
         if not data or not isinstance(data, dict):
             raise ValueError("Request body must be a valid dictionary.")
 
-        # Reject any attempted frontend ownership forgery
-        forbidden_keys = {"owner_id", "issuer_id", "super_admin_id", "id", "status"}
+        forbidden_keys = {
+            "owner_id",
+            "issuer_id",
+            "super_admin_id",
+            "access_code_id",
+            "id",
+            "status",
+            "reviewed_by_user_id",
+            "reviewed_at",
+            "created_school_id",
+            "created_principal_id",
+            "verification_code_id",
+            "principal_email_verified",
+            "principal_email_verified_at",
+            "email_verified",
+        }
         forged = [k for k in data if k in forbidden_keys]
         if forged:
             raise ValueError(f"Fields not allowed: {', '.join(sorted(forged))}")
 
-        # 1. Field validation and sanitization
+        if "verification_code" in data:
+            raise ValueError(
+                "Direct 'verification_code' submission is not permitted. "
+                "Verify your email first and submit 'verification_token'."
+            )
+
+        # 1. Validate required school & applicant details
         school_name = cls._validate_required_string(data.get("school_name"), "School name", 255)
         school_address = cls._validate_required_string(data.get("school_address"), "School address", 255)
         school_phone = cls._validate_phone(data.get("school_phone"), "School phone")
@@ -253,111 +395,112 @@ class SchoolRegistrationService:
         applicant_name = cls._validate_required_string(data.get("applicant_name"), "Applicant name", 255)
         applicant_phone = cls._validate_phone(data.get("applicant_phone"), "Applicant phone")
         norm_applicant_email = cls._normalize_email(data.get("applicant_email"), "Applicant email")
-        clean_verification_code = cls._validate_verification_code(data.get("verification_code"))
 
         raw_access_code = data.get("access_code")
         if not raw_access_code or not isinstance(raw_access_code, str) or not raw_access_code.strip():
             raise ValueError("access_code is required.")
-        clean_access_code = raw_access_code.strip()
+        code_hash = SchoolAccessCodeService._hash_code(raw_access_code)
 
-        # 2. Check existing registered school email (case-insensitive)
+        raw_token = data.get("verification_token")
+        if not raw_token or not isinstance(raw_token, str) or not str(raw_token).strip():
+            raise ValueError("verification_token is required.")
+
+        token_payload = cls._parse_verification_token(raw_token)
+        if token_payload["email"] != norm_applicant_email:
+            raise ValueError(
+                "Submitted applicant email does not match the verified email address. Complete email verification again."
+            )
+
+        # 2. Pre-check email uniqueness before touching VerificationCode state
         existing_school = School.query.filter(
             func.lower(func.trim(School.email)) == norm_school_email
         ).first()
         if existing_school:
-            raise ValueError(f"A school with email '{norm_school_email}' is already registered.")
+            raise ConflictError(f"A school with email '{norm_school_email}' is already registered.")
 
-        # 3. Check applicant email uniqueness against global User accounts
+        existing_pending = SchoolRegistrationApplication.query.filter(
+            func.lower(func.trim(SchoolRegistrationApplication.school_email)) == norm_school_email,
+            SchoolRegistrationApplication.status == SchoolRegistrationApplication.STATUS_PENDING,
+        ).first()
+        if existing_pending:
+            raise ConflictError(
+                f"A pending registration application for school email '{norm_school_email}' already exists."
+            )
+
         existing_user = User.query.filter(
             func.lower(func.trim(User.email)) == norm_applicant_email
         ).first()
         if existing_user:
-            raise ValueError(f"An account with email '{norm_applicant_email}' is already registered.")
+            raise ConflictError(f"An account with email '{norm_applicant_email}' is already registered.")
 
-        # 4. Locate access code under row-level lock (FOR UPDATE)
+        # 3. Pre-validate access code eligibility & token access-code binding
+        code_preview = SchoolAccessCode.query.filter_by(code_hash=code_hash).first()
+        cls._assert_public_access_code_eligible(code_preview)
+
+        if token_payload["access_code_id"] != code_preview.id:
+            raise ValueError(
+                "Email verification is bound to a different access code. Please verify your email with this access code."
+            )
+
         try:
-            code_hash = hashlib.sha256(clean_access_code.encode("utf-8")).hexdigest()
-            access_code = (
-                SchoolAccessCode.query.filter_by(code_hash=code_hash)
+            # 4. Lock and re-verify VerificationCode record & single-use replay guard
+            vc_record = (
+                VerificationCode.query.filter_by(id=token_payload["vc_id"])
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
-            if not access_code:
-                raise ValueError("Invalid access code.")
+            if (
+                not vc_record
+                or vc_record.used_at is None
+                or vc_record.attempts >= vc_record.max_attempts
+                or vc_record.purpose != VerificationPurpose.SCHOOL_REGISTRATION.value
+                or vc_record.school_id is not None
+                or vc_record.email != norm_applicant_email
+            ):
+                raise ValueError("Invalid or expired email verification record.")
 
-            if access_code.status == SchoolAccessCode.STATUS_REVOKED or access_code.revoked_at is not None:
-                raise ValueError("Access code has been revoked.")
+            existing_app_for_vc = SchoolRegistrationApplication.query.filter_by(
+                verification_code_id=vc_record.id
+            ).first()
+            if existing_app_for_vc:
+                raise ConflictError(
+                    "This email verification code has already been used for a registration application."
+                )
 
-            if access_code.is_expired:
-                raise ValueError("Access code has expired.")
-
-            if access_code.times_redeemed >= access_code.max_uses or access_code.status == SchoolAccessCode.STATUS_EXHAUSTED:
-                raise ValueError("Access code usage limit has been exhausted.")
-
-            if access_code.status != SchoolAccessCode.STATUS_ACTIVE:
-                raise ValueError(f"Access code is not active (current status: {access_code.status}).")
-
-            # 5. Resolve issuing Super Admin
-            issuing_admin = db.session.get(User, access_code.issuer_id)
-            if not issuing_admin or not issuing_admin.is_active:
-                raise ValueError("Access code issuer account is invalid or inactive.")
-            if not AuthorizationService.is_super_admin(issuing_admin):
-                raise ValueError("Access code issuer no longer has administrator privileges.")
-
-            # 6. Verify applicant email verification code BEFORE staging domain writes
-            is_valid = VerificationService.verify_code(
-                email=norm_applicant_email,
-                code=clean_verification_code,
-                purpose=VerificationPurpose.SCHOOL_REGISTRATION,
-                school_id=None,
-                exact_scope=True,
-                commit=False,
+            # 5. Acquire exclusive row lock on the access code under FOR UPDATE
+            access_code = (
+                SchoolAccessCode.query.filter_by(code_hash=code_hash)
+                .populate_existing()
+                .with_for_update()
+                .first()
             )
-            if not is_valid:
-                raise ValueError("Invalid or expired verification code.")
+            cls._assert_public_access_code_eligible(access_code)
 
-            # 7. Resolve PRINCIPAL role
-            principal_role = Role.query.filter_by(name=cls.ROLE_PRINCIPAL).first()
-            if not principal_role:
-                raise ValueError(f"System role '{cls.ROLE_PRINCIPAL}' not found.")
+            if token_payload["access_code_id"] != access_code.id:
+                raise ValueError(
+                    "Email verification is bound to a different access code. Please verify your email with this access code."
+                )
 
-            # 8. Generate temporary password and hash
-            temporary_password = cls._generate_temporary_password(length=16)
-            password_hash = generate_password_hash(temporary_password)
-
-            # 9. Atomic provisioning transaction
-            # Rule A: The code issuer permanently owns the resulting School
-            new_school = School(
-                name=school_name,
-                email=norm_school_email,
-                phone=school_phone,
-                address=school_address,
-                owner_id=access_code.issuer_id,  # PERMANENT OWNER
-                access_code_id=access_code.id,
-            )
-            db.session.add(new_school)
-            db.session.flush()
-
-            new_principal = User(
-                school_id=new_school.id,
-                full_name=applicant_name,
-                email=norm_applicant_email,
-                phone=applicant_phone,
-                password_hash=password_hash,
-                is_active=True,
-                must_change_password=True,
-            )
-            db.session.add(new_principal)
-            db.session.flush()
-
-            user_role = UserRole(
-                user_id=new_principal.id,
-                role_id=principal_role.id,
-                school_id=new_school.id,
-            )
-            db.session.add(user_role)
+            # Re-check uniqueness inside transaction
+            if School.query.filter(func.lower(func.trim(School.email)) == norm_school_email).first():
+                raise ConflictError(f"A school with email '{norm_school_email}' is already registered.")
+            if SchoolRegistrationApplication.query.filter(
+                func.lower(func.trim(SchoolRegistrationApplication.school_email)) == norm_school_email,
+                SchoolRegistrationApplication.status == SchoolRegistrationApplication.STATUS_PENDING,
+            ).first():
+                raise ConflictError(
+                    f"A pending registration application for school email '{norm_school_email}' already exists."
+                )
+            if User.query.filter(func.lower(func.trim(User.email)) == norm_applicant_email).first():
+                raise ConflictError(f"An account with email '{norm_applicant_email}' is already registered.")
 
             now = datetime.now(timezone.utc)
+            verified_at = vc_record.used_at or now
+            if verified_at.tzinfo is None:
+                verified_at = verified_at.replace(tzinfo=timezone.utc)
+
+            # 6. Create PENDING application + Reservation + transition code to RESERVED atomically
             application = SchoolRegistrationApplication(
                 school_name=school_name,
                 school_email=norm_school_email,
@@ -366,267 +509,53 @@ class SchoolRegistrationService:
                 applicant_name=applicant_name,
                 applicant_email=norm_applicant_email,
                 applicant_phone=applicant_phone,
-                status=SchoolRegistrationApplication.STATUS_APPROVED,
-                reviewed_by_user_id=access_code.issuer_id,
-                reviewed_at=now,
-                created_school_id=new_school.id,
-                created_principal_id=new_principal.id,
                 access_code_id=access_code.id,
+                verification_code_id=vc_record.id,
+                principal_email_verified=True,
+                principal_email_verified_at=verified_at,
+                status=SchoolRegistrationApplication.STATUS_PENDING,
             )
             db.session.add(application)
             db.session.flush()
 
-            # Consume access code
-            access_code.times_redeemed += 1
-            access_code.last_redeemed_at = now
-            if access_code.times_redeemed >= access_code.max_uses:
-                access_code.status = SchoolAccessCode.STATUS_EXHAUSTED
-
-            # Record redemption audit
-            redemption = SchoolAccessCodeRedemption(
+            reservation = SchoolAccessCodeReservation(
                 access_code_id=access_code.id,
-                school_id=new_school.id,
                 application_id=application.id,
-                redeemed_by_applicant_email=norm_applicant_email,
-                redeemed_at=now,
+                applicant_email=norm_applicant_email,
+                status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+                reserved_at=now,
             )
-            db.session.add(redemption)
-            db.session.flush()
+            db.session.add(reservation)
 
-            # Snapshot response data
-            app_snapshot = cls.serialize_application(application, is_admin=False)
-            school_snapshot = SimpleNamespace(
-                id=new_school.id,
-                name=new_school.name,
-                email=new_school.email,
-                phone=new_school.phone,
-                address=new_school.address,
-                owner_id=new_school.owner_id,
-            )
-            principal_snapshot = SimpleNamespace(
-                id=new_principal.id,
-                full_name=new_principal.full_name,
-                email=new_principal.email,
-                phone=new_principal.phone,
-                school_id=new_principal.school_id,
-                is_active=new_principal.is_active,
-            )
+            access_code.status = SchoolAccessCode.STATUS_RESERVED
+            access_code.reserved_at = now
 
-            applicant_name_str = applicant_name
-            school_name_str = school_name
-            recipient_email_str = norm_applicant_email
-            application_id_num = application.id
-
-            escaped_applicant_name = html.escape(applicant_name_str)
-            escaped_school_name = html.escape(school_name_str)
-            escaped_email = html.escape(recipient_email_str)
-            escaped_password = html.escape(temporary_password)
-
-            db.session.commit()
-        except IntegrityError as e:
-            db.session.rollback()
-            err_msg = str(e.orig).lower() if hasattr(e, "orig") and e.orig else str(e).lower()
-            if "uq_schools_email_ci" in err_msg or ("schools" in err_msg and "email" in err_msg):
-                raise ValueError(f"A school with email '{norm_school_email}' is already registered.")
-            if "users_email_key" in err_msg or ("users" in err_msg and "email" in err_msg):
-                raise ValueError(f"An account with email '{norm_applicant_email}' is already registered.")
-            raise
-        except Exception:
-            db.session.rollback()
-            raise
-
-        # 10. Secondary phase: credentials email dispatch
-        email_sent = False
-        email_error = None
-        try:
-            subject = f"Welcome to AcademixHive — {school_name_str} Registration Approved"
-            text_body = (
-                f"Hello {applicant_name_str},\n\n"
-                f"Your school registration for '{school_name_str}' has been completed successfully.\n\n"
-                f"Principal Account Credentials:\n"
-                f"Email: {recipient_email_str}\n"
-                f"Temporary Password: {temporary_password}\n\n"
-                f"You will be required to change your password upon your first login.\n\n"
-                f"Best regards,\n"
-                f"The AcademixHive Platform Administration Team\n"
-            )
-            html_body = (
-                f"<h2>School Registration Completed</h2>\n"
-                f"<p>Hello <strong>{escaped_applicant_name}</strong>,</p>\n"
-                f"<p>Your registration for <strong>{escaped_school_name}</strong> has been completed successfully.</p>\n"
-                f"<h3>Principal Account Credentials</h3>\n"
-                f"<p><strong>Email:</strong> {escaped_email}</p>\n"
-                f"<p><strong>Temporary Password:</strong> {escaped_password}</p>\n"
-                f"<p><em>You will be required to change your password upon first login.</em></p>\n"
-                f"<br>\n"
-                f"<p>Best regards,<br>The AcademixHive Platform Administration Team</p>\n"
-            )
-            send_email(
-                recipient=recipient_email_str,
-                subject=subject,
-                text_body=text_body,
-                html_body=html_body,
-            )
-            email_sent = True
-        except EmailDeliveryError as exc:
-            email_error = str(exc)
-            logger.warning("Failed to dispatch principal credentials email to %s: %s", recipient_email_str, exc)
-        except Exception as exc:
-            email_error = str(exc)
-            logger.exception("Unexpected error dispatching credentials email to %s", recipient_email_str)
-
-        try:
-            persisted_app = db.session.get(SchoolRegistrationApplication, application_id_num)
-            if persisted_app:
-                persisted_app.credential_email_sent = email_sent
-                persisted_app.credential_email_error = email_error
-                persisted_app.credential_email_sent_at = datetime.now(timezone.utc) if email_sent else None
-                db.session.commit()
-        except Exception as meta_exc:
-            db.session.rollback()
-            logger.error("Failed to persist delivery metadata for application %s: %s", application_id_num, meta_exc)
-
-        return {
-            "registration_committed": True,
-            "email_sent": email_sent,
-            "email_error": email_error,
-            "application": app_snapshot,
-            "school": {
-                "id": school_snapshot.id,
-                "name": school_snapshot.name,
-                "email": school_snapshot.email,
-                "phone": school_snapshot.phone,
-                "address": school_snapshot.address,
-                "owner_id": school_snapshot.owner_id,
-            },
-            "principal": {
-                "id": principal_snapshot.id,
-                "full_name": principal_snapshot.full_name,
-                "email": principal_snapshot.email,
-                "phone": principal_snapshot.phone,
-                "school_id": principal_snapshot.school_id,
-                "is_active": principal_snapshot.is_active,
-            },
-            "ownership": {
-                "owner_id": access_code.issuer_id,
-                "issuing_super_admin_id": access_code.issuer_id,
-            },
-        }
-
-    @classmethod
-    def submit_application(cls, data: Dict[str, Any]) -> SchoolRegistrationApplication:
-        """
-        Validates and submits a new school registration application:
-        - If access_code is provided, executes immediate registration with permanent Super Admin ownership.
-        - Validates presence, types, and lengths of all required fields.
-        - Normalizes both school_email and applicant_email with lower(trim(email)).
-        - Checks that school_email does not already exist in School.
-        - Checks that no active PENDING application exists for the same school_email.
-        - Checks that applicant_email does not already belong to an existing User.
-        - Calls VerificationService.verify_code with commit=False BEFORE staging any
-          uncommitted domain writes, preventing session rollback side-effects.
-        - Stages a new SchoolRegistrationApplication with status PENDING.
-        - Commits application creation and verification code consumption atomically.
-        - Safely handles unique-index race conditions on pending school email and registered school email.
-        - Does not create School, User, or UserRole entities.
-        """
-        if not data or not isinstance(data, dict):
-            raise ValueError("Request body must be a valid dictionary.")
-
-        # If access code is supplied, register immediately with permanent ownership
-        if "access_code" in data and data.get("access_code"):
-            result = cls.register_school_with_access_code(data)
-            app_id = result["application"]["id"]
-            return db.session.get(SchoolRegistrationApplication, app_id)
-
-        # 1. Field validation and sanitization
-        school_name = cls._validate_required_string(data.get("school_name"), "School name", 255)
-        school_address = cls._validate_required_string(data.get("school_address"), "School address", 255)
-        school_phone = cls._validate_phone(data.get("school_phone"), "School phone")
-        norm_school_email = cls._normalize_email(data.get("school_email"), "School email")
-
-        applicant_name = cls._validate_required_string(data.get("applicant_name"), "Applicant name", 255)
-        applicant_phone = cls._validate_phone(data.get("applicant_phone"), "Applicant phone")
-        norm_applicant_email = cls._normalize_email(data.get("applicant_email"), "Applicant email")
-        clean_code = cls._validate_verification_code(data.get("verification_code"))
-
-        # 2. Check existing registered school email (case-insensitive)
-        existing_school = School.query.filter(
-            func.lower(func.trim(School.email)) == norm_school_email
-        ).first()
-        if existing_school:
-            raise ValueError(f"A school with email '{norm_school_email}' is already registered.")
-
-        # 3. Check existing pending application for the same school email
-        existing_pending = SchoolRegistrationApplication.query.filter(
-            func.lower(func.trim(SchoolRegistrationApplication.school_email)) == norm_school_email,
-            SchoolRegistrationApplication.status == SchoolRegistrationApplication.STATUS_PENDING,
-        ).first()
-        if existing_pending:
-            raise ValueError(
-                f"A pending registration application for school email '{norm_school_email}' already exists."
-            )
-
-        # 4. Check applicant email uniqueness against global User accounts
-        existing_user = User.query.filter(
-            func.lower(func.trim(User.email)) == norm_applicant_email
-        ).first()
-        if existing_user:
-            raise ValueError(
-                f"An account with email '{norm_applicant_email}' is already registered."
-            )
-
-        # 5. Verify the applicant verification code BEFORE staging domain writes
-        # If verify_code fails, it rolls back db.session to release candidate row locks.
-        is_valid = VerificationService.verify_code(
-            email=norm_applicant_email,
-            code=clean_code,
-            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
-            school_id=None,
-            exact_scope=True,
-            commit=False,
-        )
-        if not is_valid:
-            raise ValueError("Invalid or expired verification code.")
-
-        # 6. Stage application entity in db.session
-        application = SchoolRegistrationApplication(
-            school_name=school_name,
-            school_email=norm_school_email,
-            school_phone=school_phone,
-            school_address=school_address,
-            applicant_name=applicant_name,
-            applicant_email=norm_applicant_email,
-            applicant_phone=applicant_phone,
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-        )
-        db.session.add(application)
-
-        # 7. Commit application and verification code consumption atomically
-        try:
             db.session.commit()
             return application
+
         except IntegrityError as e:
             db.session.rollback()
             err_msg = str(e.orig).lower() if hasattr(e, "orig") and e.orig else str(e).lower()
+            if "uq_school_access_code_reservations_active_code" in err_msg or "school_access_code_reservations" in err_msg:
+                raise ValueError("Invalid or ineligible access code.")
+            if "uq_school_registration_applications_verification_code_id" in err_msg or "verification_code_id" in err_msg:
+                raise ConflictError("This email verification code has already been used for a registration application.")
             if "uq_school_registration_applications_pending_email" in err_msg or (
                 "pending" in err_msg and "school_email" in err_msg
             ):
-                raise ValueError(
+                raise ConflictError(
                     f"A pending registration application for school email '{norm_school_email}' already exists."
                 )
             if "uq_schools_email_ci" in err_msg or ("schools" in err_msg and "email" in err_msg):
-                raise ValueError(
-                    f"A school with email '{norm_school_email}' is already registered."
-                )
-            if "unique" in err_msg and "school_email" in err_msg:
-                raise ValueError(
-                    f"A pending registration application for school email '{norm_school_email}' already exists."
-                )
+                raise ConflictError(f"A school with email '{norm_school_email}' is already registered.")
             raise
         except Exception:
             db.session.rollback()
             raise
+
+    # =========================================================================
+    # Stages 6, 7 & 8: Super Admin Review, Approval & Rejection (Issuer-Only)
+    # =========================================================================
 
     @classmethod
     def list_applications(
@@ -637,17 +566,11 @@ class SchoolRegistrationService:
         per_page: int = 20,
     ) -> Dict[str, Any]:
         """
-        Lists school registration applications with bounded pagination and optional status filter:
-        - Requires Super Admin authorization.
-        - Validates status against VALID_STATUSES ('PENDING', 'APPROVED', 'REJECTED') if provided.
-        - Validates pagination: page >= 1, 1 <= per_page <= 100.
-        - Sorts by created_at desc, id desc deterministically.
-        - Returns a structured dictionary containing items and pagination metadata.
-        - Does not expose password hashes, verification codes, or temporary credentials.
+        Lists school registration applications strictly issued via the calling
+        SUPER_ADMIN's access codes.
         """
-        cls._require_super_admin(calling_user)
+        actor = cls._require_super_admin(calling_user)
 
-        # Validate pagination
         if page is None:
             page = 1
         elif isinstance(page, bool) or not isinstance(page, int) or page < 1:
@@ -663,7 +586,13 @@ class SchoolRegistrationService:
         ):
             raise ValueError(f"per_page must be an integer between 1 and {cls.MAX_PAGE_SIZE}.")
 
-        query = SchoolRegistrationApplication.query
+        query = (
+            SchoolRegistrationApplication.query.join(
+                SchoolAccessCode,
+                SchoolRegistrationApplication.access_code_id == SchoolAccessCode.id,
+            )
+            .filter(SchoolAccessCode.issuer_id == actor.id)
+        )
 
         if status is not None:
             if not isinstance(status, str) or not status.strip():
@@ -705,18 +634,20 @@ class SchoolRegistrationService:
         application_id: int,
     ) -> SchoolRegistrationApplication:
         """
-        Retrieves a single school registration application by ID:
-        - Requires Super Admin authorization.
-        - Validates the application ID parameter.
-        - Raises ValueError if the application record is not found.
-        - Returns the application model for the calling route to serialize safely.
+        Retrieves a single school registration application if and only if its
+        linked access code was issued by the calling Super Admin.
         """
-        cls._require_super_admin(calling_user)
+        actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(application_id, "application ID")
 
         application = db.session.get(SchoolRegistrationApplication, valid_id)
         if not application:
             raise ValueError(f"School registration application with ID {valid_id} not found.")
+
+        if not application.access_code or application.access_code.issuer_id != actor.id:
+            raise PermissionError(
+                "Access denied: You are not authorized to inspect this school registration application."
+            )
 
         return application
 
@@ -727,105 +658,140 @@ class SchoolRegistrationService:
         application_id: int,
     ) -> Dict[str, Any]:
         """
-        Approves a PENDING school registration application atomically:
-        - Requires Super Admin authorization.
-        - Validates application ID and locks row with with_for_update().
-        - Confirms application status is PENDING.
-        - Rechecks school email and user email uniqueness against active database records.
-        - Resolves existing PRINCIPAL system role.
-        - Generates a cryptographically secure temporary password (CSPRNG).
-        - Computes password hash via generate_password_hash; never logs or persists plaintext password.
-        - Creates School, Principal User, and UserRole records in a single atomic database transaction.
-        - Sets User.school_id and UserRole.school_id to the new School ID.
-        - Sets Principal user.is_active=True and must_change_password=True.
-        - Updates application state to APPROVED, with reviewer ID, review timestamp, created_school_id,
-          and created_principal_id.
-        - Commits all approval records in one final transaction. Rolls back fully on any database error.
-        - Dispatches temporary credentials email to applicant ONLY after approval transaction commits.
-        - HTML email interpolations for applicant name, school name, and email are strictly HTML-escaped.
-        - Updates delivery metadata (credential_email_sent, credential_email_sent_at, credential_email_error)
-          in a separate commit, ensuring email transport failure never rolls back the approved records.
-        - Unambiguously separates approval commit, email dispatch, and metadata persistence outcomes.
+        Stage 7 — Issuer-Only Atomic School & Principal Provisioning:
+        - Locks in canonical order: SchoolRegistrationApplication -> SchoolAccessCode -> SchoolAccessCodeReservation.
+        - Rejects if caller != access_code.issuer_id (PermissionError).
+        - Rejects if status != PENDING, reservation is missing/inactive/mismatched,
+          or access code is not RESERVED, is REVOKED, or is EXPIRED.
+        - Verifies issuing Super Admin remains active with SUPER_ADMIN role.
+        - Verifies principal email remains verified against VerificationCode.
+        - Creates School(owner_id=issuer_id, access_code_id=code.id), Principal User, UserRole,
+          and SchoolAccessCodeRedemption; converts reservation; marks code REDEEMED and application APPROVED.
+        - Commits all domain writes atomically before sending temporary credentials email.
         """
         actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(application_id, "application ID")
 
         try:
-            # 1. Lock application row for atomic evaluation
+            # Canonical lock 1: Application
             application = (
                 SchoolRegistrationApplication.query.filter_by(id=valid_id)
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
             if not application:
                 raise ValueError(f"School registration application with ID {valid_id} not found.")
 
+            # Canonical lock 2: Linked Access Code (authorizes access check first if present)
+            if application.access_code_id is None:
+                raise ValueError("Application is missing a required school access code association.")
+
+            linked_code = (
+                SchoolAccessCode.query.filter_by(id=application.access_code_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not linked_code:
+                raise ValueError("Linked school access code not found.")
+
+            if linked_code.issuer_id != actor.id:
+                raise PermissionError(
+                    "Access denied: Only the Super Admin who issued this access code can approve this application."
+                )
+
             if application.status != SchoolRegistrationApplication.STATUS_PENDING:
-                raise ValueError(
+                raise ConflictError(
                     f"Cannot approve application with status '{application.status}'. "
                     "Only PENDING applications can be approved."
                 )
 
-            # 2. Recheck school email uniqueness in School
+            # Canonical lock 3: Active Reservation
+            reservation = (
+                SchoolAccessCodeReservation.query.filter_by(application_id=application.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if (
+                not reservation
+                or reservation.access_code_id != linked_code.id
+                or reservation.status != SchoolAccessCodeReservation.STATUS_ACTIVE
+            ):
+                raise ConflictError(
+                    "Application does not hold an active reservation for its access code."
+                )
+
+            if linked_code.status == SchoolAccessCode.STATUS_REVOKED or linked_code.revoked_at is not None:
+                raise ValueError("Cannot approve application: access code has been revoked.")
+
+            if linked_code.status == SchoolAccessCode.STATUS_EXPIRED or linked_code.is_expired:
+                raise ValueError("Cannot approve application: access code has expired.")
+
+            if linked_code.status == SchoolAccessCode.STATUS_REDEEMED:
+                raise ConflictError("Access code has already been redeemed.")
+
+            if linked_code.status != SchoolAccessCode.STATUS_RESERVED:
+                raise ConflictError(
+                    f"Access code is not in RESERVED state (current status: {linked_code.status})."
+                )
+
+            # Ensure no prior permanent redemption or school exists for this access code
+            if SchoolAccessCodeRedemption.query.filter_by(access_code_id=linked_code.id).first():
+                raise ConflictError("Access code has already been redeemed.")
+            if School.query.filter_by(access_code_id=linked_code.id).first():
+                raise ConflictError("A school is already associated with this access code.")
+
+            # Verify issuing Super Admin (caller) remains eligible
+            code_issuer = db.session.get(User, linked_code.issuer_id)
+            if not code_issuer or not code_issuer.is_active:
+                raise ValueError("Access code issuer account is invalid or inactive.")
+            if not AuthorizationService.is_super_admin(code_issuer):
+                raise ValueError("Access code issuer no longer has administrator privileges.")
+
+            # Verify principal email remains verified
             norm_school_email = application.school_email.strip().lower()
-            existing_school = School.query.filter(
-                func.lower(func.trim(School.email)) == norm_school_email
-            ).first()
-            if existing_school:
-                raise ValueError(f"A school with email '{norm_school_email}' already exists.")
-
-            # 3. Recheck applicant email uniqueness in User
             norm_applicant_email = application.applicant_email.strip().lower()
-            existing_user = User.query.filter(
-                func.lower(func.trim(User.email)) == norm_applicant_email
-            ).first()
-            if existing_user:
-                raise ValueError(f"A user with email '{norm_applicant_email}' already exists.")
 
-            # 4. Resolve PRINCIPAL role
+            vc_record = (
+                db.session.get(VerificationCode, application.verification_code_id)
+                if application.verification_code_id
+                else None
+            )
+            if (
+                not application.principal_email_verified
+                or not vc_record
+                or vc_record.used_at is None
+                or vc_record.attempts >= vc_record.max_attempts
+                or vc_record.purpose != VerificationPurpose.SCHOOL_REGISTRATION.value
+                or vc_record.email != norm_applicant_email
+            ):
+                raise ValueError(
+                    "Principal email verification could not be confirmed for this application."
+                )
+
+            # Recheck uniqueness in School & User
+            if School.query.filter(func.lower(func.trim(School.email)) == norm_school_email).first():
+                raise ConflictError(f"A school with email '{norm_school_email}' already exists.")
+            if User.query.filter(func.lower(func.trim(User.email)) == norm_applicant_email).first():
+                raise ConflictError(f"A user with email '{norm_applicant_email}' already exists.")
+
             principal_role = Role.query.filter_by(name=cls.ROLE_PRINCIPAL).first()
             if not principal_role:
                 raise ValueError(f"System role '{cls.ROLE_PRINCIPAL}' not found.")
 
-            # 5. Access code validation and locking if application is code-linked
-            linked_code = None
-            owner_id = actor.id
-            if application.access_code_id is not None:
-                linked_code = (
-                    SchoolAccessCode.query.filter_by(id=application.access_code_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not linked_code:
-                    raise ValueError("Linked school access code not found.")
-                if linked_code.status == SchoolAccessCode.STATUS_REVOKED or linked_code.revoked_at is not None:
-                    raise ValueError("Access code has been revoked.")
-                if linked_code.is_expired:
-                    raise ValueError("Access code has expired.")
-                if linked_code.times_redeemed >= linked_code.max_uses or linked_code.status == SchoolAccessCode.STATUS_EXHAUSTED:
-                    raise ValueError("Access code usage limit has been exhausted.")
-                if linked_code.status != SchoolAccessCode.STATUS_ACTIVE:
-                    raise ValueError(f"Access code is not active (current status: {linked_code.status}).")
-
-                code_issuer = db.session.get(User, linked_code.issuer_id)
-                if not code_issuer or not code_issuer.is_active:
-                    raise ValueError("Access code issuer account is invalid or inactive.")
-                if not AuthorizationService.is_super_admin(code_issuer):
-                    raise ValueError("Access code issuer no longer has administrator privileges.")
-                owner_id = linked_code.issuer_id
-
-            # 6. Generate temporary password and hash
+            # Provision School, Principal User, and UserRole atomically
             temporary_password = cls._generate_temporary_password(length=16)
             password_hash = generate_password_hash(temporary_password)
 
-            # 7. Provision School, Principal, UserRole, and update Application
             new_school = School(
                 name=application.school_name,
                 email=norm_school_email,
                 phone=application.school_phone,
                 address=application.school_address,
-                owner_id=owner_id,
-                access_code_id=application.access_code_id,
+                owner_id=linked_code.issuer_id,
+                access_code_id=linked_code.id,
             )
             db.session.add(new_school)
             db.session.flush()
@@ -850,35 +816,29 @@ class SchoolRegistrationService:
             db.session.add(user_role)
 
             now = datetime.now(timezone.utc)
+            reservation.status = SchoolAccessCodeReservation.STATUS_CONVERTED
+            reservation.converted_at = now
+
+            linked_code.status = SchoolAccessCode.STATUS_REDEEMED
+            linked_code.redeemed_at = now
+
+            redemption = SchoolAccessCodeRedemption(
+                access_code_id=linked_code.id,
+                school_id=new_school.id,
+                application_id=application.id,
+                redeemed_by_applicant_email=norm_applicant_email,
+                redeemed_at=now,
+            )
+            db.session.add(redemption)
+
             application.status = SchoolRegistrationApplication.STATUS_APPROVED
             application.reviewed_by_user_id = actor.id
             application.reviewed_at = now
             application.created_school_id = new_school.id
             application.created_principal_id = new_principal.id
 
-            # 8. If code-linked, consume access code and record redemption audit if not already redeemed
-            if linked_code:
-                existing_redemption = SchoolAccessCodeRedemption.query.filter_by(
-                    application_id=application.id
-                ).first()
-                if not existing_redemption:
-                    linked_code.times_redeemed += 1
-                    linked_code.last_redeemed_at = now
-                    if linked_code.times_redeemed >= linked_code.max_uses:
-                        linked_code.status = SchoolAccessCode.STATUS_EXHAUSTED
-
-                    redemption = SchoolAccessCodeRedemption(
-                        access_code_id=linked_code.id,
-                        school_id=new_school.id,
-                        application_id=application.id,
-                        redeemed_by_applicant_email=norm_applicant_email,
-                        redeemed_at=now,
-                    )
-                    db.session.add(redemption)
-
             db.session.flush()
 
-            # Capture plain-Python response snapshots before primary commit
             app_snapshot = cls.serialize_application(application, is_admin=True)
             school_snapshot = SimpleNamespace(
                 id=new_school.id,
@@ -886,6 +846,8 @@ class SchoolRegistrationService:
                 email=new_school.email,
                 phone=new_school.phone,
                 address=new_school.address,
+                owner_id=new_school.owner_id,
+                access_code_id=new_school.access_code_id,
             )
             principal_snapshot = SimpleNamespace(
                 id=new_principal.id,
@@ -896,11 +858,10 @@ class SchoolRegistrationService:
                 is_active=new_principal.is_active,
             )
 
-            # Capture plain values required for email and logging before primary commit
             applicant_name = application.applicant_name
             school_name = application.school_name
             recipient_email = norm_applicant_email
-            application_id = application.id
+            app_id_num = application.id
 
             escaped_applicant_name = html.escape(applicant_name)
             escaped_school_name = html.escape(school_name)
@@ -912,15 +873,17 @@ class SchoolRegistrationService:
             db.session.rollback()
             err_msg = str(e.orig).lower() if hasattr(e, "orig") and e.orig else str(e).lower()
             if "uq_schools_email_ci" in err_msg or ("schools" in err_msg and "email" in err_msg):
-                raise ValueError(f"A school with email '{norm_school_email}' already exists.")
+                raise ConflictError(f"A school with email '{norm_school_email}' already exists.")
             if "users_email_key" in err_msg or ("users" in err_msg and "email" in err_msg):
-                raise ValueError(f"A user with email '{norm_applicant_email}' already exists.")
+                raise ConflictError(f"A user with email '{norm_applicant_email}' already exists.")
+            if "school_access_code_redemptions" in err_msg or "uq_schools_access_code_id" in err_msg:
+                raise ConflictError("Access code has already been redeemed.")
             raise
         except Exception:
             db.session.rollback()
             raise
 
-        # 7. Post-commit credential email delivery using captured plain values
+        # Post-commit credential email delivery
         email_subject = "Welcome to AcademixHive - School Registration Approved"
         email_text = (
             f"Hello {applicant_name},\n\n"
@@ -961,12 +924,11 @@ class SchoolRegistrationService:
             logger.warning("Credential email delivery failed for %s: %s", recipient_email, e)
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
-        except Exception as e:
+        except Exception:
             logger.exception("Unexpected error sending credential email to %s", recipient_email)
             delivery_error_str = "Unexpected error during credential email delivery."
             public_email_error = "Email delivery failed due to an unexpected error."
 
-        # 8. Record delivery metadata separately (isolated secondary commit)
         metadata_persisted = False
         try:
             application.credential_email_sent = email_sent
@@ -985,7 +947,7 @@ class SchoolRegistrationService:
                 pass
             logger.error(
                 "Failed to persist credential email delivery metadata for application %s. Error: %s",
-                application_id,
+                app_id_num,
                 meta_exc,
             )
 
@@ -1007,17 +969,13 @@ class SchoolRegistrationService:
         rejection_reason: str,
     ) -> SchoolRegistrationApplication:
         """
-        Rejects a PENDING school registration application:
-        - Requires Super Admin authorization.
-        - Validates application ID and locks row with with_for_update().
-        - Validates that rejection_reason is a non-empty string up to 5000 characters.
-        - Verifies application status is PENDING.
-        - Updates application with status REJECTED, rejection_reason, reviewed_by_user_id,
-          and reviewed_at timestamp.
-        - Commits the rejection transaction.
-        - Sends NO rejection email (silent rejection policy).
-        - Allows new independent applications with the same school email after rejection.
-        - Returns the updated application model.
+        Stage 8 — Issuer-Only Rejection & Safe Reservation Release:
+        - Locks in same canonical order: SchoolRegistrationApplication -> SchoolAccessCode -> SchoolAccessCodeReservation.
+        - Rejects if caller != access_code.issuer_id (PermissionError).
+        - Only PENDING applications can be rejected (ConflictError otherwise).
+        - Releases ACTIVE reservation once; returns code to ACTIVE only if unrevoked and unexpired;
+          transitions to EXPIRED if expired; preserves REVOKED if revoked.
+        - Never creates a School, Principal User, or redemption.
         """
         actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(application_id, "application ID")
@@ -1026,19 +984,78 @@ class SchoolRegistrationService:
         try:
             application = (
                 SchoolRegistrationApplication.query.filter_by(id=valid_id)
+                .populate_existing()
                 .with_for_update()
                 .first()
             )
             if not application:
                 raise ValueError(f"School registration application with ID {valid_id} not found.")
 
+            linked_code = (
+                SchoolAccessCode.query.filter_by(id=application.access_code_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not linked_code:
+                raise ValueError("Linked school access code not found.")
+
+            if linked_code.issuer_id != actor.id:
+                raise PermissionError(
+                    "Access denied: Only the Super Admin who issued this access code can reject this application."
+                )
+
             if application.status != SchoolRegistrationApplication.STATUS_PENDING:
-                raise ValueError(
+                raise ConflictError(
                     f"Cannot reject application with status '{application.status}'. "
                     "Only PENDING applications can be rejected."
                 )
 
+            reservation = (
+                SchoolAccessCodeReservation.query.filter_by(application_id=application.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if (
+                not reservation
+                or reservation.access_code_id != linked_code.id
+                or reservation.status != SchoolAccessCodeReservation.STATUS_ACTIVE
+            ):
+                raise ConflictError(
+                    "Application does not hold an active reservation for its access code."
+                )
+
+            if linked_code.status == SchoolAccessCode.STATUS_RESERVED:
+                if linked_code.revoked_at is not None:
+                    raise ConflictError(
+                        "Cannot reject application: reserved access code has inconsistent revocation metadata."
+                    )
+            elif linked_code.status == SchoolAccessCode.STATUS_REVOKED:
+                if linked_code.revoked_at is None:
+                    raise ConflictError(
+                        "Cannot reject application: revoked access code is missing revocation timestamp."
+                    )
+            else:
+                raise ConflictError(
+                    f"Cannot reject application with access code status '{linked_code.status}'. "
+                    "Access code must be RESERVED or REVOKED."
+                )
+
             now = datetime.now(timezone.utc)
+            reservation.status = SchoolAccessCodeReservation.STATUS_RELEASED
+            reservation.released_at = now
+
+            if linked_code.status == SchoolAccessCode.STATUS_REVOKED:
+                linked_code.status = SchoolAccessCode.STATUS_REVOKED
+                linked_code.reserved_at = None
+            elif SchoolAccessCodeService._is_expired(linked_code, now):
+                linked_code.status = SchoolAccessCode.STATUS_EXPIRED
+                linked_code.reserved_at = None
+            else:
+                linked_code.status = SchoolAccessCode.STATUS_ACTIVE
+                linked_code.reserved_at = None
+
             application.status = SchoolRegistrationApplication.STATUS_REJECTED
             application.rejection_reason = clean_reason
             application.reviewed_by_user_id = actor.id
@@ -1057,25 +1074,13 @@ class SchoolRegistrationService:
         application_id: int,
     ) -> Dict[str, Any]:
         """
-        Resends temporary credentials for an APPROVED application:
-        - Requires Super Admin authorization.
-        - Locks application row with with_for_update().
-        - Verifies status is APPROVED and has a valid linked Principal.
-        - Locks Principal user row with with_for_update() to coordinate with concurrent actions.
-        - If principal.must_change_password is False, rejects resend (Principal has already set a personal password).
-        - Revalidates must_change_password is True under the row lock and persists new temporary password hash.
-        - Commits password hash BEFORE attempting email transmission.
-        - Dispatches credentials email to Principal email after commit with HTML escaping.
-        - Records email delivery success or bounded failure in application credential delivery fields.
-        - Email delivery failure does not roll back the updated password.
-        - Unambiguously separates password update, email dispatch, and metadata persistence outcomes.
-        - Never logs or exposes plaintext password.
+        Resends temporary credentials for an APPROVED application issued via caller's
+        access code if Principal has not yet set a personal password.
         """
-        cls._require_super_admin(calling_user)
+        actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(application_id, "application ID")
 
         try:
-            # 1. Lock application row
             application = (
                 SchoolRegistrationApplication.query.filter_by(id=valid_id)
                 .populate_existing()
@@ -1084,6 +1089,11 @@ class SchoolRegistrationService:
             )
             if not application:
                 raise ValueError(f"School registration application with ID {valid_id} not found.")
+
+            if not application.access_code or application.access_code.issuer_id != actor.id:
+                raise PermissionError(
+                    "Access denied: Only the issuing Super Admin can resend credentials for this application."
+                )
 
             if application.status != SchoolRegistrationApplication.STATUS_APPROVED:
                 raise ValueError(
@@ -1094,7 +1104,6 @@ class SchoolRegistrationService:
             if not application.created_principal_id:
                 raise ValueError("Application is approved but has no linked Principal record.")
 
-            # 2. Lock Principal User row and verify must_change_password
             principal = (
                 User.query.filter_by(id=application.created_principal_id)
                 .populate_existing()
@@ -1111,7 +1120,6 @@ class SchoolRegistrationService:
                     "Cannot resend temporary credentials: Principal has already activated their account and set a personal password."
                 )
 
-            # 3. Generate new temporary password and update hash
             temporary_password = cls._generate_temporary_password(length=16)
             password_hash = generate_password_hash(temporary_password)
 
@@ -1120,12 +1128,11 @@ class SchoolRegistrationService:
             db.session.add(principal)
             db.session.flush()
 
-            # Capture plain-Python response snapshot and email values before primary commit
             app_snapshot = cls.serialize_application(application, is_admin=True)
             applicant_name = application.applicant_name
             school_name = application.school_name
             recipient_email = principal.email
-            application_id = application.id
+            app_id_num = application.id
 
             escaped_applicant_name = html.escape(applicant_name)
             escaped_school_name = html.escape(school_name)
@@ -1137,7 +1144,6 @@ class SchoolRegistrationService:
             db.session.rollback()
             raise
 
-        # 4. Post-commit credential email delivery using captured plain values
         email_subject = "Your AcademixHive Principal Credentials (Resent)"
         email_text = (
             f"Hello {applicant_name},\n\n"
@@ -1177,12 +1183,11 @@ class SchoolRegistrationService:
             logger.warning("Credential resend email delivery failed for %s: %s", recipient_email, e)
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
-        except Exception as e:
+        except Exception:
             logger.exception("Unexpected error resending credential email to %s", recipient_email)
             delivery_error_str = "Unexpected error during credential email delivery."
             public_email_error = "Email delivery failed due to an unexpected error."
 
-        # 5. Record delivery metadata separately (isolated secondary commit)
         metadata_persisted = False
         try:
             application.credential_email_sent = email_sent
@@ -1201,7 +1206,7 @@ class SchoolRegistrationService:
                 pass
             logger.error(
                 "Failed to persist credential email delivery metadata for application %s on resend. Error: %s",
-                application_id,
+                app_id_num,
                 meta_exc,
             )
 
@@ -1224,12 +1229,9 @@ class SchoolRegistrationService:
         is_admin: bool = False,
     ) -> Dict[str, Any]:
         """
-        Serializes a SchoolRegistrationApplication model or dictionary snapshot into a safe dictionary
-        for API responses:
-        - Public view (is_admin=False): strictly excludes administrative review fields,
-          provisioned entity IDs, and credential delivery internal metadata.
-        - Super Admin view (is_admin=True): includes review state and delivery status, while
-          strictly excluding password hashes, verification codes, and internal diagnostic traces.
+        Consistent serializer for SchoolRegistrationApplication model or dict snapshots.
+        - Never exposes plaintext codes, code hashes, verification secrets, or passwords.
+        - Always returns access_code_id and access_code_prefix consistently.
         """
         if isinstance(application, dict):
             allowed_fields = (
@@ -1239,10 +1241,15 @@ class SchoolRegistrationService:
             for field in allowed_fields:
                 val = application.get(field)
                 if isinstance(val, datetime):
-                    data[field] = val.isoformat()
+                    data[field] = cls._format_utc_iso(val)
                 else:
                     data[field] = val
             return data
+
+        access_code_obj = getattr(application, "access_code", None)
+        access_code_prefix = getattr(access_code_obj, "code_prefix", None)
+        access_code_status = getattr(access_code_obj, "status", None)
+        issuing_super_admin_id = getattr(access_code_obj, "issuer_id", None)
 
         data: Dict[str, Any] = {
             "id": application.id,
@@ -1254,43 +1261,45 @@ class SchoolRegistrationService:
             "applicant_email": application.applicant_email,
             "applicant_phone": application.applicant_phone,
             "status": application.status,
-            "created_at": (
-                application.created_at.isoformat() if application.created_at else None
+            "principal_email_verified": bool(application.principal_email_verified),
+            "principal_email_verified_at": cls._format_utc_iso(
+                application.principal_email_verified_at
             ),
+            "access_code_id": application.access_code_id,
+            "access_code_prefix": access_code_prefix,
+            "created_at": cls._format_utc_iso(application.created_at),
         }
 
         if is_admin:
             created_school_name = (
                 application.created_school.name
-                if getattr(application, "created_school", None) and getattr(application.created_school, "name", None)
+                if getattr(application, "created_school", None)
+                and getattr(application.created_school, "name", None)
                 else (application.school_name if application.created_school_id else None)
             )
             created_principal_name = (
                 application.created_principal.full_name
-                if getattr(application, "created_principal", None) and getattr(application.created_principal, "full_name", None)
+                if getattr(application, "created_principal", None)
+                and getattr(application.created_principal, "full_name", None)
                 else None
             )
 
             data.update({
+                "access_code_status": access_code_status,
+                "issuing_super_admin_id": issuing_super_admin_id,
                 "rejection_reason": application.rejection_reason,
                 "reviewed_by_user_id": application.reviewed_by_user_id,
-                "reviewed_at": (
-                    application.reviewed_at.isoformat() if application.reviewed_at else None
-                ),
+                "reviewed_at": cls._format_utc_iso(application.reviewed_at),
                 "created_school_id": application.created_school_id,
                 "created_school_name": created_school_name,
                 "created_principal_id": application.created_principal_id,
                 "created_principal_name": created_principal_name,
                 "credential_email_sent": application.credential_email_sent,
                 "credential_email_error": application.credential_email_error,
-                "credential_email_sent_at": (
-                    application.credential_email_sent_at.isoformat()
-                    if application.credential_email_sent_at
-                    else None
+                "credential_email_sent_at": cls._format_utc_iso(
+                    application.credential_email_sent_at
                 ),
-                "updated_at": (
-                    application.updated_at.isoformat() if application.updated_at else None
-                ),
+                "updated_at": cls._format_utc_iso(application.updated_at),
             })
 
         return data

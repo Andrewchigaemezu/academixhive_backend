@@ -113,3 +113,47 @@ def copy_reference_rbac_tables(conn_str, target_schema):
             cur.execute(f"SELECT setval('{target_schema}.roles_id_seq', COALESCE((SELECT MAX(id) FROM {target_schema}.roles), 1));")
             cur.execute(f"SELECT setval('{target_schema}.permissions_id_seq', COALESCE((SELECT MAX(id) FROM {target_schema}.permissions), 1));")
             cur.execute(f"SELECT setval('{target_schema}.role_permissions_id_seq', COALESCE((SELECT MAX(id) FROM {target_schema}.role_permissions), 1));")
+
+
+def create_test_school(
+    owner_id: int,
+    name: str,
+    email: str,
+    phone: str,
+    address: str,
+    is_active: bool = True,
+    session=None,
+):
+    """
+    Creates a REDEEMED single-use SchoolAccessCode issued by owner_id and provisions
+    a School bound to that owner_id and access_code_id. Flushes both records.
+    """
+    import hashlib
+    from datetime import datetime, timezone
+    from app.models.school import School
+    from app.models.school_access_code import SchoolAccessCode
+
+    active_session = session or db.session
+    token = secrets.token_hex(8)
+    code = SchoolAccessCode(
+        code_prefix=f"ACX-{token[:8].upper()}",
+        code_hash=hashlib.sha256(f"{email}:{token}".encode("utf-8")).hexdigest(),
+        issuer_id=owner_id,
+        status=SchoolAccessCode.STATUS_REDEEMED,
+        redeemed_at=datetime.now(timezone.utc),
+    )
+    active_session.add(code)
+    active_session.flush()
+
+    school = School(
+        name=name,
+        email=email,
+        phone=phone,
+        address=address,
+        owner_id=owner_id,
+        access_code_id=code.id,
+        is_active=is_active,
+    )
+    active_session.add(school)
+    active_session.flush()
+    return school

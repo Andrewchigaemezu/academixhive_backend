@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from datetime import date
 from werkzeug.security import generate_password_hash
@@ -66,25 +70,7 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
                     db.session.flush()
                     cls.created_rp_ids.append(new_rp.id)
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Score Audit Test School A",
-            email="score_audit_school_a@test.com",
-            phone="08051111222",
-            address="1 Score Audit Way, Lagos",
-        )
-        cls.school_b = School(
-            name="Score Audit Test School B",
-            email="score_audit_school_b@test.com",
-            phone="08052222333",
-            address="2 Score Audit Way, Abuja",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
-
-        # 3. Create test users
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Score Super Admin",
             email="superadmin_score_audit@test.com",
@@ -93,6 +79,27 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Score Audit Test School A",
+            email="score_audit_school_a@test.com",
+            phone="08051111222",
+            address="1 Score Audit Way, Lagos",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Score Audit Test School B",
+            email="score_audit_school_b@test.com",
+            phone="08052222333",
+            address="2 Score Audit Way, Abuja",
+        )
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 3. Create school-bound test users
         cls.user_principal_a = User(
             full_name="Score Principal School A",
             email="principal_a_score_audit@test.com",
@@ -159,7 +166,6 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
         )
 
         db.session.add_all([
-            cls.user_super_admin,
             cls.user_principal_a,
             cls.user_ict_admin_a,
             cls.user_teacher_a,
@@ -169,9 +175,6 @@ class TestStudentSubjectScoreHistoryRoutes(unittest.TestCase):
             cls.user_ict_admin_b,
             cls.user_teacher_b,
         ])
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
 
         cls.created_user_ids = [

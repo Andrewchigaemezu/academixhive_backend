@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 from datetime import date, datetime, timezone
 import threading
 import time
@@ -72,27 +76,7 @@ class TestStaffLifecycle(unittest.TestCase):
         cls.created_subject_assignment_ids = []
         cls.created_form_assignment_ids = []
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Lifecycle Test School A",
-            email="staff_lc_school_a@test.com",
-            phone="08091112233",
-            address="1 Staff Lifecycle Way A",
-            is_active=True,
-        )
-        cls.school_b = School(
-            name="Lifecycle Test School B",
-            email="staff_lc_school_b@test.com",
-            phone="08092223344",
-            address="2 Staff Lifecycle Way B",
-            is_active=True,
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-        cls.created_school_ids.extend([cls.school_a.id, cls.school_b.id])
-
-        # 3. Create actors
-        # A. SUPER_ADMIN (Platform level, school_id=None)
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Staff LC Super Admin",
             email="superadmin_staff_lc@test.com",
@@ -106,6 +90,25 @@ class TestStaffLifecycle(unittest.TestCase):
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Lifecycle Test School A",
+            email="staff_lc_school_a@test.com",
+            phone="08091112233",
+            address="1 Staff Lifecycle Way A",
+            is_active=True,
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Lifecycle Test School B",
+            email="staff_lc_school_b@test.com",
+            phone="08092223344",
+            address="2 Staff Lifecycle Way B",
+            is_active=True,
+        )
+        cls.created_school_ids.extend([cls.school_a.id, cls.school_b.id])
+
+        # 3. Create school-bound actors
         # B. PRINCIPAL in School A
         cls.user_principal_a = User(
             full_name="Principal Staff LC A",
@@ -116,9 +119,6 @@ class TestStaffLifecycle(unittest.TestCase):
             is_active=True,
         )
         db.session.add(cls.user_principal_a)
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
         cls.created_user_ids.append(cls.user_principal_a.id)
         db.session.add(UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_a.id))

@@ -23,6 +23,7 @@ from app.models.user_role import UserRole
 from app.services.academic.score_entry_suspension_service import ScoreEntrySuspensionService
 from app.services.auth.auth_service import AuthService
 from tests.test_schema_isolation_helper import (
+    create_test_school,
     setup_isolated_schema,
     teardown_isolated_schema,
 )
@@ -93,23 +94,21 @@ class TestScoreEntrySuspensionStatusRoutes(unittest.TestCase):
         db.session.add_all([cls.user_super_owner, cls.user_super_other])
         db.session.flush()
 
-        # Schools A & B
-        cls.school_a = School(
+        # Schools A & B with valid owner-bound single-use access codes
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_owner.id,
             name="Suspension Test School A",
             email="school_a_susp@test.com",
             phone="08071110001",
             address="10 School A Street",
-            owner_id=cls.user_super_owner.id,
         )
-        cls.school_b = School(
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_other.id,
             name="Suspension Test School B",
             email="school_b_susp@test.com",
             phone="08072220002",
             address="20 School B Street",
-            owner_id=cls.user_super_other.id,
         )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
 
         # School A users
         cls.user_principal_a = User(

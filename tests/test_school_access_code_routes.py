@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -122,11 +124,26 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             is_active=True,
             must_change_password=False,
         )
+        db.session.add_all([cls.super_admin_a, cls.super_admin_b])
+        db.session.flush()
+
+        cls.dummy_code = SchoolAccessCode(
+            issuer_id=cls.super_admin_a.id,
+            code_hash=hashlib.sha256(b"ROUTE_DUMMY_CODE").hexdigest(),
+            code_prefix="ACX-ROUT",
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(cls.dummy_code)
+        db.session.flush()
+
         cls.dummy_school = School(
             name="Route Test School",
             email="route_school@donec.test",
             phone="08055556666",
             address="100 Route Way",
+            owner_id=cls.super_admin_a.id,
+            access_code_id=cls.dummy_code.id,
         )
         db.session.add(cls.dummy_school)
         db.session.flush()
@@ -140,7 +157,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             is_active=True,
             must_change_password=False,
         )
-        db.session.add_all([cls.super_admin_a, cls.super_admin_b, cls.teacher_user])
+        db.session.add(cls.teacher_user)
         db.session.flush()
 
         db.session.add(UserRole(user_id=cls.super_admin_a.id, role_id=cls.role_super_admin.id, school_id=None))
@@ -191,7 +208,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
     # =========================================================================
 
     def test_01_generate_absent_and_empty_body_uses_defaults(self):
-        """Generation with absent or empty body defaults to max_uses=1 and expires_at=None."""
+        """Generation with absent or empty body defaults to single-use and expires_at=None."""
         initial_count = SchoolAccessCode.query.count()
 
         # 1. Truly absent body
@@ -202,7 +219,8 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertEqual(resp_absent.status_code, 201)
         data_absent = resp_absent.get_json()
         self.assertIn("code", data_absent)
-        self.assertEqual(data_absent["max_uses"], 1)
+        self.assertNotIn("max_uses", data_absent)
+        self.assertNotIn("times_redeemed", data_absent)
         self.assertIsNone(data_absent["expires_at"])
         self.assertEqual(data_absent["status"], "ACTIVE")
 
@@ -214,7 +232,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         )
         self.assertEqual(resp_empty_str.status_code, 201)
         data_empty_str = resp_empty_str.get_json()
-        self.assertEqual(data_empty_str["max_uses"], 1)
+        self.assertNotIn("max_uses", data_empty_str)
         self.assertIsNone(data_empty_str["expires_at"])
 
         # 3. Whitespace-only body
@@ -225,7 +243,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         )
         self.assertEqual(resp_ws.status_code, 201)
         data_ws = resp_ws.get_json()
-        self.assertEqual(data_ws["max_uses"], 1)
+        self.assertNotIn("max_uses", data_ws)
         self.assertIsNone(data_ws["expires_at"])
 
         # 4. Valid empty JSON object
@@ -236,7 +254,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         )
         self.assertEqual(resp_obj.status_code, 201)
         data_obj = resp_obj.get_json()
-        self.assertEqual(data_obj["max_uses"], 1)
+        self.assertNotIn("max_uses", data_obj)
         self.assertIsNone(data_obj["expires_at"])
 
         self.assertEqual(SchoolAccessCode.query.count(), initial_count + 4)
@@ -247,7 +265,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
 
         malformed_payloads = [
             b"{",
-            b'{"max_uses": 2,',
+            b'{"expires_in_days": 2,',
             b"not a json at all",
             b'{"expires_in_days": }',
             b"\xff\xfe\xfd",  # Invalid UTF-8 byte sequence
@@ -280,7 +298,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             "false",
             "null",
             '"just a string"',
-            '["max_uses", 1]',
+            '["expires_in_days", 1]',
         ]
 
         for payload in non_object_payloads:
@@ -301,13 +319,14 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             )
 
     def test_04_generate_unexpected_fields_and_absolute_expiration_rejected(self):
-        """Disallowed fields and absolute expiration ('expires_at') are strictly rejected with 400."""
+        """Disallowed fields including max_uses and absolute expiration ('expires_at') are rejected with 400."""
         initial_count = SchoolAccessCode.query.count()
 
-        # Route contract supports relative expiration only; expires_at must be rejected
+        # Route contract supports relative expiration only; max_uses and expires_at must be rejected
         disallowed_cases = [
             ({"expires_at": "2030-01-01T00:00:00Z"}, "Fields not allowed: expires_at"),
-            ({"max_uses": 1, "expires_at": "2030-01-01T00:00:00Z"}, "Fields not allowed: expires_at"),
+            ({"max_uses": 1}, "Fields not allowed: max_uses"),
+            ({"max_uses": 5, "expires_in_days": 14}, "Fields not allowed: max_uses"),
             ({"unexpected": 123}, "Fields not allowed: unexpected"),
             ({"code": "DONEC-FORGED"}, "Fields not allowed: code"),
             ({"issuer_id": 9999}, "Fields not allowed: issuer_id"),
@@ -333,14 +352,14 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         initial_count = SchoolAccessCode.query.count()
 
         # Top-level duplicate key
-        payload_top = b'{"max_uses": 1, "max_uses": 5}'
+        payload_top = b'{"expires_in_days": 7, "expires_in_days": 14}'
         resp_top = self.client.post(
             "/api/admin/school-access-codes",
             headers=self._headers(self.token_super_admin_a),
             data=payload_top,
         )
         self.assertEqual(resp_top.status_code, 400)
-        self.assertIn("Duplicate field: 'max_uses'", resp_top.get_json()["error"])
+        self.assertIn("Duplicate field: 'expires_in_days'", resp_top.get_json()["error"])
         self.assertEqual(SchoolAccessCode.query.count(), initial_count)
 
         # Nested duplicate key
@@ -355,15 +374,12 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertEqual(SchoolAccessCode.query.count(), initial_count)
 
     def test_06_generate_invalid_values_rejected_no_db_mutation(self):
-        """Invalid types or boundary values for max_uses and expires_in_days return 400."""
+        """Invalid types or boundary values for expires_in_days (and disallowed max_uses) return 400."""
         initial_count = SchoolAccessCode.query.count()
 
         invalid_cases = [
-            ({"max_uses": 0}, "max_uses must be a positive integer."),
-            ({"max_uses": -1}, "max_uses must be a positive integer."),
-            ({"max_uses": "invalid"}, "max_uses must be a positive integer."),
-            ({"max_uses": True}, "max_uses must be a positive integer."),
-            ({"max_uses": None}, "max_uses must be a positive integer."),
+            ({"max_uses": 1}, "Fields not allowed: max_uses"),
+            ({"max_uses": 2}, "Fields not allowed: max_uses"),
             ({"expires_in_days": 0}, "expires_in_days must be a positive integer."),
             ({"expires_in_days": -10}, "expires_in_days must be a positive integer."),
             ({"expires_in_days": "ten"}, "expires_in_days must be a positive integer."),
@@ -385,17 +401,18 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             )
 
     def test_07_generate_valid_request_with_relative_expiration(self):
-        """Valid generation with max_uses and expires_in_days succeeds; returns plaintext code once."""
+        """Valid generation with expires_in_days succeeds; returns single-use plaintext code once."""
         resp = self.client.post(
             "/api/admin/school-access-codes",
             headers=self._headers(self.token_super_admin_a),
-            json={"max_uses": 5, "expires_in_days": 14},
+            json={"expires_in_days": 14},
         )
         self.assertEqual(resp.status_code, 201)
         data = resp.get_json()
         self.assertIn("code", data)
         self.assertNotIn("code_hash", data)
-        self.assertEqual(data["max_uses"], 5)
+        self.assertNotIn("max_uses", data)
+        self.assertNotIn("times_redeemed", data)
         self.assertIsNotNone(data["expires_at"])
         self.assertEqual(data["issuer_id"], self.super_admin_a.id)
 
@@ -405,7 +422,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         resp_qp = self.client.post(
             "/api/admin/school-access-codes?extra=value",
             headers=self._headers(self.token_super_admin_a),
-            json={"max_uses": 1},
+            json={"expires_in_days": 7},
         )
         self.assertEqual(resp_qp.status_code, 400)
         self.assertIn("Invalid query parameters", resp_qp.get_json()["error"])
@@ -413,7 +430,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         # 2. No token
         resp_unauth = self.client.post(
             "/api/admin/school-access-codes",
-            json={"max_uses": 1},
+            json={"expires_in_days": 7},
         )
         self.assertEqual(resp_unauth.status_code, 401)
 
@@ -421,7 +438,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         resp_forbidden = self.client.post(
             "/api/admin/school-access-codes",
             headers=self._headers(self.token_teacher),
-            json={"max_uses": 1},
+            json={"expires_in_days": 7},
         )
         self.assertEqual(resp_forbidden.status_code, 403)
 
@@ -686,18 +703,25 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         )
 
     def test_16_revoke_auth_and_isolation_safeguards(self):
-        """Cross-admin revocation returns 403; unauthenticated returns 401; query params return 400."""
+        """Cross-admin revocation cannot enumerate other issuers' IDs; unauthenticated returns 401."""
         code_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
         code_a_id = code_a["id"]
 
-        # 1. Super Admin B cannot revoke Super Admin A's code
+        # 1. Non-existent code ID and another Super Admin's code ID return identical responses
+        resp_missing = self.client.post(
+            "/api/admin/school-access-codes/999999/revoke",
+            headers=self._headers(self.token_super_admin_a),
+        )
+        self.assertEqual(resp_missing.status_code, 400)
+        self.assertIn("not found", resp_missing.get_json()["error"])
+
         resp_cross = self.client.post(
             f"/api/admin/school-access-codes/{code_a_id}/revoke",
             headers=self._headers(self.token_super_admin_b),
             json={"reason": "Cross admin revocation attempt"},
         )
-        self.assertEqual(resp_cross.status_code, 403)
-        self.assertIn("not authorized to revoke", resp_cross.get_json()["error"])
+        self.assertEqual(resp_cross.status_code, 400)
+        self.assertIn("not found", resp_cross.get_json()["error"])
         rec_a = db.session.get(SchoolAccessCode, code_a_id)
         self.assertEqual(rec_a.status, SchoolAccessCode.STATUS_ACTIVE)
 
@@ -720,15 +744,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertEqual(resp_qp.status_code, 400)
         self.assertIn("Invalid query parameters", resp_qp.get_json()["error"])
 
-        # 5. Non-existent code ID returns 400
-        resp_missing = self.client.post(
-            "/api/admin/school-access-codes/999999/revoke",
-            headers=self._headers(self.token_super_admin_a),
-        )
-        self.assertEqual(resp_missing.status_code, 400)
-        self.assertIn("not found", resp_missing.get_json()["error"])
-
-        # 6. Already revoked code returns 400
+        # 5. Already revoked code returns 400
         SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_a_id)
         resp_already = self.client.post(
             f"/api/admin/school-access-codes/{code_a_id}/revoke",
@@ -749,7 +765,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         resp_gen_plain = self.client.post(
             "/api/admin/school-access-codes",
             headers=self._headers(self.token_super_admin_a, content_type="text/plain"),
-            data='{"max_uses": 2}',
+            data='{"expires_in_days": 7}',
         )
         self.assertEqual(resp_gen_plain.status_code, 400)
         self.assertIn("Content-Type must be application/json", resp_gen_plain.get_json()["error"])
@@ -759,7 +775,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         resp_gen_no_ct = self.client.post(
             "/api/admin/school-access-codes",
             headers={"Authorization": f"Bearer {self.token_super_admin_a}"},
-            data='{"max_uses": 2}',
+            data='{"expires_in_days": 7}',
         )
         self.assertEqual(resp_gen_no_ct.status_code, 400)
         self.assertIn("Content-Type must be application/json", resp_gen_no_ct.get_json()["error"])
@@ -972,22 +988,24 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertEqual(data["id"], code_id)
         self.assertNotIn("code", data)
         self.assertNotIn("code_hash", data)
-        self.assertIn("redemptions", data)
+        self.assertIn("redemption", data)
+        self.assertIn("reservations", data)
 
-        # 2. Super Admin B is denied access with 403
+        # 2. Super Admin B cannot distinguish Super Admin A's code ID from a non-existent ID
         resp_cross = self.client.get(
             f"/api/admin/school-access-codes/{code_id}",
             headers=self._headers(self.token_super_admin_b),
         )
-        self.assertEqual(resp_cross.status_code, 403)
-        self.assertIn("not authorized to view", resp_cross.get_json()["error"])
+        self.assertEqual(resp_cross.status_code, 400)
+        self.assertIn("not found", resp_cross.get_json()["error"])
 
-        # 3. Non-existent code returns 400
+        # 3. Non-existent code returns 400 with matching message
         resp_missing = self.client.get(
             "/api/admin/school-access-codes/999999",
             headers=self._headers(self.token_super_admin_a),
         )
         self.assertEqual(resp_missing.status_code, 400)
+        self.assertIn("not found", resp_missing.get_json()["error"])
 
         # 4. Query parameters to detail return 400
         resp_qp = self.client.get(
@@ -1019,7 +1037,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             resp_gen_re = self.client.post(
                 "/api/admin/school-access-codes",
                 headers=self._headers(self.token_super_admin_a),
-                json={"max_uses": 1},
+                json={"expires_in_days": 7},
             )
             self.assertEqual(resp_gen_re.status_code, 500)
             self.assertEqual(
@@ -1036,7 +1054,7 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             resp_gen_db = self.client.post(
                 "/api/admin/school-access-codes",
                 headers=self._headers(self.token_super_admin_a),
-                json={"max_uses": 1},
+                json={"expires_in_days": 7},
             )
             self.assertEqual(resp_gen_db.status_code, 500)
             data_db = resp_gen_db.get_json()

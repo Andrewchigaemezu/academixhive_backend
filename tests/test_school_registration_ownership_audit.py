@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -21,13 +23,17 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
-from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode, VerificationPurpose
 from app.services.auth.auth_service import AuthService
-from app.services.auth.school_access_code_service import SchoolAccessCodeService
+from app.services.auth.school_access_code_service import ConflictError, SchoolAccessCodeService
 from app.services.auth.school_registration_service import SchoolRegistrationService
 from app.services.auth.verification_service import VerificationService
 
@@ -36,17 +42,17 @@ logger = logging.getLogger(__name__)
 
 class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
     """
-    Comprehensive audit test suite for School Registration Service:
-    1. Permanent School ownership attribution from persisted access code issuer.
+    Comprehensive audit test suite for Single-Use Access Code & Approval Registration Service:
+    1. Permanent School ownership attribution from persisted access code issuer on approval.
     2. Rejection of forged issuer/owner fields.
-    3. Rejection of invalid, expired, revoked, exhausted, and inactive-issuer codes.
+    3. Rejection of invalid, expired, revoked, reserved, redeemed, and inactive-issuer codes.
     4. Rejection of codes whose issuer was demoted (no longer has SUPER_ADMIN role).
-    5. Atomic transaction rollback across School, Principal, UserRole, application, redemption, and times_redeemed.
+    5. Atomic transaction rollback across School, Principal, UserRole, application, reservation, and redemption.
     6. Atomic verification code consumption.
-    7. Concurrency enforcement: concurrent requests cannot exceed max_uses.
-    8. Post-registration code revocation or expiry preserves School ownership.
-    9. Manual-approval path consistency: approving admin becomes owner when unlinked; code issuer becomes owner when linked.
-    10. Email delivery failure does not roll back registration, and credentials are not leaked.
+    7. Concurrency enforcement: concurrent submissions cannot double-reserve a single-use code.
+    8. Issuer-only review and REDEEMED code immutability preserve School ownership.
+    9. Approval-path enforcement: missing/unverified/revoked/expired code blocks approval.
+    10. Email delivery failure does not roll back approval, and credentials are not leaked.
     11. Registration path consistency (/apply vs /register) for absent, null, empty, whitespace, and invalid codes.
     """
 
@@ -174,6 +180,37 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         )
         return plaintext_code
 
+    def _create_consumed_vc_record(self, email: str) -> VerificationCode:
+        plaintext_code, _ = VerificationService.generate_code(
+            email=email.strip().lower(),
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            exact_scope=True,
+        )
+        return VerificationService.verify_code_and_get_record(
+            email=email.strip().lower(),
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            code=plaintext_code,
+            school_id=None,
+            exact_scope=True,
+            commit=True,
+        )
+
+    def _setup_verification_token(self, email: str, raw_code: str) -> str:
+        otp = self._setup_verification_code(email)
+        return SchoolRegistrationService.verify_applicant_email(
+            applicant_email=email,
+            access_code=raw_code,
+            verification_code=otp,
+        )["verification_token"]
+
+    def _mint_token_for_code_id(self, email: str, code_id: int) -> str:
+        vc_rec = self._create_consumed_vc_record(email)
+        return SchoolRegistrationService._create_verification_token(
+            vc_id=vc_rec.id,
+            applicant_email=email.strip().lower(),
+            access_code_id=code_id,
+        )
+
     def _headers(self, token: str) -> dict:
         return {
             "Authorization": f"Bearer {token}",
@@ -186,12 +223,12 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
 
     @patch("app.services.auth.school_registration_service.send_email", return_value=True)
     def test_01_registration_assigns_persisted_issuer_as_owner(self, mock_email):
-        """Successful access code registration permanently assigns the code's persisted issuer as School owner."""
+        """Approving a single-use application assigns the code's issuer as permanent School owner."""
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         email = "applicant_owner_01@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._setup_verification_token(email, code_info["code"])
 
-        reg_data = {
+        app_record = SchoolRegistrationService.submit_application({
             "school_name": "Audit Academy Alpha",
             "school_email": "alpha_audit@donec.test",
             "school_phone": "08011110001",
@@ -199,12 +236,14 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             "applicant_name": "Principal Alpha",
             "applicant_email": email,
             "applicant_phone": "08011110002",
-            "verification_code": vc,
+            "verification_token": tok,
             "access_code": code_info["code"],
-        }
-
-        result = SchoolRegistrationService.register_school_with_access_code(reg_data)
-        school_id = result["school"]["id"]
+        })
+        result = SchoolRegistrationService.approve_application(
+            calling_user=self.user_super_admin_a,
+            application_id=app_record.id,
+        )
+        school_id = result["school"].id
 
         school = db.session.get(School, school_id)
         self.assertIsNotNone(school)
@@ -215,13 +254,14 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         redemption = SchoolAccessCodeRedemption.query.filter_by(school_id=school_id).first()
         self.assertIsNotNone(redemption)
         self.assertEqual(redemption.access_code_id, code_info["id"])
+        self.assertEqual(redemption.application_id, app_record.id)
         self.assertEqual(redemption.redeemed_by_applicant_email, email)
 
     def test_02_forged_owner_or_issuer_fields_rejected(self):
         """Passing owner_id, issuer_id, super_admin_id in registration payload is rejected."""
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         email = "applicant_forgery_02@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._setup_verification_token(email, code_info["code"])
 
         for forged_key in ["owner_id", "issuer_id", "super_admin_id"]:
             payload = {
@@ -232,12 +272,12 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Attacker",
                 "applicant_email": email,
                 "applicant_phone": "08011110004",
-                "verification_code": vc,
+                "verification_token": tok,
                 "access_code": code_info["code"],
                 forged_key: 9999,
             }
             with self.assertRaises(ValueError) as ctx:
-                SchoolRegistrationService.register_school_with_access_code(payload)
+                SchoolRegistrationService.submit_application(payload)
             self.assertIn(f"Fields not allowed: {forged_key}", str(ctx.exception))
 
             # HTTP route check as well
@@ -249,14 +289,14 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
     # Requirement 2 & 4: Access Code Issuer Validation & Lifecycle Checks
     # =========================================================================
 
-    def test_03_registration_fails_with_invalid_revoked_expired_exhausted_codes(self):
-        """Registration fails safely when access code is invalid, revoked, expired, or exhausted."""
+    def test_03_registration_fails_with_invalid_revoked_expired_reserved_codes(self):
+        """Submission fails with uniform non-enumerating message for invalid, revoked, and expired codes."""
         email = "applicant_code_checks_03@donec.test"
 
         # 1. Nonexistent code
-        vc1 = self._setup_verification_code(email)
+        tok1 = self._mint_token_for_code_id(email, 999999)
         with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+            SchoolRegistrationService.submit_application({
                 "school_name": "Invalid Code School",
                 "school_email": "inv_code@donec.test",
                 "school_phone": "08011110010",
@@ -264,17 +304,17 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08011110011",
-                "verification_code": vc1,
+                "verification_token": tok1,
                 "access_code": "DONEC-XXXX-XXXX-XXXX-XXXX",
             })
-        self.assertIn("Invalid access code", str(ctx.exception))
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
 
         # 2. Revoked code
         code_rev = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         SchoolAccessCodeService.revoke_access_code(calling_user=self.user_super_admin_a, code_id=code_rev["id"])
-        vc2 = self._setup_verification_code(email)
+        tok2 = self._mint_token_for_code_id(email, code_rev["id"])
         with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+            SchoolRegistrationService.submit_application({
                 "school_name": "Revoked Code School",
                 "school_email": "rev_code@donec.test",
                 "school_phone": "08011110012",
@@ -282,10 +322,10 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08011110013",
-                "verification_code": vc2,
+                "verification_token": tok2,
                 "access_code": code_rev["code"],
             })
-        self.assertIn("revoked", str(ctx.exception).lower())
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
 
         # 3. Expired code
         code_exp = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
@@ -293,9 +333,9 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         ac.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
         db.session.commit()
 
-        vc3 = self._setup_verification_code(email)
+        tok3 = self._mint_token_for_code_id(email, code_exp["id"])
         with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+            SchoolRegistrationService.submit_application({
                 "school_name": "Expired Code School",
                 "school_email": "exp_code@donec.test",
                 "school_phone": "08011110014",
@@ -303,14 +343,13 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08011110015",
-                "verification_code": vc3,
+                "verification_token": tok3,
                 "access_code": code_exp["code"],
             })
-        self.assertIn("expired", str(ctx.exception).lower())
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
 
     def test_04_registration_fails_if_issuer_is_inactive(self):
-        """Registration rejects a code whose issuer account is inactive."""
-        # Create code directly with inactive issuer
+        """Submission rejects a code whose issuer account is inactive without disclosing issuer state."""
         raw_code = "DONEC-INACT-0001-0002-0003"
         code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
         code_obj = SchoolAccessCode(
@@ -318,17 +357,15 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             code_prefix="DONEC",
             issuer_id=self.user_super_admin_inactive.id,
             status=SchoolAccessCode.STATUS_ACTIVE,
-            max_uses=1,
-            times_redeemed=0,
         )
         db.session.add(code_obj)
         db.session.commit()
 
         email = "applicant_inact_issuer@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._mint_token_for_code_id(email, code_obj.id)
 
         with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+            SchoolRegistrationService.submit_application({
                 "school_name": "Inactive Issuer School",
                 "school_email": "inact_issuer@donec.test",
                 "school_phone": "08011110020",
@@ -336,14 +373,13 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08011110021",
-                "verification_code": vc,
+                "verification_token": tok,
                 "access_code": raw_code,
             })
-        self.assertIn("invalid or inactive", str(ctx.exception).lower())
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
 
     def test_05_registration_fails_if_issuer_no_longer_super_admin(self):
-        """Registration rejects a code if the issuer has lost the SUPER_ADMIN role (demoted)."""
-        # Create a temporary admin user who is SUPER_ADMIN
+        """Submission rejects a code if the issuer lost SUPER_ADMIN without disclosing issuer privilege state."""
         demoted_admin = User(
             full_name="Demoted Admin",
             email="demoted_admin@donec.test",
@@ -359,18 +395,16 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         db.session.add(ur)
         db.session.commit()
 
-        # Generate code while still super admin
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=demoted_admin)
 
-        # Now demote the user by deleting their SUPER_ADMIN role
         UserRole.query.filter_by(user_id=demoted_admin.id, role_id=self.role_super_admin.id).delete()
         db.session.commit()
 
         email = "applicant_demoted_issuer@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._mint_token_for_code_id(email, code_info["id"])
 
         with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+            SchoolRegistrationService.submit_application({
                 "school_name": "Demoted Issuer School",
                 "school_email": "demoted_issuer@donec.test",
                 "school_phone": "08011110030",
@@ -378,70 +412,72 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08011110031",
-                "verification_code": vc,
+                "verification_token": tok,
                 "access_code": code_info["code"],
             })
-        self.assertIn("no longer has administrator privileges", str(ctx.exception).lower())
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
 
     # =========================================================================
     # Requirement 4: Atomic Rollback on Failure & Verification Code Atomicity
     # =========================================================================
 
-    def test_06_failure_during_provisioning_rolls_back_entire_transaction(self):
-        """A database constraint collision during registration rolls back all entities and leaves code unconsumed."""
-        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
-        email = "applicant_rollback_06@donec.test"
-        vc = self._setup_verification_code(email)
+    def test_06_failure_during_submission_rolls_back_entire_transaction(self):
+        """A duplicate-school validation error during submission rolls back and leaves code ACTIVE."""
+        seed_code = SchoolAccessCode(
+            code_hash=hashlib.sha256(b"PRE_EXISTING_SCHOOL_SEED").hexdigest(),
+            code_prefix="ACX-SEED",
+            issuer_id=self.user_super_admin_a.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(seed_code)
+        db.session.flush()
 
-        # Pre-seed a school with email 'duplicate_school@donec.test'
         pre_existing = School(
             name="Existing School",
             email="duplicate_school@donec.test",
             phone="08099990001",
             address="1 Existing St",
             owner_id=self.user_super_admin_a.id,
+            access_code_id=seed_code.id,
             is_active=True,
         )
         db.session.add(pre_existing)
         db.session.commit()
 
-        # Attempt to register with the duplicate school email
-        reg_data = {
-            "school_name": "Colliding School",
-            "school_email": "duplicate_school@donec.test",
-            "school_phone": "08011110040",
-            "school_address": "40 Collide St",
-            "applicant_name": "Applicant",
-            "applicant_email": email,
-            "applicant_phone": "08011110041",
-            "verification_code": vc,
-            "access_code": code_info["code"],
-        }
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        email = "applicant_rollback_06@donec.test"
+        tok = self._setup_verification_token(email, code_info["code"])
 
-        with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code(reg_data)
+        with self.assertRaises(ConflictError) as ctx:
+            SchoolRegistrationService.submit_application({
+                "school_name": "Colliding School",
+                "school_email": "duplicate_school@donec.test",
+                "school_phone": "08011110040",
+                "school_address": "40 Collide St",
+                "applicant_name": "Applicant",
+                "applicant_email": email,
+                "applicant_phone": "08011110041",
+                "verification_token": tok,
+                "access_code": code_info["code"],
+            })
         self.assertIn("already registered", str(ctx.exception).lower())
 
-        # Verify access code was NOT consumed
+        # Verify access code stayed ACTIVE and no reservation/app/redemption was created
         ac = db.session.get(SchoolAccessCode, code_info["id"])
-        self.assertEqual(ac.times_redeemed, 0)
         self.assertEqual(ac.status, SchoolAccessCode.STATUS_ACTIVE)
-
-        # Verify no applicant user or redemption was created
+        self.assertIsNone(ac.reserved_at)
         self.assertIsNone(User.query.filter_by(email=email).first())
+        self.assertEqual(SchoolAccessCodeReservation.query.filter_by(access_code_id=code_info["id"]).count(), 0)
         self.assertEqual(SchoolAccessCodeRedemption.query.filter_by(access_code_id=code_info["id"]).count(), 0)
 
     # =========================================================================
-    # Requirement 4: Concurrency & max_uses Limits
+    # Requirement 4: Concurrency & Single-Use Reservation Enforcement
     # =========================================================================
 
-    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_07_concurrent_redemptions_cannot_exceed_max_uses(self, mock_email):
-        """Row-level locking guarantees concurrent redemptions of a single-use code allow exactly 1 success."""
-        code_info = SchoolAccessCodeService.generate_access_code(
-            calling_user=self.user_super_admin_a,
-            max_uses=1,
-        )
+    def test_07_concurrent_submissions_allow_exactly_one_reservation(self):
+        """Row-level locking + partial unique index guarantee concurrent submissions reserve once."""
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         raw_code = code_info["code"]
 
         num_threads = 4
@@ -450,20 +486,16 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             em = f"concurrent_applicant_{i}@donec.test"
             vc_map[i] = {
                 "email": em,
-                "vc": self._setup_verification_code(em),
+                "tok": self._setup_verification_token(em, raw_code),
                 "school_name": f"Concurrent School {i}",
                 "school_email": f"concurrent_school_{i}@donec.test",
             }
 
-        success_count = 0
-        exhausted_count = 0
-
-        def attempt_registration(idx: int):
+        def attempt_submission(idx: int):
             item = vc_map[idx]
             try:
-                # Use separate app context per worker thread
                 with self.app.app_context():
-                    SchoolRegistrationService.register_school_with_access_code({
+                    SchoolRegistrationService.submit_application({
                         "school_name": item["school_name"],
                         "school_email": item["school_email"],
                         "school_phone": f"080999900{idx}0",
@@ -471,43 +503,50 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                         "applicant_name": f"Applicant {idx}",
                         "applicant_email": item["email"],
                         "applicant_phone": f"080999900{idx}1",
-                        "verification_code": item["vc"],
+                        "verification_token": item["tok"],
                         "access_code": raw_code,
                     })
                     return "SUCCESS"
-            except ValueError as e:
-                if "exhausted" in str(e).lower():
-                    return "EXHAUSTED"
+            except (ConflictError, ValueError) as e:
+                if isinstance(e, ConflictError) or str(e) == "Invalid or ineligible access code.":
+                    return "CONFLICT"
                 return f"ERROR: {e}"
+            except Exception as e:
+                return f"ERROR: {e}"
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
 
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = [executor.submit(attempt_registration, i) for i in range(num_threads)]
+            futures = [executor.submit(attempt_submission, i) for i in range(num_threads)]
             results = [f.result() for f in futures]
 
-        success_count = results.count("SUCCESS")
-        exhausted_count = results.count("EXHAUSTED")
+        self.assertEqual(results.count("SUCCESS"), 1)
+        self.assertEqual(results.count("CONFLICT"), num_threads - 1)
 
-        self.assertEqual(success_count, 1)
-        self.assertEqual(exhausted_count, num_threads - 1)
-
-        # Inspect database record
         db.session.expire_all()
         ac = db.session.get(SchoolAccessCode, code_info["id"])
-        self.assertEqual(ac.times_redeemed, 1)
-        self.assertEqual(ac.status, SchoolAccessCode.STATUS_EXHAUSTED)
+        self.assertEqual(ac.status, SchoolAccessCode.STATUS_RESERVED)
+        self.assertEqual(
+            SchoolAccessCodeReservation.query.filter_by(
+                access_code_id=code_info["id"],
+                status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+            ).count(),
+            1,
+        )
 
     # =========================================================================
-    # Requirement 4: Post-Registration Code Invalidation Preserves Ownership
+    # Requirement 4: Post-Approval Code Invalidation Blocked & Ownership Preserved
     # =========================================================================
 
     @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_08_revoking_code_after_registration_preserves_school_ownership(self, mock_email):
-        """Revoking or expiring a code after registration never alters or clears the School's owner_id."""
+    def test_08_redeemed_code_cannot_be_revoked_and_preserves_school_ownership(self, mock_email):
+        """After approval, REDEEMED code cannot be revoked and School ownership remains intact."""
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_b)
         email = "applicant_revoke_preserve_08@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._setup_verification_token(email, code_info["code"])
 
-        reg_res = SchoolRegistrationService.register_school_with_access_code({
+        app_record = SchoolRegistrationService.submit_application({
             "school_name": "Preserved Ownership Academy",
             "school_email": "preserved_owner_08@donec.test",
             "school_phone": "08011110050",
@@ -515,15 +554,21 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             "applicant_name": "Principal Preserve",
             "applicant_email": email,
             "applicant_phone": "08011110051",
-            "verification_code": vc,
+            "verification_token": tok,
             "access_code": code_info["code"],
         })
-        school_id = reg_res["school"]["id"]
+        reg_res = SchoolRegistrationService.approve_application(
+            calling_user=self.user_super_admin_b,
+            application_id=app_record.id,
+        )
+        school_id = reg_res["school"].id
 
-        # Super Admin B revokes the code
-        SchoolAccessCodeService.revoke_access_code(calling_user=self.user_super_admin_b, code_id=code_info["id"])
+        with self.assertRaises(ConflictError):
+            SchoolAccessCodeService.revoke_access_code(
+                calling_user=self.user_super_admin_b,
+                code_id=code_info["id"],
+            )
 
-        # School remains active and permanently owned by Super Admin B
         db.session.expire_all()
         school = db.session.get(School, school_id)
         self.assertIsNotNone(school)
@@ -534,172 +579,111 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
     # Requirement 3 & 4: Registration Path Consistency (/apply vs /register)
     # =========================================================================
 
-    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_09_registration_endpoint_consistency(self, mock_email):
-        """Tests endpoint behavior for absent, null, empty, whitespace, and invalid access codes."""
+    def test_09_registration_endpoint_consistency(self):
+        """Both /register and /apply require valid access_code and reserve without instant provisioning."""
         email = "applicant_paths_09@donec.test"
 
-        # --- A: POST /api/school-registrations/register requires access_code ---
-        # 1. Absent code -> 400
-        res = self.client.post("/api/school-registrations/register", json={
-            "school_name": "No Code School",
-            "school_email": "no_code_reg@donec.test",
-            "school_phone": "08011110060",
-            "school_address": "60 St",
-            "applicant_name": "Applicant",
-            "applicant_email": email,
-            "applicant_phone": "08011110061",
-            "verification_code": "123456",
-        })
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("access_code is required", res.get_json()["error"])
+        # Absent, None, empty, whitespace access_code rejected on BOTH endpoints
+        for endpoint in ("/api/school-registrations/register", "/api/school-registrations/apply"):
+            for bad_val in (None, "", "   "):
+                payload = {
+                    "school_name": "Bad Code School",
+                    "school_email": "bad_code_ep@donec.test",
+                    "school_phone": "08011110060",
+                    "school_address": "60 St",
+                    "applicant_name": "Applicant",
+                    "applicant_email": email,
+                    "applicant_phone": "08011110061",
+                    "verification_token": "dummy.token",
+                }
+                if bad_val is not None:
+                    payload["access_code"] = bad_val
+                res = self.client.post(endpoint, json=payload)
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("access_code is required", res.get_json()["error"])
 
-        # 2. Null code -> 400
-        res = self.client.post("/api/school-registrations/register", json={
-            "school_name": "Null Code School",
-            "school_email": "null_code_reg@donec.test",
-            "school_phone": "08011110062",
-            "school_address": "62 St",
-            "applicant_name": "Applicant",
-            "applicant_email": email,
-            "applicant_phone": "08011110063",
-            "verification_code": "123456",
-            "access_code": None,
-        })
-        self.assertEqual(res.status_code, 400)
+            # Invalid non-existent access_code rejected uniformly without creating pending application
+            tok_inv = self._mint_token_for_code_id("applicant_inv_ep@donec.test", 999999)
+            res_inv = self.client.post(endpoint, json={
+                "school_name": "Invalid Endpoint School",
+                "school_email": "invalid_ep@donec.test",
+                "school_phone": "08011110072",
+                "school_address": "72 St",
+                "applicant_name": "Applicant",
+                "applicant_email": "applicant_inv_ep@donec.test",
+                "applicant_phone": "08011110073",
+                "verification_token": tok_inv,
+                "access_code": "NONEXISTENT-CODE",
+            })
+            self.assertEqual(res_inv.status_code, 400)
+            self.assertEqual(res_inv.get_json()["error"], "Invalid or ineligible access code.")
+            self.assertIsNone(SchoolRegistrationApplication.query.filter_by(school_email="invalid_ep@donec.test").first())
 
-        # 3. Empty string code -> 400
-        res = self.client.post("/api/school-registrations/register", json={
-            "school_name": "Empty Code School",
-            "school_email": "empty_code_reg@donec.test",
-            "school_phone": "08011110064",
-            "school_address": "64 St",
-            "applicant_name": "Applicant",
-            "applicant_email": email,
-            "applicant_phone": "08011110065",
-            "verification_code": "123456",
-            "access_code": "",
-        })
-        self.assertEqual(res.status_code, 400)
-
-        # 4. Whitespace code -> 400
-        res = self.client.post("/api/school-registrations/register", json={
-            "school_name": "WS Code School",
-            "school_email": "ws_code_reg@donec.test",
-            "school_phone": "08011110066",
-            "school_address": "66 St",
-            "applicant_name": "Applicant",
-            "applicant_email": email,
-            "applicant_phone": "08011110067",
-            "verification_code": "123456",
-            "access_code": "   ",
-        })
-        self.assertEqual(res.status_code, 400)
-
-        # --- B: POST /api/school-registrations/apply supports manual approval ---
-        # 1. Absent code -> stages PENDING application
-        vc_manual = self._setup_verification_code(email)
-        res = self.client.post("/api/school-registrations/apply", json={
-            "school_name": "Manual Apply School",
-            "school_email": "manual_apply@donec.test",
+        # Valid submission on /apply stages PENDING application and RESERVED code without School
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        tok_ok = self._setup_verification_token(email, code_info["code"])
+        res_ok = self.client.post("/api/school-registrations/apply", json={
+            "school_name": "Staged Apply School",
+            "school_email": "staged_apply@donec.test",
             "school_phone": "08011110070",
             "school_address": "70 St",
-            "applicant_name": "Manual Applicant",
+            "applicant_name": "Staged Applicant",
             "applicant_email": email,
             "applicant_phone": "08011110071",
-            "verification_code": vc_manual,
+            "verification_token": tok_ok,
+            "access_code": code_info["code"],
         })
-        self.assertEqual(res.status_code, 201)
-        app_data = res.get_json()
+        self.assertEqual(res_ok.status_code, 201)
+        app_data = res_ok.get_json()
         self.assertEqual(app_data["status"], "PENDING")
-
-        # 2. Invalid code on /apply -> raises 400 and NEVER creates a pending application
-        email_inv = "applicant_inv_apply@donec.test"
-        vc_inv = self._setup_verification_code(email_inv)
-        res = self.client.post("/api/school-registrations/apply", json={
-            "school_name": "Invalid Apply School",
-            "school_email": "invalid_apply@donec.test",
-            "school_phone": "08011110072",
-            "school_address": "72 St",
-            "applicant_name": "Applicant",
-            "applicant_email": email_inv,
-            "applicant_phone": "08011110073",
-            "verification_code": vc_inv,
-            "access_code": "NONEXISTENT-CODE",
-        })
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("Invalid access code", res.get_json()["error"])
-        # Confirm no pending application was staged
-        self.assertIsNone(SchoolRegistrationApplication.query.filter_by(school_email="invalid_apply@donec.test").first())
+        self.assertEqual(db.session.get(SchoolAccessCode, code_info["id"]).status, SchoolAccessCode.STATUS_RESERVED)
+        self.assertIsNone(School.query.filter_by(email="staged_apply@donec.test").first())
 
     # =========================================================================
-    # Requirement 1 & 4: Manual Approval Ownership Rules
+    # Requirement 1 & 4: Issuer-Only Approval Ownership Rules
     # =========================================================================
 
     @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_10_manual_approval_ownership_behavior(self, mock_email):
+    def test_10_issuer_only_approval_ownership_behavior(self, mock_email):
         """
-        Manual approval rule:
-        - When application has access_code_id=None, approving Super Admin becomes the permanent owner.
-        - When application has linked access_code_id, the code's issuer becomes the permanent owner.
+        Issuer-only approval rule:
+        - Non-issuing Super Admin cannot approve an application linked to another Super Admin's code.
+        - Issuing Super Admin approves and becomes School.owner_id with permanent redemption.
         """
-        # Case A: Standard manual application (access_code_id is None)
-        email_a = "manual_applicant_10a@donec.test"
-        vc_a = self._setup_verification_code(email_a)
-        app_a = SchoolRegistrationService.submit_application({
-            "school_name": "Manual School Unlinked",
-            "school_email": "manual_unlinked_10a@donec.test",
-            "school_phone": "08011110080",
-            "school_address": "80 St",
-            "applicant_name": "Applicant A",
-            "applicant_email": email_a,
-            "applicant_phone": "08011110081",
-            "verification_code": vc_a,
-        })
-        self.assertIsNone(app_a.access_code_id)
-
-        # Super Admin A approves app_a
-        approval_a = SchoolRegistrationService.approve_application(
-            calling_user=self.user_super_admin_a,
-            application_id=app_a.id,
-        )
-        school_a_id = approval_a["school"].id
-        school_a = db.session.get(School, school_a_id)
-        self.assertEqual(school_a.owner_id, self.user_super_admin_a.id)
-
-        # Case B: Staged application with linked access_code_id belonging to Super Admin B
         code_b = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_b)
-        email_b = "manual_applicant_10b@donec.test"
-        app_b = SchoolRegistrationApplication(
-            school_name="Manual School Linked B",
-            school_email="manual_linked_10b@donec.test",
-            school_phone="08011110082",
-            school_address="82 St",
-            applicant_name="Applicant B",
-            applicant_email=email_b,
-            applicant_phone="08011110083",
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-            access_code_id=code_b["id"],
-        )
-        db.session.add(app_b)
-        db.session.commit()
+        email_b = "issuer_only_app@donec.test"
+        tok_b = self._setup_verification_token(email_b, code_b["code"])
+        app_b = SchoolRegistrationService.submit_application({
+            "school_name": "Issuer Only School B",
+            "school_email": "issuer_only_10b@donec.test",
+            "school_phone": "08011110082",
+            "school_address": "82 St",
+            "applicant_name": "Applicant B",
+            "applicant_email": email_b,
+            "applicant_phone": "08011110083",
+            "verification_token": tok_b,
+            "access_code": code_b["code"],
+        })
 
-        # Super Admin A approves app_b, but owner must derive from code issuer (Super Admin B)
+        # Super Admin A cannot approve Super Admin B's application
+        with self.assertRaises(PermissionError):
+            SchoolRegistrationService.approve_application(
+                calling_user=self.user_super_admin_a,
+                application_id=app_b.id,
+            )
+
+        # Super Admin B approves app_b -> owns school_b and marks code REDEEMED
         approval_b = SchoolRegistrationService.approve_application(
-            calling_user=self.user_super_admin_a,
+            calling_user=self.user_super_admin_b,
             application_id=app_b.id,
         )
-        school_b_id = approval_b["school"].id
-        school_b = db.session.get(School, school_b_id)
+        school_b = db.session.get(School, approval_b["school"].id)
         self.assertEqual(school_b.owner_id, self.user_super_admin_b.id)
         self.assertEqual(school_b.access_code_id, code_b["id"])
 
-        # Verify access code usage counter and status
         ac_b = db.session.get(SchoolAccessCode, code_b["id"])
-        self.assertEqual(ac_b.times_redeemed, 1)
-        self.assertEqual(ac_b.status, SchoolAccessCode.STATUS_EXHAUSTED)
+        self.assertEqual(ac_b.status, SchoolAccessCode.STATUS_REDEEMED)
 
-        # Verify redemption record was created
         redemption_b = SchoolAccessCodeRedemption.query.filter_by(application_id=app_b.id).first()
         self.assertIsNotNone(redemption_b)
         self.assertEqual(redemption_b.access_code_id, code_b["id"])
@@ -710,13 +694,13 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
     # =========================================================================
 
     @patch("app.services.auth.school_registration_service.send_email", side_effect=EmailDeliveryError("SMTP timeout"))
-    def test_11_email_delivery_failure_does_not_rollback_committed_registration(self, mock_email):
-        """Email delivery failure does not roll back committed registration entities."""
+    def test_11_email_delivery_failure_does_not_rollback_committed_approval(self, mock_email):
+        """Email delivery failure during approval does not roll back committed entities."""
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         email = "applicant_email_fail_11@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._setup_verification_token(email, code_info["code"])
 
-        reg_data = {
+        app_record = SchoolRegistrationService.submit_application({
             "school_name": "Email Fail School",
             "school_email": "email_fail_11@donec.test",
             "school_phone": "08011110090",
@@ -724,110 +708,92 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             "applicant_name": "Principal Email Fail",
             "applicant_email": email,
             "applicant_phone": "08011110091",
-            "verification_code": vc,
+            "verification_token": tok,
             "access_code": code_info["code"],
-        }
+        })
 
-        # Should NOT raise, registration succeeds
-        result = SchoolRegistrationService.register_school_with_access_code(reg_data)
+        result = SchoolRegistrationService.approve_application(
+            calling_user=self.user_super_admin_a,
+            application_id=app_record.id,
+        )
         self.assertFalse(result["email_sent"])
-        self.assertIn("SMTP timeout", result["email_error"])
+        self.assertEqual(result["email_error"], "Email delivery failed.")
 
-        # School and Principal exist in database
-        school = db.session.get(School, result["school"]["id"])
+        school = db.session.get(School, result["school"].id)
         self.assertIsNotNone(school)
         self.assertEqual(school.owner_id, self.user_super_admin_a.id)
 
-        principal = db.session.get(User, result["principal"]["id"])
+        principal = db.session.get(User, result["principal"].id)
         self.assertIsNotNone(principal)
         self.assertTrue(principal.must_change_password)
 
-        # Confirm credential_email_error is persisted on application
-        app_record = db.session.get(SchoolRegistrationApplication, result["application"]["id"])
-        self.assertFalse(app_record.credential_email_sent)
-        self.assertEqual(app_record.credential_email_error, "SMTP timeout")
+        app_after = db.session.get(SchoolRegistrationApplication, app_record.id)
+        self.assertFalse(app_after.credential_email_sent)
+        self.assertEqual(app_after.credential_email_error, "Email delivery failed at transport level.")
 
     # =========================================================================
-    # Requirement 2 & 4: Code-Linked Approval Usage Limits & Safe Rejection
+    # Requirement 2 & 4: Code-Linked Approval Lifecycle & Demoted Issuer Guard
     # =========================================================================
 
-    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_12_code_linked_approval_safety_and_limits(self, mock_email):
+    def test_12_code_linked_approval_safety_and_lifecycle(self):
         """
-        Verify code-linked pending applications cannot bypass usage limits or code lifecycle:
-        - Rejects approval if linked code is revoked.
-        - Rejects approval if linked code is exhausted.
-        - Rejects approval if linked code is expired.
+        Verify pending applications cannot bypass revoked, expired, or demoted-issuer codes at approval:
+        - Rejects approval if linked code is revoked while PENDING.
+        - Rejects approval if linked code expired while PENDING.
         - Rejects approval if linked code issuer was demoted.
         """
-        # Case A: Linked code is revoked
-        code_revoked = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        # Case A: Linked code is revoked while application is pending
+        code_rev = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        email_rev = "revoked_while_pending@donec.test"
+        tok_rev = self._setup_verification_token(email_rev, code_rev["code"])
+        app_revoked = SchoolRegistrationService.submit_application({
+            "school_name": "Revoked Code School",
+            "school_email": "revoked_code_app@donec.test",
+            "school_phone": "08012345601",
+            "school_address": "Revoked St",
+            "applicant_name": "Revoked Applicant",
+            "applicant_email": email_rev,
+            "applicant_phone": "08012345602",
+            "verification_token": tok_rev,
+            "access_code": code_rev["code"],
+        })
         SchoolAccessCodeService.revoke_access_code(
             calling_user=self.user_super_admin_a,
-            code_id=code_revoked["id"],
+            code_id=code_rev["id"],
         )
-        app_revoked = SchoolRegistrationApplication(
-            school_name="Revoked Code School",
-            school_email="revoked_code_app@donec.test",
-            school_phone="08012345601",
-            school_address="Revoked St",
-            applicant_name="Revoked Applicant",
-            applicant_email="revoked_applicant@donec.test",
-            applicant_phone="08012345602",
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-            access_code_id=code_revoked["id"],
-        )
-        db.session.add(app_revoked)
-        db.session.commit()
 
         with self.assertRaises(ValueError) as ctx:
             SchoolRegistrationService.approve_application(
-                calling_user=self.user_super_admin_b,
+                calling_user=self.user_super_admin_a,
                 application_id=app_revoked.id,
             )
         self.assertIn("revoked", str(ctx.exception).lower())
 
-        # Case B: Linked code is exhausted
-        code_exhausted = SchoolAccessCodeService.generate_access_code(
-            calling_user=self.user_super_admin_a,
-            max_uses=1,
-        )
-        # Redeem once via direct registration
-        email_exhaust = "exhaust_app_user@donec.test"
-        vc_exhaust = self._setup_verification_code(email_exhaust)
-        SchoolRegistrationService.register_school_with_access_code({
-            "school_name": "First School Exhausting",
-            "school_email": "first_exhaust@donec.test",
+        # Case B: Linked code expired while application is pending
+        code_exp = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        email_exp = "expired_while_pending@donec.test"
+        tok_exp = self._setup_verification_token(email_exp, code_exp["code"])
+        app_exp = SchoolRegistrationService.submit_application({
+            "school_name": "Expired Code Approval School",
+            "school_email": "exp_code_approval@donec.test",
             "school_phone": "08012345603",
-            "school_address": "Exhaust St",
-            "applicant_name": "Exhaust Applicant 1",
-            "applicant_email": email_exhaust,
+            "school_address": "Expired St",
+            "applicant_name": "Expired Applicant",
+            "applicant_email": email_exp,
             "applicant_phone": "08012345604",
-            "verification_code": vc_exhaust,
-            "access_code": code_exhausted["code"],
+            "verification_token": tok_exp,
+            "access_code": code_exp["code"],
         })
-
-        # Now stage a pending application pointing to the now-exhausted code
-        app_exhausted = SchoolRegistrationApplication(
-            school_name="Second School Attempting Exhausted",
-            school_email="second_exhaust@donec.test",
-            school_phone="08012345605",
-            school_address="Exhaust St 2",
-            applicant_name="Exhaust Applicant 2",
-            applicant_email="exhaust_applicant_2@donec.test",
-            applicant_phone="08012345606",
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-            access_code_id=code_exhausted["id"],
-        )
-        db.session.add(app_exhausted)
+        ac_exp = db.session.get(SchoolAccessCode, code_exp["id"])
+        ac_exp.expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
         db.session.commit()
 
         with self.assertRaises(ValueError) as ctx:
             SchoolRegistrationService.approve_application(
-                calling_user=self.user_super_admin_b,
-                application_id=app_exhausted.id,
+                calling_user=self.user_super_admin_a,
+                application_id=app_exp.id,
             )
-        self.assertIn("exhausted", str(ctx.exception).lower())
+        self.assertIn("expired", str(ctx.exception).lower())
 
         # Case C: Linked code issuer was demoted
         user_c = User(
@@ -844,31 +810,28 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         db.session.commit()
 
         code_c = SchoolAccessCodeService.generate_access_code(calling_user=user_c)
+        email_c = "demoted_app_user@donec.test"
+        tok_c = self._setup_verification_token(email_c, code_c["code"])
+        app_demoted = SchoolRegistrationService.submit_application({
+            "school_name": "Demoted Issuer School",
+            "school_email": "demoted_issuer_app@donec.test",
+            "school_phone": "08012345607",
+            "school_address": "Demoted St",
+            "applicant_name": "Demoted Applicant",
+            "applicant_email": email_c,
+            "applicant_phone": "08012345608",
+            "verification_token": tok_c,
+            "access_code": code_c["code"],
+        })
 
-        # Demote user C
         db.session.delete(ur_c)
         db.session.commit()
 
-        app_demoted = SchoolRegistrationApplication(
-            school_name="Demoted Issuer School",
-            school_email="demoted_issuer_app@donec.test",
-            school_phone="08012345607",
-            school_address="Demoted St",
-            applicant_name="Demoted Applicant",
-            applicant_email="demoted_app_user@donec.test",
-            applicant_phone="08012345608",
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-            access_code_id=code_c["id"],
-        )
-        db.session.add(app_demoted)
-        db.session.commit()
-
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(PermissionError):
             SchoolRegistrationService.approve_application(
-                calling_user=self.user_super_admin_a,
+                calling_user=user_c,
                 application_id=app_demoted.id,
             )
-        self.assertIn("administrator privileges", str(ctx.exception).lower())
 
     # =========================================================================
     # Requirement 4: Failure After Database Locks Releases Locks & Cleans Session
@@ -881,16 +844,13 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         2. Release row-level locks immediately.
         3. Leave db.session in a usable, clean state for subsequent queries.
         """
-        # Step 1: Create an access code and a valid verification code
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         email = "lock_release_test@donec.test"
-        vc = self._setup_verification_code(email)
+        tok_fail = self._setup_verification_token(email, code_info["code"])
 
-        # Trigger failure after lock acquisition in register_school_with_access_code:
-        # Patch db.session.flush to simulate a database failure during provisioning
         with patch.object(db.session, "flush", side_effect=IntegrityError("Simulated flush fail", None, None)):
             with self.assertRaises(IntegrityError):
-                SchoolRegistrationService.register_school_with_access_code({
+                SchoolRegistrationService.submit_application({
                     "school_name": "Lock Release School",
                     "school_email": "lock_release_school@donec.test",
                     "school_phone": "08012345690",
@@ -898,54 +858,52 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                     "applicant_name": "Lock Applicant",
                     "applicant_email": email,
                     "applicant_phone": "08012345691",
-                    "verification_code": vc,
+                    "verification_token": tok_fail,
                     "access_code": code_info["code"],
                 })
 
         # Session must be usable immediately without calling rollback manually
         ac = db.session.get(SchoolAccessCode, code_info["id"])
         self.assertIsNotNone(ac)
-        self.assertEqual(ac.times_redeemed, 0)
         self.assertEqual(ac.status, SchoolAccessCode.STATUS_ACTIVE)
-
-        # No partial school or application exists
         self.assertIsNone(School.query.filter_by(email="lock_release_school@donec.test").first())
-        self.assertEqual(SchoolAccessCodeRedemption.query.filter_by(access_code_id=code_info["id"]).count(), 0)
+        self.assertEqual(SchoolAccessCodeReservation.query.filter_by(access_code_id=code_info["id"]).count(), 0)
 
-        # Step 2: Now register legitimately using the SAME code and clean session
-        new_vc = self._setup_verification_code(email)
+        # Now submit and approve legitimately using the SAME code and clean session
+        tok_ok = self._setup_verification_token(email, code_info["code"])
+        app_ok = SchoolRegistrationService.submit_application({
+            "school_name": "Lock Release School",
+            "school_email": "lock_release_school@donec.test",
+            "school_phone": "08012345690",
+            "school_address": "Lock St",
+            "applicant_name": "Lock Applicant",
+            "applicant_email": email,
+            "applicant_phone": "08012345691",
+            "verification_token": tok_ok,
+            "access_code": code_info["code"],
+        })
         with patch("app.services.auth.school_registration_service.send_email", return_value=True):
-            success_result = SchoolRegistrationService.register_school_with_access_code({
-                "school_name": "Lock Release School",
-                "school_email": "lock_release_school@donec.test",
-                "school_phone": "08012345690",
-                "school_address": "Lock St",
-                "applicant_name": "Lock Applicant",
-                "applicant_email": email,
-                "applicant_phone": "08012345691",
-                "verification_code": new_vc,
-                "access_code": code_info["code"],
-            })
-        self.assertTrue(success_result["registration_committed"])
-        self.assertEqual(success_result["ownership"]["owner_id"], self.user_super_admin_a.id)
+            success_result = SchoolRegistrationService.approve_application(
+                calling_user=self.user_super_admin_a,
+                application_id=app_ok.id,
+            )
+        self.assertEqual(success_result["school"].owner_id, self.user_super_admin_a.id)
 
     # =========================================================================
     # Requirement 5 & 3: Public /register Response Privacy & Code Types
     # =========================================================================
 
-    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
-    def test_14_register_public_response_privacy_and_access_code_validation(self, mock_email):
+    def test_14_register_public_response_privacy_and_access_code_validation(self):
         """
         Public /register endpoint:
         - Rejects non-string access_code (e.g. integer, bool, list) with 400.
-        - On successful registration, public response NEVER exposes owner_id,
-          issuing_super_admin_id, ownership object, password, or password_hash.
+        - On successful submission, stages PENDING application without provisioning School/Principal
+          and NEVER exposes owner_id, issuing_super_admin_id, access_code_hash, or credentials.
         """
         code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
         email = "public_privacy_test@donec.test"
-        vc = self._setup_verification_code(email)
+        tok = self._setup_verification_token(email, code_info["code"])
 
-        # 1. Non-string access_code rejected with 400
         for bad_code in [12345, True, ["code"], {"code": "val"}]:
             res = self.client.post("/api/school-registrations/register", json={
                 "school_name": "Bad Type School",
@@ -955,13 +913,12 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
                 "applicant_name": "Type Applicant",
                 "applicant_email": email,
                 "applicant_phone": "08012345998",
-                "verification_code": vc,
+                "verification_token": tok,
                 "access_code": bad_code,
             })
             self.assertEqual(res.status_code, 400)
             self.assertEqual(res.get_json()["error"], "access_code is required.")
 
-        # 2. Successful public registration response privacy check
         res = self.client.post("/api/school-registrations/register", json={
             "school_name": "Public Privacy School",
             "school_email": "privacy_reg@donec.test",
@@ -970,22 +927,25 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
             "applicant_name": "Privacy Applicant",
             "applicant_email": email,
             "applicant_phone": "08012345996",
-            "verification_code": vc,
+            "verification_token": tok,
             "access_code": code_info["code"],
         })
         self.assertEqual(res.status_code, 201)
         data = res.get_json()
+        self.assertEqual(data["status"], "PENDING")
+        self.assertIsNone(School.query.filter_by(email="privacy_reg@donec.test").first())
 
-        # Public response must NOT contain ownership metadata
-        self.assertNotIn("ownership", data)
-        self.assertNotIn("owner_id", data.get("school", {}))
-        self.assertNotIn("issuing_super_admin_id", data)
-
-        # Public response must NOT expose credentials or secret tokens
-        for forbidden in ["password", "password_hash", "temporary_password", "verification_code"]:
+        for forbidden in [
+            "ownership",
+            "owner_id",
+            "issuing_super_admin_id",
+            "code_hash",
+            "password",
+            "password_hash",
+            "temporary_password",
+            "verification_code",
+        ]:
             self.assertNotIn(forbidden, data)
-            self.assertNotIn(forbidden, data.get("principal", {}))
-            self.assertNotIn(forbidden, data.get("application", {}))
 
     # =========================================================================
     # Requirement 1 & 7: Admin Endpoints Auth & Request Validation
@@ -1013,19 +973,20 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         db.session.commit()
         teacher_token = AuthService.create_access_token(user=teacher_user)
 
-        # Stage a test application
-        app_test = SchoolRegistrationApplication(
-            school_name="Admin Auth Test School",
-            school_email="auth_test_app@donec.test",
-            school_phone="08011119999",
-            school_address="Auth St",
-            applicant_name="Auth Applicant",
-            applicant_email="auth_app_user@donec.test",
-            applicant_phone="08011119998",
-            status=SchoolRegistrationApplication.STATUS_PENDING,
-        )
-        db.session.add(app_test)
-        db.session.commit()
+        # Stage a valid single-use application
+        code_auth = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        tok_auth = self._setup_verification_token("auth_app_user@donec.test", code_auth["code"])
+        app_test = SchoolRegistrationService.submit_application({
+            "school_name": "Admin Auth Test School",
+            "school_email": "auth_test_app@donec.test",
+            "school_phone": "08011119999",
+            "school_address": "Auth St",
+            "applicant_name": "Auth Applicant",
+            "applicant_email": "auth_app_user@donec.test",
+            "applicant_phone": "08011119998",
+            "verification_token": tok_auth,
+            "access_code": code_auth["code"],
+        })
 
         admin_endpoints = [
             ("GET", "/api/admin/school-registrations", None),
@@ -1068,6 +1029,446 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         )
         self.assertEqual(res_get_detail_body.status_code, 400)
         self.assertIn("Fields not allowed", res_get_detail_body.get_json()["error"])
+
+    # =========================================================================
+    # Requirement 8: Concurrent Approval & Rejection PostgreSQL Row Contention
+    # =========================================================================
+
+    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
+    def test_16_concurrent_approvals_allow_exactly_one_provisioning(self, mock_email):
+        """
+        Two concurrent PostgreSQL sessions calling approve_application() on the same
+        PENDING application must produce exactly one approval/provisioning and one
+        ConflictError without deadlocks, timeouts, or duplicate records.
+        """
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        school_email = "concurrent_approve_16@donec.test"
+        applicant_email = "concurrent_approve_user_16@donec.test"
+        tok = self._setup_verification_token(applicant_email, code_info["code"])
+
+        app_record = SchoolRegistrationService.submit_application({
+            "school_name": "Concurrent Approval Academy 16",
+            "school_email": school_email,
+            "school_phone": "08077770016",
+            "school_address": "16 Contention Way",
+            "applicant_name": "Principal Concurrent 16",
+            "applicant_email": applicant_email,
+            "applicant_phone": "08077770116",
+            "verification_token": tok,
+            "access_code": code_info["code"],
+        })
+        app_id = app_record.id
+        issuer_id = self.user_super_admin_a.id
+        code_id = code_info["id"]
+
+        barrier = threading.Barrier(2)
+
+        def worker():
+            try:
+                with self.app.app_context():
+                    barrier.wait(timeout=10)
+                    res = SchoolRegistrationService.approve_application(
+                        calling_user=issuer_id,
+                        application_id=app_id,
+                    )
+                    return ("SUCCESS", res["school"].id, res["principal"].id)
+            except ConflictError as exc:
+                return ("CONFLICT", str(exc))
+            except Exception as exc:
+                return ("ERROR", type(exc).__name__, str(exc), traceback.format_exc())
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker), executor.submit(worker)]
+            results = [f.result(timeout=15) for f in futures]
+
+        statuses = [r[0] for r in results]
+        errors = [r for r in results if r[0] == "ERROR"]
+        self.assertEqual(errors, [], f"Unexpected concurrency error(s): {errors}")
+        self.assertEqual(statuses.count("SUCCESS"), 1, f"Expected 1 success, got: {results}")
+        self.assertEqual(statuses.count("CONFLICT"), 1, f"Expected 1 conflict, got: {results}")
+
+        # Verify authoritative database state from a fresh snapshot on the main session
+        db.session.expire_all()
+        app_after = db.session.get(SchoolRegistrationApplication, app_id)
+        self.assertIsNotNone(app_after)
+        self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_APPROVED)
+        self.assertEqual(app_after.reviewed_by_user_id, issuer_id)
+        self.assertIsNotNone(app_after.reviewed_at)
+        self.assertIsNotNone(app_after.created_school_id)
+        self.assertIsNotNone(app_after.created_principal_id)
+
+        schools = School.query.filter_by(access_code_id=code_id).all()
+        self.assertEqual(len(schools), 1)
+        school = schools[0]
+        self.assertEqual(school.id, app_after.created_school_id)
+        self.assertEqual(school.owner_id, issuer_id)
+        self.assertEqual(school.email, school_email)
+
+        principals = User.query.filter_by(school_id=school.id).all()
+        self.assertEqual(len(principals), 1)
+        principal = principals[0]
+        self.assertEqual(principal.id, app_after.created_principal_id)
+        self.assertEqual(principal.email, applicant_email)
+
+        user_roles = UserRole.query.filter_by(school_id=school.id).all()
+        self.assertEqual(len(user_roles), 1)
+        self.assertEqual(user_roles[0].user_id, principal.id)
+        self.assertEqual(user_roles[0].role_id, self.role_principal.id)
+
+        redemptions = SchoolAccessCodeRedemption.query.filter_by(access_code_id=code_id).all()
+        self.assertEqual(len(redemptions), 1)
+        self.assertEqual(redemptions[0].school_id, school.id)
+        self.assertEqual(redemptions[0].application_id, app_id)
+
+        reservations = SchoolAccessCodeReservation.query.filter_by(application_id=app_id).all()
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0].status, SchoolAccessCodeReservation.STATUS_CONVERTED)
+        self.assertIsNotNone(reservations[0].converted_at)
+        self.assertIsNone(reservations[0].released_at)
+
+        code_after = db.session.get(SchoolAccessCode, code_id)
+        self.assertEqual(code_after.status, SchoolAccessCode.STATUS_REDEEMED)
+        self.assertIsNotNone(code_after.redeemed_at)
+
+    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
+    def test_17_concurrent_approval_and_rejection_yields_single_consistent_outcome(self, mock_email):
+        """
+        Simultaneous approve_application() and reject_application() calls on the same
+        PENDING application must result in exactly one terminal state transition and
+        one ConflictError, with strictly consistent database state for whichever won.
+        """
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_b)
+        school_email = "concurrent_app_rej_17@donec.test"
+        applicant_email = "concurrent_app_rej_user_17@donec.test"
+        tok = self._setup_verification_token(applicant_email, code_info["code"])
+
+        app_record = SchoolRegistrationService.submit_application({
+            "school_name": "Concurrent Race Academy 17",
+            "school_email": school_email,
+            "school_phone": "08077770017",
+            "school_address": "17 Contention Way",
+            "applicant_name": "Applicant Race 17",
+            "applicant_email": applicant_email,
+            "applicant_phone": "08077770117",
+            "verification_token": tok,
+            "access_code": code_info["code"],
+        })
+        app_id = app_record.id
+        issuer_id = self.user_super_admin_b.id
+        code_id = code_info["id"]
+        rejection_reason = "Concurrent rejection beat approval cleanly"
+
+        barrier = threading.Barrier(2)
+
+        def approve_worker():
+            try:
+                with self.app.app_context():
+                    barrier.wait(timeout=10)
+                    res = SchoolRegistrationService.approve_application(
+                        calling_user=issuer_id,
+                        application_id=app_id,
+                    )
+                    return ("APPROVE_SUCCESS", res["school"].id, res["principal"].id)
+            except ConflictError as exc:
+                return ("APPROVE_CONFLICT", str(exc))
+            except Exception as exc:
+                return ("ERROR", "approve", type(exc).__name__, str(exc), traceback.format_exc())
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        def reject_worker():
+            try:
+                with self.app.app_context():
+                    barrier.wait(timeout=10)
+                    app_rej = SchoolRegistrationService.reject_application(
+                        calling_user=issuer_id,
+                        application_id=app_id,
+                        rejection_reason=rejection_reason,
+                    )
+                    return ("REJECT_SUCCESS", app_rej.id)
+            except ConflictError as exc:
+                return ("REJECT_CONFLICT", str(exc))
+            except Exception as exc:
+                return ("ERROR", "reject", type(exc).__name__, str(exc), traceback.format_exc())
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_approve = executor.submit(approve_worker)
+            f_reject = executor.submit(reject_worker)
+            approve_res = f_approve.result(timeout=15)
+            reject_res = f_reject.result(timeout=15)
+
+        self.assertNotEqual(approve_res[0], "ERROR", f"Approve thread failed unexpectedly: {approve_res}")
+        self.assertNotEqual(reject_res[0], "ERROR", f"Reject thread failed unexpectedly: {reject_res}")
+
+        valid_outcomes = {
+            ("APPROVE_SUCCESS", "REJECT_CONFLICT"),
+            ("APPROVE_CONFLICT", "REJECT_SUCCESS"),
+        }
+        self.assertIn(
+            (approve_res[0], reject_res[0]),
+            valid_outcomes,
+            f"Unexpected outcome pair: approve={approve_res}, reject={reject_res}",
+        )
+
+        # Verify authoritative database state from a fresh snapshot on the main session
+        db.session.expire_all()
+        app_after = db.session.get(SchoolRegistrationApplication, app_id)
+        code_after = db.session.get(SchoolAccessCode, code_id)
+        reservations = SchoolAccessCodeReservation.query.filter_by(application_id=app_id).all()
+        redemptions = SchoolAccessCodeRedemption.query.filter_by(access_code_id=code_id).all()
+        schools = School.query.filter_by(access_code_id=code_id).all()
+        users = User.query.filter_by(email=applicant_email).all()
+
+        self.assertEqual(len(reservations), 1)
+
+        if approve_res[0] == "APPROVE_SUCCESS":
+            self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_APPROVED)
+            self.assertIsNone(app_after.rejection_reason)
+            self.assertEqual(len(schools), 1)
+            self.assertEqual(len(users), 1)
+            self.assertEqual(app_after.created_school_id, schools[0].id)
+            self.assertEqual(app_after.created_principal_id, users[0].id)
+            self.assertEqual(
+                UserRole.query.filter_by(school_id=schools[0].id, user_id=users[0].id).count(),
+                1,
+            )
+            self.assertEqual(len(redemptions), 1)
+            self.assertEqual(reservations[0].status, SchoolAccessCodeReservation.STATUS_CONVERTED)
+            self.assertEqual(code_after.status, SchoolAccessCode.STATUS_REDEEMED)
+        else:
+            self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_REJECTED)
+            self.assertEqual(app_after.rejection_reason, rejection_reason)
+            self.assertIsNone(app_after.created_school_id)
+            self.assertIsNone(app_after.created_principal_id)
+            self.assertEqual(len(schools), 0)
+            self.assertEqual(len(users), 0)
+            self.assertEqual(len(redemptions), 0)
+            self.assertEqual(reservations[0].status, SchoolAccessCodeReservation.STATUS_RELEASED)
+            self.assertIsNotNone(reservations[0].released_at)
+            self.assertIsNone(reservations[0].converted_at)
+            self.assertEqual(code_after.status, SchoolAccessCode.STATUS_ACTIVE)
+            self.assertIsNone(code_after.reserved_at)
+
+    def test_18_concurrent_rejections_allow_exactly_one_release(self):
+        """
+        Two concurrent PostgreSQL sessions calling reject_application() on the same
+        PENDING application must yield exactly one rejection + reservation release and
+        one ConflictError, with zero provisioned entities and an eligible ACTIVE code.
+        """
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+        school_email = "concurrent_reject_18@donec.test"
+        applicant_email = "concurrent_reject_user_18@donec.test"
+        tok = self._setup_verification_token(applicant_email, code_info["code"])
+
+        app_record = SchoolRegistrationService.submit_application({
+            "school_name": "Concurrent Reject Academy 18",
+            "school_email": school_email,
+            "school_phone": "08077770018",
+            "school_address": "18 Contention Way",
+            "applicant_name": "Applicant Reject 18",
+            "applicant_email": applicant_email,
+            "applicant_phone": "08077770118",
+            "verification_token": tok,
+            "access_code": code_info["code"],
+        })
+        app_id = app_record.id
+        issuer_id = self.user_super_admin_a.id
+        code_id = code_info["id"]
+
+        barrier = threading.Barrier(2)
+
+        def reject_worker(reason: str):
+            try:
+                with self.app.app_context():
+                    barrier.wait(timeout=10)
+                    rejected = SchoolRegistrationService.reject_application(
+                        calling_user=issuer_id,
+                        application_id=app_id,
+                        rejection_reason=reason,
+                    )
+                    return ("SUCCESS", rejected.rejection_reason)
+            except ConflictError as exc:
+                return ("CONFLICT", str(exc))
+            except Exception as exc:
+                return ("ERROR", type(exc).__name__, str(exc), traceback.format_exc())
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        reasons = ["First concurrent rejection", "Second concurrent rejection"]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(reject_worker, r) for r in reasons]
+            results = [f.result(timeout=15) for f in futures]
+
+        statuses = [r[0] for r in results]
+        errors = [r for r in results if r[0] == "ERROR"]
+        self.assertEqual(errors, [], f"Unexpected concurrency error(s): {errors}")
+        self.assertEqual(statuses.count("SUCCESS"), 1, f"Expected 1 success, got: {results}")
+        self.assertEqual(statuses.count("CONFLICT"), 1, f"Expected 1 conflict, got: {results}")
+        winning_reason = [r[1] for r in results if r[0] == "SUCCESS"][0]
+
+        # Verify authoritative database state from a fresh snapshot on the main session
+        db.session.expire_all()
+        app_after = db.session.get(SchoolRegistrationApplication, app_id)
+        self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_REJECTED)
+        self.assertEqual(app_after.rejection_reason, winning_reason)
+        self.assertEqual(app_after.reviewed_by_user_id, issuer_id)
+        self.assertIsNotNone(app_after.reviewed_at)
+        self.assertIsNone(app_after.created_school_id)
+        self.assertIsNone(app_after.created_principal_id)
+
+        self.assertEqual(School.query.filter_by(access_code_id=code_id).count(), 0)
+        self.assertEqual(School.query.filter_by(email=school_email).count(), 0)
+        self.assertEqual(User.query.filter_by(email=applicant_email).count(), 0)
+        self.assertEqual(SchoolAccessCodeRedemption.query.filter_by(access_code_id=code_id).count(), 0)
+
+        reservations = SchoolAccessCodeReservation.query.filter_by(application_id=app_id).all()
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0].status, SchoolAccessCodeReservation.STATUS_RELEASED)
+        self.assertIsNotNone(reservations[0].released_at)
+        self.assertIsNone(reservations[0].converted_at)
+
+        code_after = db.session.get(SchoolAccessCode, code_id)
+        self.assertEqual(code_after.status, SchoolAccessCode.STATUS_ACTIVE)
+        self.assertIsNone(code_after.reserved_at)
+
+    def test_19_reject_application_access_code_lifecycle_integrity(self):
+        """
+        reject_application() permits rejection only when linked_code is RESERVED or REVOKED
+        (with an ACTIVE reservation), preserves historical reservation timestamps, and raises
+        ConflictError + rolls back without mutation when linked_code is ACTIVE, REDEEMED, or EXPIRED.
+        """
+        def _submit_pending(suffix: str):
+            code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.user_super_admin_a)
+            applicant_email = f"rej_life_{suffix}@donec.test"
+            tok = self._setup_verification_token(applicant_email, code_info["code"])
+            app_rec = SchoolRegistrationService.submit_application({
+                "school_name": f"Rejection Lifecycle {suffix}",
+                "school_email": f"rej_life_sch_{suffix}@donec.test",
+                "school_phone": "08088880001",
+                "school_address": f"{suffix} Lifecycle Ave",
+                "applicant_name": f"Applicant {suffix}",
+                "applicant_email": applicant_email,
+                "applicant_phone": "08088880002",
+                "verification_token": tok,
+                "access_code": code_info["code"],
+            })
+            res_rec = SchoolAccessCodeReservation.query.filter_by(application_id=app_rec.id).first()
+            return code_info["id"], app_rec.id, res_rec.id
+
+        # 1. RESERVED + valid ACTIVE reservation -> ACTIVE + RELEASED + REJECTED
+        c1_id, app1_id, res1_id = _submit_pending("19a")
+        orig_res1_ts = db.session.get(SchoolAccessCodeReservation, res1_id).reserved_at
+        SchoolRegistrationService.reject_application(
+            self.user_super_admin_a.id, app1_id, "Valid RESERVED rejection"
+        )
+        db.session.expire_all()
+        app1 = db.session.get(SchoolRegistrationApplication, app1_id)
+        code1 = db.session.get(SchoolAccessCode, c1_id)
+        res1 = db.session.get(SchoolAccessCodeReservation, res1_id)
+        self.assertEqual(app1.status, SchoolRegistrationApplication.STATUS_REJECTED)
+        self.assertEqual(app1.rejection_reason, "Valid RESERVED rejection")
+        self.assertEqual(app1.reviewed_by_user_id, self.user_super_admin_a.id)
+        self.assertIsNotNone(app1.reviewed_at)
+        self.assertEqual(code1.status, SchoolAccessCode.STATUS_ACTIVE)
+        self.assertIsNone(code1.reserved_at)
+        self.assertEqual(res1.status, SchoolAccessCodeReservation.STATUS_RELEASED)
+        self.assertEqual(res1.reserved_at, orig_res1_ts)
+        self.assertIsNotNone(res1.released_at)
+
+        # 2. RESERVED + expired code -> stays RESERVED until review, becomes EXPIRED on rejection
+        c2_id, app2_id, res2_id = _submit_pending("19b")
+        code2 = db.session.get(SchoolAccessCode, c2_id)
+        orig_res2_ts = db.session.get(SchoolAccessCodeReservation, res2_id).reserved_at
+        code2.expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        db.session.commit()
+        SchoolRegistrationService.reject_application(
+            self.user_super_admin_a.id, app2_id, "Expired RESERVED rejection"
+        )
+        db.session.expire_all()
+        app2 = db.session.get(SchoolRegistrationApplication, app2_id)
+        code2 = db.session.get(SchoolAccessCode, c2_id)
+        res2 = db.session.get(SchoolAccessCodeReservation, res2_id)
+        self.assertEqual(app2.status, SchoolRegistrationApplication.STATUS_REJECTED)
+        self.assertEqual(code2.status, SchoolAccessCode.STATUS_EXPIRED)
+        self.assertIsNone(code2.reserved_at)
+        self.assertEqual(res2.status, SchoolAccessCodeReservation.STATUS_RELEASED)
+        self.assertEqual(res2.reserved_at, orig_res2_ts)
+        self.assertIsNotNone(res2.released_at)
+
+        # 3. REVOKED + valid ACTIVE reservation -> remains REVOKED with metadata preserved & reserved_at cleared
+        c3_id, app3_id, res3_id = _submit_pending("19c")
+        orig_res3_ts = db.session.get(SchoolAccessCodeReservation, res3_id).reserved_at
+        SchoolAccessCodeService.revoke_access_code(
+            self.user_super_admin_a.id, c3_id, "Revoked pending app"
+        )
+        code3_before = db.session.get(SchoolAccessCode, c3_id)
+        revoked_ts = code3_before.revoked_at
+        revoked_by = code3_before.revoked_by_id
+        revocation_reason = code3_before.revocation_reason
+        SchoolRegistrationService.reject_application(
+            self.user_super_admin_a.id, app3_id, "REVOKED rejection"
+        )
+        db.session.expire_all()
+        app3 = db.session.get(SchoolRegistrationApplication, app3_id)
+        code3 = db.session.get(SchoolAccessCode, c3_id)
+        res3 = db.session.get(SchoolAccessCodeReservation, res3_id)
+        self.assertEqual(app3.status, SchoolRegistrationApplication.STATUS_REJECTED)
+        self.assertEqual(code3.status, SchoolAccessCode.STATUS_REVOKED)
+        self.assertEqual(code3.revoked_at, revoked_ts)
+        self.assertEqual(code3.revoked_by_id, revoked_by)
+        self.assertEqual(code3.revocation_reason, revocation_reason)
+        self.assertIsNone(code3.reserved_at)
+        self.assertEqual(res3.status, SchoolAccessCodeReservation.STATUS_RELEASED)
+        self.assertEqual(res3.reserved_at, orig_res3_ts)
+        self.assertIsNotNone(res3.released_at)
+
+        # 4, 5, 6, 7, 8: Disallowed or inconsistent linked_code states + ACTIVE reservation -> ConflictError + rollback
+        now_ts = datetime.now(timezone.utc)
+        invalid_scenarios = [
+            ("ACTIVE", SchoolAccessCode.STATUS_ACTIVE, None),
+            ("REDEEMED", SchoolAccessCode.STATUS_REDEEMED, None),
+            ("EXPIRED", SchoolAccessCode.STATUS_EXPIRED, None),
+            ("RESERVED_WITH_REVOKED_AT", SchoolAccessCode.STATUS_RESERVED, now_ts),
+            ("REVOKED_WITHOUT_REVOKED_AT", SchoolAccessCode.STATUS_REVOKED, None),
+        ]
+        for idx, (label, target_status, target_revoked_at) in enumerate(invalid_scenarios, start=1):
+            c_bad_id, app_bad_id, res_bad_id = _submit_pending(f"19bad_{idx}")
+            code_bad = db.session.get(SchoolAccessCode, c_bad_id)
+            orig_code_reserved_at = code_bad.reserved_at
+            orig_res_reserved_at = db.session.get(SchoolAccessCodeReservation, res_bad_id).reserved_at
+            code_bad.status = target_status
+            code_bad.revoked_at = target_revoked_at
+            db.session.commit()
+
+            with self.assertRaises(ConflictError):
+                SchoolRegistrationService.reject_application(
+                    self.user_super_admin_a.id,
+                    app_bad_id,
+                    f"Attempt reject in {label}",
+                )
+
+            db.session.expire_all()
+            app_after = db.session.get(SchoolRegistrationApplication, app_bad_id)
+            code_after = db.session.get(SchoolAccessCode, c_bad_id)
+            res_after = db.session.get(SchoolAccessCodeReservation, res_bad_id)
+            self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_PENDING)
+            self.assertIsNone(app_after.rejection_reason)
+            self.assertIsNone(app_after.reviewed_by_user_id)
+            self.assertIsNone(app_after.reviewed_at)
+            self.assertEqual(code_after.status, target_status)
+            self.assertEqual(code_after.revoked_at, target_revoked_at)
+            self.assertEqual(code_after.reserved_at, orig_code_reserved_at)
+            self.assertEqual(res_after.status, SchoolAccessCodeReservation.STATUS_ACTIVE)
+            self.assertEqual(res_after.reserved_at, orig_res_reserved_at)
+            self.assertIsNone(res_after.released_at)
 
 
 if __name__ == "__main__":

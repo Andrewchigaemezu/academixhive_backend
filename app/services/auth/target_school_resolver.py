@@ -15,16 +15,21 @@ class TargetSchoolResolver:
 
     @classmethod
     def resolve_calling_user(cls, calling_user: Union[User, int]) -> User:
-        if not calling_user:
+        if calling_user is None:
             raise ValueError("Calling user is required.")
 
-        user = (
-            calling_user
-            if isinstance(calling_user, User)
-            else db.session.get(User, calling_user)
-        )
-        if not user:
-            raise ValueError("Calling user not found.")
+        if isinstance(calling_user, User):
+            user = calling_user
+        else:
+            if (
+                isinstance(calling_user, bool)
+                or not isinstance(calling_user, int)
+                or calling_user <= 0
+            ):
+                raise ValueError("Valid calling user is required.")
+            user = db.session.get(User, calling_user)
+            if not user:
+                raise ValueError("Calling user not found.")
 
         if not user.is_active:
             raise ValueError("User account is inactive.")
@@ -83,7 +88,11 @@ class TargetSchoolResolver:
             raise PermissionError("User is not associated with any school.")
 
         if explicit_school_id is not None:
-            if isinstance(explicit_school_id, bool) or not isinstance(explicit_school_id, int):
+            if (
+                isinstance(explicit_school_id, bool)
+                or not isinstance(explicit_school_id, int)
+                or explicit_school_id <= 0
+            ):
                 raise ValueError("Invalid school ID supplied.")
             if explicit_school_id != user.school_id:
                 raise PermissionError("Cannot access or operate on another school.")
@@ -119,9 +128,10 @@ class TargetSchoolResolver:
         user = cls.resolve_calling_user(calling_user)
 
         if (
-            not resource_school_id
+            resource_school_id is None
             or isinstance(resource_school_id, bool)
             or not isinstance(resource_school_id, int)
+            or resource_school_id <= 0
         ):
             raise ValueError("Valid resource school ID is required.")
 

@@ -14,6 +14,7 @@ from app.models.school import School
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.auth.target_school_resolver import TargetSchoolResolver
+from tests.test_schema_isolation_helper import create_test_school
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class TestTargetSchoolResolver(unittest.TestCase):
         db.session.add_all([cls.role_super_admin, cls.role_principal])
         db.session.flush()
 
-        # Super Admins A and B
+        # Super Admins A, B, and Third Super Admin C (for third-party school)
         cls.user_super_admin_a = User(
             full_name="Super Admin Alpha",
             email="sa_alpha_tsr@test.com",
@@ -97,6 +98,14 @@ class TestTargetSchoolResolver(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        cls.user_super_admin_c = User(
+            full_name="Super Admin Gamma",
+            email="sa_gamma_tsr@test.com",
+            phone="08091110004",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
         cls.user_super_admin_inactive = User(
             full_name="Super Admin Inactive",
             email="sa_inactive_tsr@test.com",
@@ -105,64 +114,62 @@ class TestTargetSchoolResolver(unittest.TestCase):
             password_hash=hashed_password,
             is_active=False,
         )
-        db.session.add_all([cls.user_super_admin_a, cls.user_super_admin_b, cls.user_super_admin_inactive])
+        db.session.add_all([
+            cls.user_super_admin_a,
+            cls.user_super_admin_b,
+            cls.user_super_admin_c,
+            cls.user_super_admin_inactive,
+        ])
         db.session.flush()
 
         db.session.add_all([
             UserRole(user_id=cls.user_super_admin_a.id, role_id=cls.role_super_admin.id, school_id=None),
             UserRole(user_id=cls.user_super_admin_b.id, role_id=cls.role_super_admin.id, school_id=None),
+            UserRole(user_id=cls.user_super_admin_c.id, role_id=cls.role_super_admin.id, school_id=None),
             UserRole(user_id=cls.user_super_admin_inactive.id, role_id=cls.role_super_admin.id, school_id=None),
         ])
 
-        # Schools: Alpha (owned by A), Alpha Inactive (owned by A), Beta (owned by B), Unowned (owner_id=None)
-        cls.school_alpha = School(
+        # Schools with valid owner-bound single-use access codes
+        cls.school_alpha = create_test_school(
+            owner_id=cls.user_super_admin_a.id,
             name="TSR Alpha School",
             email="alpha_tsr@test.com",
             phone="08092220001",
             address="1 Alpha Ave",
-            owner_id=cls.user_super_admin_a.id,
             is_active=True,
         )
-        cls.school_alpha_inactive = School(
+        cls.school_alpha_inactive = create_test_school(
+            owner_id=cls.user_super_admin_a.id,
             name="TSR Alpha Inactive School",
             email="alpha_inactive_tsr@test.com",
             phone="08092220002",
             address="2 Alpha Ave",
-            owner_id=cls.user_super_admin_a.id,
             is_active=False,
         )
-        cls.school_beta = School(
+        cls.school_beta = create_test_school(
+            owner_id=cls.user_super_admin_b.id,
             name="TSR Beta School",
             email="beta_tsr@test.com",
             phone="08092220003",
             address="3 Beta Ave",
-            owner_id=cls.user_super_admin_b.id,
             is_active=True,
         )
-        cls.school_beta_inactive = School(
+        cls.school_beta_inactive = create_test_school(
+            owner_id=cls.user_super_admin_b.id,
             name="TSR Beta Inactive School",
             email="beta_inactive_tsr@test.com",
             phone="08092220004",
             address="4 Beta Ave",
-            owner_id=cls.user_super_admin_b.id,
             is_active=False,
         )
-        cls.school_unowned = School(
-            name="TSR Unowned School",
-            email="unowned_tsr@test.com",
+        cls.school_third_party = create_test_school(
+            owner_id=cls.user_super_admin_c.id,
+            name="TSR Third-Party School",
+            email="third_party_tsr@test.com",
             phone="08092220005",
-            address="5 Unowned Ave",
-            owner_id=None,
+            address="5 Gamma Ave",
             is_active=True,
         )
-        db.session.add_all([
-            cls.school_alpha,
-            cls.school_alpha_inactive,
-            cls.school_beta,
-            cls.school_beta_inactive,
-            cls.school_unowned,
-        ])
-        db.session.flush()
 
         # Principals
         cls.user_principal_alpha = User(
@@ -279,20 +286,39 @@ class TestTargetSchoolResolver(unittest.TestCase):
         self.assertIn("do not own this school", str(ctx.exception))
 
     def test_04_super_admin_resolve_target_school_unowned_rejected(self):
-        """Super Admin resolving an unowned school (owner_id=None) raises PermissionError."""
-        with self.assertRaises(PermissionError) as ctx:
-            TargetSchoolResolver.resolve_target_school(
-                calling_user=self.user_super_admin_a,
-                explicit_school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        """Super Admin resolving an unowned (defensive owner_id=None) or third-party school raises PermissionError."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
 
-        with self.assertRaises(PermissionError) as ctx:
-            TargetSchoolResolver.resolve_target_school(
-                calling_user=self.user_super_admin_b,
-                explicit_school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        unowned_stub = SimpleNamespace(
+            id=999001,
+            name="TSR Defensive Unowned School",
+            owner_id=None,
+            is_active=True,
+        )
+        orig_get = db.session.get
+
+        def _fake_get(model, ident, *args, **kwargs):
+            if model is School and ident == unowned_stub.id:
+                return unowned_stub
+            return orig_get(model, ident, *args, **kwargs)
+
+        with patch.object(db.session, "get", side_effect=_fake_get):
+            for sa in (self.user_super_admin_a, self.user_super_admin_b):
+                with self.assertRaises(PermissionError) as ctx:
+                    TargetSchoolResolver.resolve_target_school(
+                        calling_user=sa,
+                        explicit_school_id=unowned_stub.id,
+                    )
+                self.assertIn("do not own this school", str(ctx.exception))
+
+        for sa in (self.user_super_admin_a, self.user_super_admin_b):
+            with self.assertRaises(PermissionError) as ctx:
+                TargetSchoolResolver.resolve_target_school(
+                    calling_user=sa,
+                    explicit_school_id=self.school_third_party.id,
+                )
+            self.assertIn("do not own this school", str(ctx.exception))
 
     def test_05_super_admin_resolve_target_school_inactive_owned_accepted(self):
         """Super Admin resolving an inactive school that they own succeeds without active-school restriction."""
@@ -351,20 +377,39 @@ class TestTargetSchoolResolver(unittest.TestCase):
         self.assertIn("do not own this school", str(ctx.exception))
 
     def test_09_super_admin_resolve_resource_school_unowned_rejected(self):
-        """Super Admin resolving an unowned resource school (owner_id=None) raises PermissionError."""
-        with self.assertRaises(PermissionError) as ctx:
-            TargetSchoolResolver.resolve_resource_school(
-                calling_user=self.user_super_admin_a,
-                resource_school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        """Super Admin resolving an unowned (defensive owner_id=None) or third-party resource school raises PermissionError."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
 
-        with self.assertRaises(PermissionError) as ctx:
-            TargetSchoolResolver.resolve_resource_school(
-                calling_user=self.user_super_admin_b,
-                resource_school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        unowned_stub = SimpleNamespace(
+            id=999002,
+            name="TSR Defensive Unowned School",
+            owner_id=None,
+            is_active=True,
+        )
+        orig_get = db.session.get
+
+        def _fake_get(model, ident, *args, **kwargs):
+            if model is School and ident == unowned_stub.id:
+                return unowned_stub
+            return orig_get(model, ident, *args, **kwargs)
+
+        with patch.object(db.session, "get", side_effect=_fake_get):
+            for sa in (self.user_super_admin_a, self.user_super_admin_b):
+                with self.assertRaises(PermissionError) as ctx:
+                    TargetSchoolResolver.resolve_resource_school(
+                        calling_user=sa,
+                        resource_school_id=unowned_stub.id,
+                    )
+                self.assertIn("do not own this school", str(ctx.exception))
+
+        for sa in (self.user_super_admin_a, self.user_super_admin_b):
+            with self.assertRaises(PermissionError) as ctx:
+                TargetSchoolResolver.resolve_resource_school(
+                    calling_user=sa,
+                    resource_school_id=self.school_third_party.id,
+                )
+            self.assertIn("do not own this school", str(ctx.exception))
 
     def test_10_super_admin_resolve_resource_school_inactive_owned_accepted(self):
         """Super Admin resolving an inactive resource school that they own succeeds without active-school restriction."""
@@ -377,7 +422,7 @@ class TestTargetSchoolResolver(unittest.TestCase):
 
     def test_11_super_admin_resolve_resource_school_invalid_id_validation(self):
         """Super Admin supplying an invalid or nonexistent resource school ID raises ValueError."""
-        for invalid_id in [None, 0, True, False, "123", 1.5]:
+        for invalid_id in [None, 0, -1, -999, True, False, "123", 1.5]:
             with self.assertRaises(ValueError) as ctx:
                 TargetSchoolResolver.resolve_resource_school(
                     calling_user=self.user_super_admin_a,
@@ -385,13 +430,13 @@ class TestTargetSchoolResolver(unittest.TestCase):
                 )
             self.assertIn("Valid resource school ID is required", str(ctx.exception))
 
-        for nonexistent_id in [-1, -999, 9999999]:
-            with self.assertRaises(ValueError) as ctx:
-                TargetSchoolResolver.resolve_resource_school(
-                    calling_user=self.user_super_admin_a,
-                    resource_school_id=nonexistent_id,
-                )
-            self.assertIn(f"School with ID {nonexistent_id} not found", str(ctx.exception))
+        nonexistent_id = 9999999
+        with self.assertRaises(ValueError) as ctx:
+            TargetSchoolResolver.resolve_resource_school(
+                calling_user=self.user_super_admin_a,
+                resource_school_id=nonexistent_id,
+            )
+        self.assertIn(f"School with ID {nonexistent_id} not found", str(ctx.exception))
 
     # =========================================================================
     # School-Bound User Tenant Isolation & Protection Tests
@@ -480,15 +525,15 @@ class TestTargetSchoolResolver(unittest.TestCase):
     # =========================================================================
 
     def test_18_isolation_and_ownership_invariance(self):
-        """Failed ownership checks never mutate School data or assign ownership to unowned schools."""
+        """Failed ownership checks never mutate School data or reassign ownership."""
         db.session.expire_all()
         initial_owner_alpha = self.school_alpha.owner_id
         initial_owner_beta = self.school_beta.owner_id
-        initial_owner_unowned = self.school_unowned.owner_id
+        initial_owner_third_party = self.school_third_party.owner_id
 
-        self.assertIsNotNone(initial_owner_alpha)
-        self.assertIsNotNone(initial_owner_beta)
-        self.assertIsNone(initial_owner_unowned)
+        self.assertEqual(initial_owner_alpha, self.user_super_admin_a.id)
+        self.assertEqual(initial_owner_beta, self.user_super_admin_b.id)
+        self.assertEqual(initial_owner_third_party, self.user_super_admin_c.id)
 
         # 1. Super Admin A attempts to resolve School Beta (target and resource)
         with self.assertRaises(PermissionError):
@@ -502,29 +547,29 @@ class TestTargetSchoolResolver(unittest.TestCase):
                 resource_school_id=self.school_beta.id,
             )
 
-        # 2. Super Admin A & B attempt to resolve unowned school (target and resource)
+        # 2. Super Admin A & B attempt to resolve third-party school (target and resource)
         for sa in [self.user_super_admin_a, self.user_super_admin_b]:
             with self.assertRaises(PermissionError):
                 TargetSchoolResolver.resolve_target_school(
                     calling_user=sa,
-                    explicit_school_id=self.school_unowned.id,
+                    explicit_school_id=self.school_third_party.id,
                 )
             with self.assertRaises(PermissionError):
                 TargetSchoolResolver.resolve_resource_school(
                     calling_user=sa,
-                    resource_school_id=self.school_unowned.id,
+                    resource_school_id=self.school_third_party.id,
                 )
 
-        # 3. Verify ownership was never silently assigned or changed
+        # 3. Verify ownership was never silently changed
         db.session.expire_all()
         reloaded_alpha = db.session.get(School, self.school_alpha.id)
         reloaded_beta = db.session.get(School, self.school_beta.id)
-        reloaded_unowned = db.session.get(School, self.school_unowned.id)
+        reloaded_third = db.session.get(School, self.school_third_party.id)
 
         self.assertEqual(reloaded_alpha.owner_id, initial_owner_alpha)
         self.assertEqual(reloaded_beta.owner_id, initial_owner_beta)
-        self.assertIsNone(reloaded_unowned.owner_id)
-        self.assertEqual(reloaded_unowned.name, "TSR Unowned School")
+        self.assertEqual(reloaded_third.owner_id, initial_owner_third_party)
+        self.assertEqual(reloaded_third.name, "TSR Third-Party School")
 
 
 if __name__ == "__main__":

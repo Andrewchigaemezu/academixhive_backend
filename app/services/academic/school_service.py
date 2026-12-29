@@ -12,6 +12,11 @@ from app.models.result_computation_run_grading_band import ResultComputationRunG
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 from app.models.school_class import SchoolClass
 from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.school_result_configuration import SchoolResultConfiguration
@@ -31,6 +36,7 @@ from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode
 from app.services.auth.authorization_service import AuthorizationService
+from app.services.auth.school_access_code_service import ConflictError
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 
 
@@ -61,12 +67,19 @@ class SchoolService:
         # Multi-Super-Admin isolation: return only schools strictly owned by caller
         query = School.query.filter(School.owner_id == user.id)
 
-        if search is not None and isinstance(search, str):
+        if search is not None:
+            if isinstance(search, bool) or not isinstance(search, str):
+                raise ValueError("Search query must be a string.")
             search_term = search.strip()
             if search_term:
-                query = query.filter(School.name.ilike(f"%{search_term}%"))
+                escaped = (
+                    search_term.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                query = query.filter(School.name.ilike(f"%{escaped}%", escape="\\"))
 
-        return query.order_by(School.name.asc()).all()
+        return query.order_by(School.name.asc(), School.id.asc()).all()
 
     @classmethod
     def get_school(
@@ -139,21 +152,31 @@ class SchoolService:
         ):
             raise ValueError("Valid school ID is required.")
 
-        school = (
-            db.session.query(School)
-            .filter(School.id == school_id)
-            .with_for_update()
-            .first()
-        )
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        try:
+            school = (
+                db.session.query(School)
+                .populate_existing()
+                .filter(School.id == school_id)
+                .with_for_update()
+                .first()
+            )
+            if not school:
+                raise ValueError(f"School with ID {school_id} not found.")
 
-        if school.owner_id != user.id:
-            raise PermissionError("Access denied: You do not own this school.")
+            auth_user = cls._reverify_super_admin_in_transaction(
+                actor_id=user.id,
+                denied_message="Only platform administrators can deactivate schools.",
+            )
 
-        school.is_active = False
-        db.session.commit()
-        return school
+            if school.owner_id != auth_user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+
+            school.is_active = False
+            db.session.commit()
+            return school
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def reactivate_school(
@@ -184,21 +207,31 @@ class SchoolService:
         ):
             raise ValueError("Valid school ID is required.")
 
-        school = (
-            db.session.query(School)
-            .filter(School.id == school_id)
-            .with_for_update()
-            .first()
-        )
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        try:
+            school = (
+                db.session.query(School)
+                .populate_existing()
+                .filter(School.id == school_id)
+                .with_for_update()
+                .first()
+            )
+            if not school:
+                raise ValueError(f"School with ID {school_id} not found.")
 
-        if school.owner_id != user.id:
-            raise PermissionError("Access denied: You do not own this school.")
+            auth_user = cls._reverify_super_admin_in_transaction(
+                actor_id=user.id,
+                denied_message="Only platform administrators can reactivate schools.",
+            )
 
-        school.is_active = True
-        db.session.commit()
-        return school
+            if school.owner_id != auth_user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+
+            school.is_active = True
+            db.session.commit()
+            return school
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def delete_school(
@@ -215,8 +248,10 @@ class SchoolService:
         - Acquires an exclusive row-level lock (FOR UPDATE) on the target School.
         - Requires exact current school name confirmation (no trimming, lowercasing, or loose matching).
         - Prevents deletion or modification of the calling SUPER_ADMIN account.
-        - Preserves platform-level registration applications (nullifying foreign keys), global roles,
-          permissions, and SUPER_ADMIN users.
+        - Preserves approved platform registration provenance permanently (physical deletion
+          is rejected via ConflictError when an approved application references the school or
+          its principal; callers should deactivate the school instead).
+        - Protects global roles, permissions, and SUPER_ADMIN users.
         - Deletes all dependent records in strict dependency order within a single atomic database transaction.
         - Commits only after all deletions succeed, rolling back fully on any error.
         - Returns a dictionary with deletion details.
@@ -245,6 +280,7 @@ class SchoolService:
             # 1. Acquire exclusive row-level lock on target school
             school = (
                 db.session.query(School)
+                .populate_existing()
                 .filter(School.id == school_id)
                 .with_for_update()
                 .first()
@@ -252,7 +288,14 @@ class SchoolService:
             if not school:
                 raise ValueError(f"School with ID {school_id} not found.")
 
-            if school.owner_id != user.id:
+            # Re-verify caller's active status and SUPER_ADMIN role inside the
+            # transaction against authoritative database state after locking.
+            auth_user = cls._reverify_super_admin_in_transaction(
+                actor_id=user.id,
+                denied_message="Only platform administrators can permanently delete schools.",
+            )
+
+            if school.owner_id != auth_user.id:
                 raise PermissionError("Access denied: You do not own this school.")
 
             # 2. Re-verify exact name match against the locked record
@@ -272,7 +315,7 @@ class SchoolService:
             ]
 
             # Defensive guard: calling administrator cannot be deleted
-            if user.id in school_user_ids:
+            if auth_user.id in school_user_ids:
                 raise ValueError("Cannot delete school containing calling administrator.")
 
             # Super admin check: school users must not hold the SUPER_ADMIN role
@@ -627,18 +670,27 @@ class SchoolService:
             ] if (school_student_ids and school_offering_ids) else []
 
             if school_user_ids:
-                bad_external_score = db.session.query(StudentSubjectScore).filter(
+                target_score_user_match = (
+                    StudentSubjectScore.entered_by.in_(school_user_ids) |
                     (
-                        StudentSubjectScore.entered_by.in_(school_user_ids) |
-                        (StudentSubjectScore.updated_by.isnot(None) & StudentSubjectScore.updated_by.in_(school_user_ids))
-                    ),
-                    or_(
-                        StudentSubjectScore.student_id.is_(None),
-                        ~StudentSubjectScore.student_id.in_(school_student_ids),
-                        StudentSubjectScore.class_subject_offering_id.is_(None),
-                        ~StudentSubjectScore.class_subject_offering_id.in_(school_offering_ids),
-                    ) if (school_student_ids and school_offering_ids) else True
-                ).first()
+                        StudentSubjectScore.updated_by.isnot(None) &
+                        StudentSubjectScore.updated_by.in_(school_user_ids)
+                    )
+                )
+                if school_student_ids and school_offering_ids:
+                    bad_external_score = db.session.query(StudentSubjectScore).filter(
+                        target_score_user_match,
+                        or_(
+                            StudentSubjectScore.student_id.is_(None),
+                            ~StudentSubjectScore.student_id.in_(school_student_ids),
+                            StudentSubjectScore.class_subject_offering_id.is_(None),
+                            ~StudentSubjectScore.class_subject_offering_id.in_(school_offering_ids),
+                        ),
+                    ).first()
+                else:
+                    bad_external_score = db.session.query(StudentSubjectScore).filter(
+                        target_score_user_match
+                    ).first()
                 if bad_external_score:
                     raise ValueError(
                         f"Data integrity error: External StudentSubjectScore (ID {bad_external_score.id}) references target school user."
@@ -1358,9 +1410,9 @@ class SchoolService:
                 ur_id for (ur_id,) in db.session.query(UserRole.id)
                 .filter(
                     UserRole.school_id == target_school_id,
-                    UserRole.user_id.in_(school_user_ids) if school_user_ids else False,
+                    UserRole.user_id.in_(school_user_ids),
                 ).all()
-            ]
+            ] if school_user_ids else []
 
             # 15. VerificationCode cross-school checks
             if not school_user_ids:
@@ -1390,7 +1442,7 @@ class SchoolService:
                         f"Data integrity error: External VerificationCode (ID {foreign_vc.id}) references target school user."
                     )
 
-            school_code_ids = [
+            school_verification_code_ids = [
                 vc_id for (vc_id,) in db.session.query(VerificationCode.id)
                 .filter(
                     (VerificationCode.school_id == target_school_id) |
@@ -1401,21 +1453,41 @@ class SchoolService:
                 ).all()
             ]
 
-            # -------------------------------------------------------------
-            # STEP C: Platform Disassociation (Preserve Registration Apps)
-            # -------------------------------------------------------------
-            db.session.query(SchoolRegistrationApplication).filter(
-                SchoolRegistrationApplication.created_school_id == target_school_id
-            ).update({"created_school_id": None}, synchronize_session=False)
-
             if school_user_ids:
-                db.session.query(SchoolRegistrationApplication).filter(
-                    SchoolRegistrationApplication.created_principal_id.in_(school_user_ids)
-                ).update({"created_principal_id": None}, synchronize_session=False)
+                bad_owned_school = db.session.query(School).filter(
+                    School.owner_id.in_(school_user_ids)
+                ).first()
+                if bad_owned_school:
+                    raise ValueError(
+                        f"Data integrity error: School user (ID {bad_owned_school.owner_id}) cannot own a school record."
+                    )
 
-                db.session.query(SchoolRegistrationApplication).filter(
-                    SchoolRegistrationApplication.reviewed_by_user_id.in_(school_user_ids)
-                ).update({"reviewed_by_user_id": None}, synchronize_session=False)
+                bad_issued_code = db.session.query(SchoolAccessCode).filter(
+                    SchoolAccessCode.issuer_id.in_(school_user_ids)
+                ).first()
+                if bad_issued_code:
+                    raise ValueError(
+                        f"Data integrity error: School user (ID {bad_issued_code.issuer_id}) cannot be an access code issuer."
+                    )
+
+                bad_revoked_code = db.session.query(SchoolAccessCode).filter(
+                    SchoolAccessCode.revoked_by_id.isnot(None),
+                    SchoolAccessCode.revoked_by_id.in_(school_user_ids),
+                ).first()
+                if bad_revoked_code:
+                    raise ValueError(
+                        f"Data integrity error: School user (ID {bad_revoked_code.revoked_by_id}) cannot be an access code revoker."
+                    )
+
+            # -------------------------------------------------------------
+            # STEP C: Historical Registration Provenance Guard (No Disassociation)
+            # -------------------------------------------------------------
+            cls._validate_registration_provenance_for_deletion(
+                target_school_id=target_school_id,
+                school_user_ids=school_user_ids,
+                school_verification_code_ids=school_verification_code_ids,
+                target_access_code_id=school.access_code_id,
+            )
 
             # -------------------------------------------------------------
             # STEP D: Delete in strict reverse dependency order
@@ -1539,9 +1611,9 @@ class SchoolService:
                 ).delete(synchronize_session=False)
 
             # Level 7: Verification Codes, User Roles, School Users
-            if school_code_ids:
+            if school_verification_code_ids:
                 db.session.query(VerificationCode).filter(
-                    VerificationCode.id.in_(school_code_ids)
+                    VerificationCode.id.in_(school_verification_code_ids)
                 ).delete(synchronize_session=False)
 
             if school_user_role_ids:
@@ -1570,4 +1642,126 @@ class SchoolService:
         except Exception:
             db.session.rollback()
             raise
+
+    @classmethod
+    def _reverify_super_admin_in_transaction(
+        cls,
+        actor_id: int,
+        denied_message: str,
+    ) -> User:
+        """
+        Re-loads and shared-locks the calling User inside the active transaction
+        after acquiring the target School lock, confirming the caller remains active
+        and holds the SUPER_ADMIN role against authoritative database state.
+        """
+        auth_user = (
+            db.session.query(User)
+            .filter(User.id == actor_id)
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+        )
+        if not auth_user:
+            raise ValueError("Calling user not found.")
+        if not auth_user.is_active:
+            raise ValueError("User account is inactive.")
+
+        super_admin_role = Role.query.filter_by(name=AuthorizationService.SUPER_ADMIN_ROLE).first()
+        has_super_admin = (
+            super_admin_role is not None
+            and db.session.query(UserRole.id)
+            .filter(
+                UserRole.user_id == auth_user.id,
+                UserRole.role_id == super_admin_role.id,
+                UserRole.school_id.is_(None),
+            )
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+            is not None
+        )
+        if not has_super_admin:
+            raise PermissionError(denied_message)
+
+        return auth_user
+
+    @classmethod
+    def _validate_registration_provenance_for_deletion(
+        cls,
+        target_school_id: int,
+        school_user_ids: List[int],
+        school_verification_code_ids: List[int],
+        target_access_code_id: Optional[int] = None,
+    ) -> None:
+        """
+        Protects approved platform registration applications, access-code reservations,
+        and access-code redemptions from physical deletion or cascading loss.
+        """
+        app_filters = [
+            SchoolRegistrationApplication.created_school_id == target_school_id,
+        ]
+        if target_access_code_id is not None:
+            app_filters.append(
+                (SchoolRegistrationApplication.access_code_id == target_access_code_id)
+                & SchoolRegistrationApplication.status.in_(
+                    (
+                        SchoolRegistrationApplication.STATUS_PENDING,
+                        SchoolRegistrationApplication.STATUS_APPROVED,
+                    )
+                )
+            )
+        if school_user_ids:
+            app_filters.append(
+                SchoolRegistrationApplication.created_principal_id.in_(school_user_ids)
+            )
+            app_filters.append(
+                SchoolRegistrationApplication.reviewed_by_user_id.in_(school_user_ids)
+            )
+        if school_verification_code_ids:
+            app_filters.append(
+                SchoolRegistrationApplication.verification_code_id.in_(school_verification_code_ids)
+            )
+
+        blocking_app = db.session.query(SchoolRegistrationApplication).filter(
+            or_(*app_filters)
+        ).first()
+        if blocking_app:
+            raise ConflictError(
+                "Cannot permanently delete school because historical registration application "
+                "provenance permanently references this school or its principal. "
+                "Deactivate the school instead."
+            )
+
+        if target_access_code_id is not None:
+            blocking_reservation = db.session.query(SchoolAccessCodeReservation).filter(
+                SchoolAccessCodeReservation.access_code_id == target_access_code_id,
+                SchoolAccessCodeReservation.status.in_(
+                    (
+                        SchoolAccessCodeReservation.STATUS_ACTIVE,
+                        SchoolAccessCodeReservation.STATUS_CONVERTED,
+                    )
+                ),
+            ).first()
+            if blocking_reservation:
+                raise ConflictError(
+                    "Cannot permanently delete school because an active or converted access-code "
+                    "reservation is bound to this school's access code. Deactivate the school instead."
+                )
+
+        redemption_filters = [
+            SchoolAccessCodeRedemption.school_id == target_school_id,
+        ]
+        if target_access_code_id is not None:
+            redemption_filters.append(
+                SchoolAccessCodeRedemption.access_code_id == target_access_code_id
+            )
+
+        blocking_redemption = db.session.query(SchoolAccessCodeRedemption).filter(
+            or_(*redemption_filters)
+        ).first()
+        if blocking_redemption:
+            raise ConflictError(
+                "Cannot permanently delete school because a historical access-code redemption "
+                "permanently references this school. Deactivate the school instead."
+            )
 

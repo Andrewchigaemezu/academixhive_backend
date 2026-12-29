@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -41,24 +45,7 @@ class TestStaffProvisioning(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Provision Test School A",
-            email="prov_school_a@test.com",
-            phone="08011112233",
-            address="1 Provision Way A",
-        )
-        cls.school_b = School(
-            name="Provision Test School B",
-            email="prov_school_b@test.com",
-            phone="08022223344",
-            address="2 Provision Way B",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        # 3. Create actors
-        # A. SUPER_ADMIN (Platform level, school_id=None)
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Provisioning Super Admin",
             email="superadmin_prov@test.com",
@@ -71,6 +58,22 @@ class TestStaffProvisioning(unittest.TestCase):
         db.session.flush()
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Provision Test School A",
+            email="prov_school_a@test.com",
+            phone="08011112233",
+            address="1 Provision Way A",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Provision Test School B",
+            email="prov_school_b@test.com",
+            phone="08022223344",
+            address="2 Provision Way B",
+        )
+
+        # 3. Create school-bound actors
         # B. PRINCIPAL in School A
         cls.user_principal_a = User(
             full_name="Principal School A",
@@ -81,9 +84,6 @@ class TestStaffProvisioning(unittest.TestCase):
             is_active=True,
         )
         db.session.add(cls.user_principal_a)
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
         db.session.add(UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_a.id))
 

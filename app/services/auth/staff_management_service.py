@@ -1,6 +1,6 @@
 import logging
-from typing import Any, Dict, List, Optional, Set, Union
-from sqlalchemy import or_
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from sqlalchemy import and_, or_
 
 from app.extensions import db
 from app.models.role import Role
@@ -8,6 +8,7 @@ from app.models.school import School
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.academic.form_teacher_service import FormTeacherService
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.academic.subject_teacher_service import SubjectTeacherService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
@@ -55,9 +56,70 @@ class StaffManagementService:
         return value
 
     @classmethod
+    def _enforce_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces platform SUPER_ADMIN strict school ownership and active-school
+        restrictions for school-bound callers against an authoritative School instance.
+        """
+        if AuthorizationService.is_super_admin(user):
+            if school.owner_id != user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+            return
+
+        if user.school_id is None:
+            raise PermissionError("User is not associated with any school.")
+        if user.school_id != school.id:
+            raise PermissionError("Cannot access or operate on another school.")
+        if not school.is_active:
+            raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _lock_users_and_roles(
+        cls,
+        caller_id: int,
+        target_user_id: int,
+    ) -> Tuple[User, User]:
+        """
+        Acquires exclusive row locks in canonical ascending order after the parent School lock:
+        1. User rows in ascending User.id order (FOR UPDATE for both caller and target_user)
+           so PostgreSQL foreign-key FOR KEY SHARE checks block concurrent INSERT INTO user_roles
+           for either account during directional authority evaluation and commit.
+        2. UserRole rows for those users in ascending UserRole.id order (FOR UPDATE)
+           to serialize against concurrent UserRole updates and deletions.
+        """
+        distinct_user_ids = sorted({caller_id, target_user_id})
+        locked_users: Dict[int, User] = {}
+
+        for uid in distinct_user_ids:
+            locked_user = (
+                db.session.query(User)
+                .filter(User.id == uid)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not locked_user:
+                if uid == target_user_id:
+                    raise ValueError(f"User with ID {target_user_id} not found.")
+                raise ValueError("Calling user not found.")
+            locked_users[uid] = locked_user
+
+        # Coordinate with UserRole UPDATE/DELETE operations by locking existing rows in ascending ID order.
+        (
+            db.session.query(UserRole)
+            .filter(UserRole.user_id.in_(distinct_user_ids))
+            .order_by(UserRole.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+
+        return locked_users[caller_id], locked_users[target_user_id]
+
+    @classmethod
     def get_assigned_roles_for_user(cls, user: User) -> List[str]:
         """
-        Retrieves all role names assigned to the user in their school scope,
+        Retrieves all authoritative role names assigned to the user in their scope,
         regardless of whether the user account is active or inactive.
         """
         if not user:
@@ -68,11 +130,22 @@ class StaffManagementService:
             .join(UserRole, UserRole.role_id == Role.id)
             .filter(UserRole.user_id == user.id)
         )
-        if user.school_id is not None:
+        if user.school_id is None:
+            query = query.filter(
+                UserRole.school_id.is_(None),
+                Role.name == cls.ROLE_SUPER_ADMIN,
+            )
+        else:
             query = query.filter(
                 or_(
-                    UserRole.school_id == user.school_id,
-                    Role.name == cls.ROLE_SUPER_ADMIN,
+                    and_(
+                        UserRole.school_id == user.school_id,
+                        Role.name != cls.ROLE_SUPER_ADMIN,
+                    ),
+                    and_(
+                        UserRole.school_id.is_(None),
+                        Role.name == cls.ROLE_SUPER_ADMIN,
+                    ),
                 )
             )
 
@@ -270,7 +343,8 @@ class StaffManagementService:
         Deactivates an eligible staff account with consistent, deliberate idempotency:
         - Validates caller, target ID, tenant isolation, and directional authority.
           Idempotency cannot be used to bypass authorization or tenant isolation.
-        - Acquires row-level lock (with_for_update()) on target User.
+        - Locks School (FOR SHARE) -> User (id ASC: caller FOR UPDATE, target FOR UPDATE) ->
+          UserRole (id ASC, FOR UPDATE), revalidating School access and target school membership.
         - Sets user.is_active = False.
         - Deactivating an already inactive staff account succeeds idempotently without
           creating unnecessary changes or modifying historical records.
@@ -284,26 +358,34 @@ class StaffManagementService:
         caller = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(user_id, "user ID")
 
-        target_user = (
-            db.session.query(User)
-            .filter(User.id == user_id)
-            .with_for_update()
-            .first()
-        )
-        if not target_user:
+        pre_user = db.session.get(User, user_id)
+        if not pre_user:
             raise ValueError(f"User with ID {user_id} not found.")
 
+        if caller.id == pre_user.id:
+            raise ValueError("Users cannot deactivate their own account.")
+
+        if pre_user.school_id is None or AuthorizationService.is_super_admin(pre_user):
+            raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+
         try:
-            cls._validate_directional_authority(
-                caller=caller,
-                target_user=target_user,
-                action_name="deactivate",
-            )
+            locked_school = ScoreEntryControlLockService.lock_school_shared(pre_user.school_id)
+            refreshed_caller, target_user = cls._lock_users_and_roles(caller.id, user_id)
+            refreshed_caller = TargetSchoolResolver.resolve_calling_user(refreshed_caller)
+
+            cls._enforce_school_access(user=refreshed_caller, school=locked_school)
+
+            if target_user.school_id is None or AuthorizationService.is_super_admin(target_user):
+                raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+            if target_user.school_id != locked_school.id:
+                raise PermissionError("Target user no longer belongs to the authorized school.")
+
+            cls._validate_directional_authority(refreshed_caller, target_user, "deactivate")
 
             if target_user.is_active:
                 target_user.is_active = False
 
-            # If target user holds the TEACHER role, soft-close active assignments
+            # Under held User (FOR UPDATE) + UserRole (FOR UPDATE) locks, soft-close active assignments if TEACHER
             target_roles = cls.get_assigned_roles_for_user(target_user)
             if cls.ROLE_TEACHER in target_roles:
                 SubjectTeacherService.deactivate_all_assignments_for_teacher(target_user.id)
@@ -322,10 +404,11 @@ class StaffManagementService:
         user_id: int,
     ) -> User:
         """
-        Reactivates an eligible staff account with consistent, deliberate idempotency:
+        Reactivates an eligible deactivated staff account with consistent, deliberate idempotency:
         - Validates caller, target ID, tenant isolation, and directional authority.
           Idempotency cannot be used to bypass authorization or tenant isolation.
-        - Acquires row-level lock (with_for_update()) on target User.
+        - Locks School (FOR SHARE) -> User (id ASC: caller FOR UPDATE, target FOR UPDATE) ->
+          UserRole (id ASC, FOR UPDATE), revalidating School access and target school membership.
         - Sets user.is_active = True only if currently inactive.
         - Reactivating an already active staff account succeeds idempotently without
           modifying assignment states or performing an unnecessary state update.
@@ -337,21 +420,29 @@ class StaffManagementService:
         caller = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(user_id, "user ID")
 
-        target_user = (
-            db.session.query(User)
-            .filter(User.id == user_id)
-            .with_for_update()
-            .first()
-        )
-        if not target_user:
+        pre_user = db.session.get(User, user_id)
+        if not pre_user:
             raise ValueError(f"User with ID {user_id} not found.")
 
+        if caller.id == pre_user.id:
+            raise ValueError("Users cannot reactivate their own account.")
+
+        if pre_user.school_id is None or AuthorizationService.is_super_admin(pre_user):
+            raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+
         try:
-            cls._validate_directional_authority(
-                caller=caller,
-                target_user=target_user,
-                action_name="reactivate",
-            )
+            locked_school = ScoreEntryControlLockService.lock_school_shared(pre_user.school_id)
+            refreshed_caller, target_user = cls._lock_users_and_roles(caller.id, user_id)
+            refreshed_caller = TargetSchoolResolver.resolve_calling_user(refreshed_caller)
+
+            cls._enforce_school_access(user=refreshed_caller, school=locked_school)
+
+            if target_user.school_id is None or AuthorizationService.is_super_admin(target_user):
+                raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+            if target_user.school_id != locked_school.id:
+                raise PermissionError("Target user no longer belongs to the authorized school.")
+
+            cls._validate_directional_authority(refreshed_caller, target_user, "reactivate")
 
             if not target_user.is_active:
                 target_user.is_active = True
@@ -377,7 +468,10 @@ class StaffManagementService:
 
         - Enforces that at least one permitted field is supplied for update.
         - Validates input formats and length limits before database mutation.
-        - Acquires an exclusive row-level lock (with_for_update()) on the target User.
+        - Locks School (FOR SHARE when school-bound) -> User (id ASC: caller FOR UPDATE,
+          target FOR UPDATE) -> UserRole (id ASC, FOR UPDATE) inside transaction.
+        - Revalidates active-school enforcement against the locked School for both
+          administrative and school-bound self-service updates.
         - For self-service: ensures caller operates strictly on their own active account.
         - For administrative updates: validates tenant isolation, manage_users permission,
           and directional RBAC authority, rejecting self-targeting through admin endpoints.
@@ -417,30 +511,49 @@ class StaffManagementService:
         caller = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(target_user_id, "user ID")
 
-        # 5. Acquire row lock and enforce authorization within transaction
+        pre_user = db.session.get(User, target_user_id)
+        if not pre_user:
+            raise ValueError(f"User with ID {target_user_id} not found.")
+
+        if is_self_service:
+            if caller.id != pre_user.id:
+                raise ValueError("Users cannot update other accounts through self-service profile updates.")
+        else:
+            if caller.id == pre_user.id:
+                raise ValueError("Users cannot update their own account.")
+            if pre_user.school_id is None or AuthorizationService.is_super_admin(pre_user):
+                raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+
+        # 5. Acquire canonical School shared lock (when school-bound), then User and UserRole locks
         try:
-            target_user = (
-                db.session.query(User)
-                .filter(User.id == target_user_id)
-                .with_for_update()
-                .first()
-            )
-            if not target_user:
-                raise ValueError(f"User with ID {target_user_id} not found.")
+            locked_school: Optional[School] = None
+            if pre_user.school_id is not None:
+                locked_school = ScoreEntryControlLockService.lock_school_shared(pre_user.school_id)
+
+            refreshed_caller, target_user = cls._lock_users_and_roles(caller.id, target_user_id)
+            refreshed_caller = TargetSchoolResolver.resolve_calling_user(refreshed_caller)
+
+            if locked_school is not None:
+                if target_user.school_id != locked_school.id:
+                    raise PermissionError("Target user no longer belongs to the authorized school.")
+                cls._enforce_school_access(user=refreshed_caller, school=locked_school)
+            else:
+                if not AuthorizationService.is_super_admin(target_user):
+                    raise PermissionError("User is not associated with any school.")
+                if target_user.school_id is not None:
+                    raise PermissionError("Target user school membership changed concurrently.")
 
             if is_self_service:
-                if caller.id != target_user.id:
+                if refreshed_caller.id != target_user.id:
                     raise ValueError("Users cannot update other accounts through self-service profile updates.")
                 if not target_user.is_active:
                     raise ValueError("User account is inactive.")
                 if target_user.must_change_password:
                     raise PermissionError("Password change required before accessing this resource.")
             else:
-                cls._validate_directional_authority(
-                    caller=caller,
-                    target_user=target_user,
-                    action_name="update",
-                )
+                if target_user.school_id is None or AuthorizationService.is_super_admin(target_user):
+                    raise PermissionError("Platform administrators cannot be managed through staff lifecycle operations.")
+                cls._validate_directional_authority(refreshed_caller, target_user, "update")
                 target_roles = cls.get_assigned_roles_for_user(target_user)
                 if not any(r in cls.VALID_STAFF_ROLES for r in target_roles):
                     raise ValueError(f"User with ID {target_user_id} not found.")
@@ -460,7 +573,7 @@ class StaffManagementService:
 
             logger.info(
                 "Staff profile updated successfully: caller_id=%s, target_user_id=%s, school_id=%s, changed_fields=%s, is_self_service=%s",
-                caller.id,
+                refreshed_caller.id,
                 target_user.id,
                 target_user.school_id,
                 sorted(changed_fields),

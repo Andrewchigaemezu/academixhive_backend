@@ -17,12 +17,17 @@ from app.models.role import Role
 from app.models.permission import Permission
 from app.models.role_permission import RolePermission
 from app.models.school import School
-from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
+from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationPurpose
 from app.services.auth.auth_service import AuthService
-from app.services.auth.school_access_code_service import SchoolAccessCodeService
+from app.services.auth.school_access_code_service import ConflictError, SchoolAccessCodeService
 from app.services.auth.school_registration_service import SchoolRegistrationService
 from app.services.auth.verification_service import VerificationService
 
@@ -376,12 +381,12 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
             SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=999999)
         self.assertIn("School access code with ID 999999 not found", str(ctx.exception))
 
-        # 2. Unauthorized issuer
+        # 2. Cross-issuer revocation uses identical not-found response to prevent enumeration
         code_data_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
         code_id_a = code_data_a["id"]
-        with self.assertRaises(PermissionError) as ctx:
+        with self.assertRaises(ValueError) as ctx:
             SchoolAccessCodeService.revoke_access_code(self.super_admin_b, code_id=code_id_a)
-        self.assertIn("Access denied: You are not authorized to revoke this access code", str(ctx.exception))
+        self.assertIn(f"School access code with ID {code_id_a} not found", str(ctx.exception))
 
         # 3. Successful revocation
         rev_res = SchoolAccessCodeService.revoke_access_code(self.super_admin_a, code_id=code_id_a, reason="First revocation")
@@ -524,7 +529,7 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
         self.assertEqual(res_aware["expires_at"], "2035-08-20T14:00:00+00:00")
 
     def test_07b_expiration_boundary_and_invalid_values(self):
-        """Expiration boundaries and invalid max_uses/expires_in_days values are strictly validated."""
+        """Expiration boundaries, invalid expires_in_days, and removed multi-use arguments are rejected."""
         now = datetime.now(timezone.utc)
 
         # Boundary: expires_at == now is rejected (must be strictly in the future)
@@ -538,33 +543,36 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
                 SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=invalid_days)
             self.assertIn("expires_in_days must be a positive integer", str(ctx.exception))
 
-        # Invalid max_uses: 0, negative, bool, string
-        for invalid_uses in [0, -3, True, False, "two"]:
-            with self.assertRaises(ValueError) as ctx:
-                SchoolAccessCodeService.generate_access_code(self.super_admin_a, max_uses=invalid_uses)
-            self.assertIn("max_uses must be a positive integer", str(ctx.exception))
+        # Multi-use parameter max_uses is completely removed from service signature
+        with self.assertRaises(TypeError):
+            SchoolAccessCodeService.generate_access_code(self.super_admin_a, max_uses=2)
 
     @patch("app.services.auth.school_registration_service.send_email", return_value=True)
     def test_08_issuer_isolation_and_ownership_preservation_after_revocation(self, mock_email):
-        """Cross-Super-Admin revocation is denied; revocation preserves existing School ownership."""
+        """Cross-Super-Admin revocation is denied; REDEEMED cannot be revoked; RESERVED can be revoked."""
         # 1. Super Admin A generates access code A
         code_data_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
         code_id_a = code_data_a["id"]
         raw_code_a = code_data_a["code"]
 
-        # 2. Super Admin B cannot revoke Super Admin A's code
-        with self.assertRaises(PermissionError) as ctx:
+        # 2. Super Admin B cannot revoke or distinguish Super Admin A's code
+        with self.assertRaises(ValueError) as ctx:
             SchoolAccessCodeService.revoke_access_code(
                 self.super_admin_b,
                 code_id=code_id_a,
                 reason="Malicious attempt",
             )
-        self.assertIn("not authorized to revoke this access code", str(ctx.exception))
+        self.assertIn(f"School access code with ID {code_id_a} not found", str(ctx.exception))
 
-        # 3. Register a school using code A
+        # 3. Apply and approve a school using code A
         email = "preservation_test@donec.test"
         vc = self._setup_verification_code(email)
-        reg_result = SchoolRegistrationService.register_school_with_access_code({
+        tok_a = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=email,
+            access_code=raw_code_a,
+            verification_code=vc,
+        )["verification_token"]
+        app_a = SchoolRegistrationService.submit_application({
             "school_name": "Ownership Preservation Academy",
             "school_email": "preservation_school@donec.test",
             "school_phone": "08088880001",
@@ -572,39 +580,53 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
             "applicant_name": "Preservation Principal",
             "applicant_email": email,
             "applicant_phone": "08088880002",
-            "verification_code": vc,
+            "verification_token": tok_a,
             "access_code": raw_code_a,
         })
-        school_id = reg_result["school"]["id"]
+        reg_result = SchoolRegistrationService.approve_application(
+            calling_user=self.super_admin_a,
+            application_id=app_a.id,
+        )
+        school_id = reg_result["school"].id
 
         school_before = db.session.get(School, school_id)
         self.assertEqual(school_before.owner_id, self.super_admin_a.id)
         self.assertEqual(school_before.access_code_id, code_id_a)
 
-        # 4. Super Admin A revokes the code
-        rev_res = SchoolAccessCodeService.revoke_access_code(
-            self.super_admin_a,
-            code_id=code_id_a,
-            reason="Routine cycle",
-        )
-        self.assertEqual(rev_res["status"], SchoolAccessCode.STATUS_REVOKED)
+        # 4. Redeemed code cannot be revoked (ConflictError)
+        with self.assertRaises(ConflictError):
+            SchoolAccessCodeService.revoke_access_code(
+                self.super_admin_a,
+                code_id=code_id_a,
+                reason="Cannot revoke redeemed",
+            )
 
-        # 5. Confirm existing School's owner_id and access_code_id are completely unchanged
+        # 5. Confirm existing School's owner_id, access_code_id, and redemption are completely unchanged
         db.session.expire_all()
         school_after = db.session.get(School, school_id)
         self.assertEqual(school_after.owner_id, self.super_admin_a.id)
         self.assertEqual(school_after.access_code_id, code_id_a)
 
-        # Confirm redemption record is still linked and intact
         redemption = SchoolAccessCodeRedemption.query.filter_by(school_id=school_id).first()
         self.assertIsNotNone(redemption)
         self.assertEqual(redemption.access_code_id, code_id_a)
 
-        # 6. Future registration attempts with the revoked code are denied
+        # 6. Future application attempts with the redeemed code are denied without leaking state
         email2 = "preservation_test_denied@donec.test"
-        vc2 = self._setup_verification_code(email2)
-        with self.assertRaises(ValueError) as ctx:
-            SchoolRegistrationService.register_school_with_access_code({
+        vc2_raw = self._setup_verification_code(email2)
+        vc2_rec = VerificationService.verify_code_and_get_record(
+            email=email2,
+            code=vc2_raw,
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            school_id=None,
+        )
+        tok2 = SchoolRegistrationService._create_verification_token(
+            vc_id=vc2_rec.id,
+            applicant_email=email2,
+            access_code_id=code_id_a,
+        )
+        with self.assertRaises(ValueError) as ctx_redeemed:
+            SchoolRegistrationService.submit_application({
                 "school_name": "Denied School",
                 "school_email": "denied_school@donec.test",
                 "school_phone": "08088880003",
@@ -612,10 +634,335 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
                 "applicant_name": "Denied Principal",
                 "applicant_email": email2,
                 "applicant_phone": "08088880004",
-                "verification_code": vc2,
+                "verification_token": tok2,
                 "access_code": raw_code_a,
             })
-        self.assertIn("Access code has been revoked", str(ctx.exception))
+        self.assertNotIsInstance(ctx_redeemed.exception, ConflictError)
+        self.assertEqual(str(ctx_redeemed.exception), "Invalid or ineligible access code.")
+
+        # 7. Super Admin A can revoke a RESERVED code before approval, and approval then fails
+        code_data_b = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        email3 = "reserved_revoke@donec.test"
+        vc3 = self._setup_verification_code(email3)
+        tok3 = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=email3,
+            access_code=code_data_b["code"],
+            verification_code=vc3,
+        )["verification_token"]
+        app_b = SchoolRegistrationService.submit_application({
+            "school_name": "Reserved Revoke Academy",
+            "school_email": "reserved_revoke_school@donec.test",
+            "school_phone": "08088880005",
+            "school_address": "90 Preservation Road",
+            "applicant_name": "Reserved Principal",
+            "applicant_email": email3,
+            "applicant_phone": "08088880006",
+            "verification_token": tok3,
+            "access_code": code_data_b["code"],
+        })
+        rev_res = SchoolAccessCodeService.revoke_access_code(
+            self.super_admin_a,
+            code_id=code_data_b["id"],
+            reason="Revoked while pending review",
+        )
+        self.assertEqual(rev_res["status"], SchoolAccessCode.STATUS_REVOKED)
+        with self.assertRaises(ValueError):
+            SchoolRegistrationService.approve_application(
+                calling_user=self.super_admin_a,
+                application_id=app_b.id,
+            )
+
+        # Reservation and pending application remain intact after revoking RESERVED code
+        db.session.expire_all()
+        res_after = SchoolAccessCodeReservation.query.filter_by(application_id=app_b.id).first()
+        self.assertIsNotNone(res_after)
+        self.assertEqual(res_after.status, SchoolAccessCodeReservation.STATUS_ACTIVE)
+        app_after = db.session.get(SchoolRegistrationApplication, app_b.id)
+        self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_PENDING)
+
+    def test_09_code_prefix_masking_and_canonicalization(self):
+        """
+        Verify masked prefix exposes only non-secret prefix + last 4 chars, plaintext
+        is never returned by list/detail, and canonicalization normalizes whitespace/case
+        without altering internal hyphens.
+        """
+        gen = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        raw_code = gen["code"]
+        self.assertEqual(gen["code_prefix"], f"{SchoolAccessCodeService.CODE_PREFIX}-...{raw_code[-4:]}")
+        self.assertLessEqual(len(gen["code_prefix"]), 32)
+        # No random characters from the first 3 segments are exposed in code_prefix
+        first_three_segments = raw_code[len(SchoolAccessCodeService.CODE_PREFIX) + 1:-5]
+        self.assertNotIn(first_three_segments[:4], gen["code_prefix"])
+
+        code_row = db.session.get(SchoolAccessCode, gen["id"])
+        self.assertEqual(code_row.code_hash, SchoolAccessCodeService._hash_code(raw_code))
+        self.assertEqual(code_row.code_hash, SchoolAccessCodeService._hash_code(f"  {raw_code.lower()}  "))
+
+        # List and detail never return plaintext code
+        listed = [i for i in SchoolAccessCodeService.list_access_codes(self.super_admin_a)["items"] if i["id"] == gen["id"]][0]
+        self.assertNotIn("code", listed)
+        self.assertNotIn("code_hash", listed)
+        detail = SchoolAccessCodeService.get_access_code(self.super_admin_a, gen["id"])
+        self.assertNotIn("code", detail)
+        self.assertNotIn("code_hash", detail)
+        self.assertEqual(detail["code_prefix"], gen["code_prefix"])
+
+        # Lowercase + surrounding whitespace validate cleanly
+        val_res = SchoolAccessCodeService.validate_public_access_code(f"  {raw_code.lower()}  ")
+        self.assertTrue(val_res["valid"])
+        self.assertEqual(val_res["code_prefix"], gen["code_prefix"])
+
+        # Stripping internal hyphens is NOT accepted as matching the canonical code
+        with self.assertRaises(ValueError) as ctx:
+            SchoolAccessCodeService.validate_public_access_code(raw_code.replace("-", ""))
+        self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
+
+    @patch("app.services.auth.school_registration_service.send_email", return_value=True)
+    def test_10_public_validation_prevents_state_enumeration_and_does_not_mutate(self, mock_email):
+        """
+        All invalid/ineligible public validation states (nonexistent, expired, revoked,
+        reserved, redeemed, inactive issuer, demoted issuer) raise the exact same
+        public ValueError without mutating persisted state or reservations.
+        """
+        expected_msg = "Invalid or ineligible access code."
+
+        # 1. Reserved code
+        c_reserved = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        vc_r = self._setup_verification_code("pub_res@donec.test")
+        tok_r = SchoolRegistrationService.verify_applicant_email(
+            applicant_email="pub_res@donec.test",
+            access_code=c_reserved["code"],
+            verification_code=vc_r,
+        )["verification_token"]
+        SchoolRegistrationService.submit_application({
+            "school_name": "Public Enum Reserved School",
+            "school_email": "pub_enum_reserved@donec.test",
+            "school_phone": "08011112201",
+            "school_address": "1 Enum St",
+            "applicant_name": "Enum P1",
+            "applicant_email": "pub_res@donec.test",
+            "applicant_phone": "08011112202",
+            "verification_token": tok_r,
+            "access_code": c_reserved["code"],
+        })
+
+        # 2. Redeemed code
+        c_redeemed = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        vc_red = self._setup_verification_code("pub_red@donec.test")
+        tok_red = SchoolRegistrationService.verify_applicant_email(
+            applicant_email="pub_red@donec.test",
+            access_code=c_redeemed["code"],
+            verification_code=vc_red,
+        )["verification_token"]
+        app_red = SchoolRegistrationService.submit_application({
+            "school_name": "Public Enum Redeemed School",
+            "school_email": "pub_enum_redeemed@donec.test",
+            "school_phone": "08011112203",
+            "school_address": "2 Enum St",
+            "applicant_name": "Enum P2",
+            "applicant_email": "pub_red@donec.test",
+            "applicant_phone": "08011112204",
+            "verification_token": tok_red,
+            "access_code": c_redeemed["code"],
+        })
+        SchoolRegistrationService.approve_application(self.super_admin_a, app_red.id)
+
+        # 3. Revoked code
+        c_revoked = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        SchoolAccessCodeService.revoke_access_code(self.super_admin_a, c_revoked["id"])
+
+        # 4. Expired code (still persisted as ACTIVE with expires_at in the past)
+        c_expired = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=1)
+        db.session.get(SchoolAccessCode, c_expired["id"]).expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        db.session.commit()
+
+        # 5. Inactive issuer code & 6. Demoted issuer code
+        pw_hash = generate_password_hash("TestPassword123!")
+        sa_temp_inactive = User(
+            full_name="Inactive Temp SA",
+            email="inactive_enum_sa@donec.test",
+            phone="08011112205",
+            school_id=None,
+            password_hash=pw_hash,
+            is_active=True,
+        )
+        sa_temp_demoted = User(
+            full_name="Demoted Temp SA",
+            email="demoted_enum_sa@donec.test",
+            phone="08011112206",
+            school_id=None,
+            password_hash=pw_hash,
+            is_active=True,
+        )
+        db.session.add_all([sa_temp_inactive, sa_temp_demoted])
+        db.session.flush()
+        ur_inact = UserRole(user_id=sa_temp_inactive.id, role_id=self.role_super_admin.id, school_id=None)
+        ur_dem = UserRole(user_id=sa_temp_demoted.id, role_id=self.role_super_admin.id, school_id=None)
+        db.session.add_all([ur_inact, ur_dem])
+        db.session.commit()
+
+        c_inact = SchoolAccessCodeService.generate_access_code(sa_temp_inactive)
+        c_dem = SchoolAccessCodeService.generate_access_code(sa_temp_demoted)
+        sa_temp_inactive.is_active = False
+        db.session.delete(ur_dem)
+        db.session.commit()
+
+        for candidate in (
+            "ACADEMIXHIVE-XXXX-YYYY-ZZZZ-2345",
+            c_reserved["code"],
+            c_redeemed["code"],
+            c_revoked["code"],
+            c_expired["code"],
+            c_inact["code"],
+            c_dem["code"],
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                SchoolAccessCodeService.validate_public_access_code(candidate)
+            self.assertNotIsInstance(ctx.exception, ConflictError)
+            self.assertEqual(str(ctx.exception), expected_msg)
+
+        # Public validation never changed persisted statuses or reservations
+        self.assertEqual(db.session.get(SchoolAccessCode, c_expired["id"]).status, SchoolAccessCode.STATUS_ACTIVE)
+        self.assertEqual(db.session.get(SchoolAccessCode, c_reserved["id"]).status, SchoolAccessCode.STATUS_RESERVED)
+        self.assertEqual(
+            SchoolAccessCodeReservation.query.filter_by(
+                access_code_id=c_reserved["id"],
+                status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+            ).count(),
+            1,
+        )
+
+    def test_11_expiration_lifecycle_filtering_serialization_and_revocation(self):
+        """
+        Expired ACTIVE codes report EXPIRED in filtering/serialization and cannot be
+        revoked or reused; expired RESERVED codes retain RESERVED status and their
+        active reservation while blocking approval.
+        """
+        # 1. Expired ACTIVE code
+        c_exp_act = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=1)
+        db.session.get(SchoolAccessCode, c_exp_act["id"]).expires_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        db.session.commit()
+
+        active_ids = [i["id"] for i in SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="ACTIVE")["items"]]
+        expired_items = SchoolAccessCodeService.list_access_codes(self.super_admin_a, status="EXPIRED")["items"]
+        expired_map = {i["id"]: i for i in expired_items}
+
+        self.assertNotIn(c_exp_act["id"], active_ids)
+        self.assertIn(c_exp_act["id"], expired_map)
+        self.assertEqual(expired_map[c_exp_act["id"]]["status"], SchoolAccessCode.STATUS_EXPIRED)
+        self.assertTrue(expired_map[c_exp_act["id"]]["is_expired"])
+        self.assertFalse(expired_map[c_exp_act["id"]]["is_eligible"])
+
+        detail_exp = SchoolAccessCodeService.get_access_code(self.super_admin_a, c_exp_act["id"])
+        self.assertEqual(detail_exp["status"], SchoolAccessCode.STATUS_EXPIRED)
+        self.assertTrue(detail_exp["is_expired"])
+        self.assertFalse(detail_exp["is_eligible"])
+
+        # Expired code cannot be revoked (ConflictError)
+        with self.assertRaises(ConflictError) as ctx_rev:
+            SchoolAccessCodeService.revoke_access_code(self.super_admin_a, c_exp_act["id"])
+        self.assertIn("Expired access codes cannot be revoked", str(ctx_rev.exception))
+
+        # 2. Expired RESERVED code retains RESERVED status & active reservation, blocks approval
+        c_exp_res = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=1)
+        vc_er = self._setup_verification_code("exp_res_user@donec.test")
+        tok_er = SchoolRegistrationService.verify_applicant_email(
+            applicant_email="exp_res_user@donec.test",
+            access_code=c_exp_res["code"],
+            verification_code=vc_er,
+        )["verification_token"]
+        app_er = SchoolRegistrationService.submit_application({
+            "school_name": "Expired Reserved School",
+            "school_email": "exp_res_school@donec.test",
+            "school_phone": "08011112209",
+            "school_address": "9 Exp St",
+            "applicant_name": "Exp Principal",
+            "applicant_email": "exp_res_user@donec.test",
+            "applicant_phone": "08011112210",
+            "verification_token": tok_er,
+            "access_code": c_exp_res["code"],
+        })
+        db.session.get(SchoolAccessCode, c_exp_res["id"]).expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.session.commit()
+
+        detail_er = SchoolAccessCodeService.get_access_code(self.super_admin_a, c_exp_res["id"])
+        self.assertEqual(detail_er["status"], SchoolAccessCode.STATUS_RESERVED)
+        self.assertTrue(detail_er["is_expired"])
+        self.assertFalse(detail_er["is_eligible"])
+        self.assertIsNotNone(detail_er["active_reservation"])
+
+        # Approval blocked; reservation untouched
+        with self.assertRaises(ValueError) as ctx_app:
+            SchoolRegistrationService.approve_application(self.super_admin_a, app_er.id)
+        self.assertIn("expired", str(ctx_app.exception).lower())
+        self.assertEqual(
+            SchoolAccessCodeReservation.query.filter_by(application_id=app_er.id).first().status,
+            SchoolAccessCodeReservation.STATUS_ACTIVE,
+        )
+
+        # Rejection safely releases reservation and transitions code to EXPIRED (never ACTIVE)
+        SchoolRegistrationService.reject_application(self.super_admin_a, app_er.id, "Code expired before approval")
+        db.session.expire_all()
+        self.assertEqual(db.session.get(SchoolAccessCode, c_exp_res["id"]).status, SchoolAccessCode.STATUS_EXPIRED)
+        self.assertEqual(
+            SchoolAccessCodeReservation.query.filter_by(application_id=app_er.id).first().status,
+            SchoolAccessCodeReservation.STATUS_RELEASED,
+        )
+
+    def test_12_expiration_helper_consistency_and_shared_masked_prefix_coexistence(self):
+        """
+        Verify _verify_code_available_and_issuer_active() uses _is_expired() UTC-aware
+        semantics, public validation stays read-only on expired codes, and two distinct
+        codes sharing the same trailing masked code_prefix coexist cleanly.
+        """
+        now = datetime.now(timezone.utc)
+
+        # 1. Naive UTC past timestamp & aware non-UTC (+04:00) past timestamp
+        c_naive = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=1)
+        c_offset = SchoolAccessCodeService.generate_access_code(self.super_admin_a, expires_in_days=1)
+
+        rec_naive = db.session.get(SchoolAccessCode, c_naive["id"])
+        rec_naive.expires_at = (now - timedelta(seconds=1)).replace(tzinfo=None)
+
+        tz_plus4 = timezone(timedelta(hours=4))
+        rec_offset = db.session.get(SchoolAccessCode, c_offset["id"])
+        rec_offset.expires_at = (now - timedelta(seconds=1)).astimezone(tz_plus4)
+        db.session.commit()
+
+        for rec, raw in ((rec_naive, c_naive["code"]), (rec_offset, c_offset["code"])):
+            self.assertTrue(SchoolAccessCodeService._is_expired(rec))
+            with self.assertRaises(ValueError) as ctx_internal:
+                SchoolAccessCodeService._verify_code_available_and_issuer_active(rec, require_active=True)
+            self.assertEqual(str(ctx_internal.exception), "Access code has expired.")
+
+            with self.assertRaises(ValueError) as ctx_public:
+                SchoolAccessCodeService.validate_public_access_code(raw)
+            self.assertEqual(str(ctx_public.exception), "Invalid or ineligible access code.")
+            # Read-only public validation does not mutate persisted status
+            db.session.expire(rec)
+            self.assertEqual(rec.status, SchoolAccessCode.STATUS_ACTIVE)
+
+        # 2. Two codes with identical masked code_prefix suffix coexist without collision
+        raw_1 = f"{SchoolAccessCodeService.CODE_PREFIX}-AAAA-BBBB-CCCC-XY79"
+        raw_2 = f"{SchoolAccessCodeService.CODE_PREFIX}-DDDD-EEEE-FFFF-XY79"
+        shared_prefix = f"{SchoolAccessCodeService.CODE_PREFIX}-...XY79"
+
+        with patch.object(
+            SchoolAccessCodeService,
+            "_generate_secure_code",
+            side_effect=[raw_1, raw_2],
+        ):
+            gen_1 = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+            gen_2 = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+
+        self.assertEqual(gen_1["code_prefix"], shared_prefix)
+        self.assertEqual(gen_2["code_prefix"], shared_prefix)
+        self.assertNotEqual(gen_1["id"], gen_2["id"])
+
+        val_1 = SchoolAccessCodeService.validate_public_access_code(raw_1)
+        val_2 = SchoolAccessCodeService.validate_public_access_code(raw_2)
+        self.assertEqual(val_1["code_prefix"], shared_prefix)
+        self.assertEqual(val_2["code_prefix"], shared_prefix)
 
 
 if __name__ == "__main__":

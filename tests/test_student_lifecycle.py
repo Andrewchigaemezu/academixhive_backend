@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from datetime import date, datetime, timezone
 from werkzeug.security import generate_password_hash
@@ -54,29 +58,9 @@ class TestStudentLifecycle(unittest.TestCase):
         cls.role_ict_admin = Role.query.filter_by(name="ICT_ADMIN").first()
         cls.role_teacher = Role.query.filter_by(name="TEACHER").first()
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="StudentLifecycle Academy A",
-            email="school_a_student_lifecycle@test.com",
-            phone="08081112001",
-            address="1 School A Way",
-            is_active=True,
-        )
-        cls.school_b = School(
-            name="StudentLifecycle Academy B",
-            email="school_b_student_lifecycle@test.com",
-            phone="08081112002",
-            address="2 School B Way",
-            is_active=True,
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
         cls.created_user_ids = []
 
-        # 3. Create users
-        # Super Admin
+        # 2. Create SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Student Lifecycle SuperAdmin",
             email="superadmin_student_lifecycle@test.com",
@@ -87,12 +71,29 @@ class TestStudentLifecycle(unittest.TestCase):
         )
         db.session.add(cls.user_super_admin)
         db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-        db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="StudentLifecycle Academy A",
+            email="school_a_student_lifecycle@test.com",
+            phone="08081112001",
+            address="1 School A Way",
+            is_active=True,
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="StudentLifecycle Academy B",
+            email="school_b_student_lifecycle@test.com",
+            phone="08081112002",
+            address="2 School B Way",
+            is_active=True,
+        )
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 3. Create school-bound users
         # ICT Admin for School A (holds edit_students)
         cls.user_ict_a = User(
             full_name="Student Lifecycle ICT A",

@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from contextlib import contextmanager
 from datetime import date
@@ -153,24 +157,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles missing in test database.")
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="RBAC Test School Alpha",
-            email="rbac_alpha@test.com",
-            phone="08099000001",
-            address="1 Alpha Way",
-        )
-        cls.school_b = School(
-            name="RBAC Test School Beta",
-            email="rbac_beta@test.com",
-            phone="08099000002",
-            address="2 Beta Way",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        # 3. Create test users
-        # Super Admin (platform-wide user, school_id=None)
+        # 2. Create Super Admin owner and isolated test schools
         cls.user_super_admin = User(
             full_name="RBAC Super Admin",
             email="superadmin_rbac@test.com",
@@ -179,6 +166,25 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="RBAC Test School Alpha",
+            email="rbac_alpha@test.com",
+            phone="08099000001",
+            address="1 Alpha Way",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="RBAC Test School Beta",
+            email="rbac_beta@test.com",
+            phone="08099000002",
+            address="2 Beta Way",
+        )
+
+        # 3. Create school-bound test users
         # Principal A (School Alpha)
         cls.user_principal_a = User(
             full_name="RBAC Principal Alpha",
@@ -206,10 +212,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
-        db.session.add_all([cls.user_super_admin, cls.user_principal_a, cls.user_principal_b, cls.user_teacher_a])
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
+        db.session.add_all([cls.user_principal_a, cls.user_principal_b, cls.user_teacher_a])
         db.session.flush()
 
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))

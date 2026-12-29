@@ -5,6 +5,10 @@ from flask import Blueprint, g, jsonify, request
 
 from app.integrations.ses import EmailConfigurationError, EmailDeliveryError
 from app.services.auth.decorators import auth_required
+from app.services.auth.school_access_code_service import (
+    ConflictError,
+    SchoolAccessCodeService,
+)
 from app.services.auth.school_registration_service import SchoolRegistrationService
 
 logger = logging.getLogger(__name__)
@@ -60,16 +64,11 @@ def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
         )
 
 
-# =============================================================================
-# Public Endpoints
-# =============================================================================
-
-
-@school_registration_bp.post("/school-registrations/send-verification-code")
-def send_verification_code():
+def _handle_application_submission():
     """
-    POST /api/school-registrations/send-verification-code
-    Public endpoint to request an email verification code for school registration.
+    Canonical handler used by both /school-registrations/apply and
+    /school-registrations/register. Always creates a PENDING application
+    with an atomic access-code reservation and never provisions directly.
     """
     try:
         _validate_no_query_params()
@@ -80,10 +79,89 @@ def send_verification_code():
     if data is None or not isinstance(data, dict):
         return jsonify({"error": "Request body must be a valid JSON object."}), 400
 
-    allowed_fields = {"applicant_email"}
+    allowed_fields = {
+        "school_name",
+        "school_email",
+        "school_phone",
+        "school_address",
+        "applicant_name",
+        "applicant_email",
+        "applicant_phone",
+        "verification_token",
+        "access_code",
+    }
     disallowed_keys = [k for k in data if k not in allowed_fields]
     if disallowed_keys:
         return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+
+    try:
+        application = SchoolRegistrationService.submit_application(data)
+        return jsonify(
+            SchoolRegistrationService.serialize_application(application, is_admin=False)
+        ), 201
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+# =============================================================================
+# Public Registration Endpoints (Access-Code + Verified Email -> Pending App)
+# =============================================================================
+
+
+@school_registration_bp.post("/school-registrations/validate-access-code")
+def validate_access_code():
+    """
+    POST /api/school-registrations/validate-access-code
+    Stage 2: Publicly validates an access code without reserving or redeeming it.
+    Never exposes issuer identity details, stored hashes, or plaintext codes.
+    """
+    try:
+        _validate_no_query_params()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    data = request.get_json(silent=True)
+    if data is None or not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+
+    allowed_fields = {"access_code"}
+    disallowed_keys = [k for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+
+    try:
+        result = SchoolAccessCodeService.validate_public_access_code(data.get("access_code"))
+        return jsonify(result), 200
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@school_registration_bp.post("/school-registrations/send-verification-code")
+def send_verification_code():
+    """
+    POST /api/school-registrations/send-verification-code
+    Stage 3A: Sends a principal email verification OTP after validating access_code.
+    """
+    try:
+        _validate_no_query_params()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    data = request.get_json(silent=True)
+    if data is None or not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+
+    allowed_fields = {"applicant_email", "access_code"}
+    disallowed_keys = [k for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+
+    if "access_code" not in data:
+        return jsonify({"error": "access_code is required."}), 400
 
     if "applicant_email" not in data:
         return jsonify({"error": "applicant_email is required."}), 400
@@ -94,7 +172,8 @@ def send_verification_code():
 
     try:
         SchoolRegistrationService.send_applicant_verification_code(
-            applicant_email=applicant_email.strip()
+            applicant_email=applicant_email.strip(),
+            access_code=data.get("access_code"),
         )
         return jsonify({
             "message": "Verification code sent successfully."
@@ -109,6 +188,42 @@ def send_verification_code():
         return jsonify({
             "error": "Failed to deliver verification email. Please try again later."
         }), 502
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@school_registration_bp.post("/school-registrations/verify-email")
+def verify_applicant_email():
+    """
+    POST /api/school-registrations/verify-email
+    Stage 3B: Verifies the principal email OTP and issues a bound verification token
+    for submitting school details under the same email and access code.
+    """
+    try:
+        _validate_no_query_params()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    data = request.get_json(silent=True)
+    if data is None or not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+
+    allowed_fields = {"applicant_email", "access_code", "verification_code"}
+    disallowed_keys = [k for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+
+    try:
+        result = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=data.get("applicant_email"),
+            access_code=data.get("access_code"),
+            verification_code=data.get("verification_code"),
+        )
+        return jsonify(result), 200
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -117,121 +232,30 @@ def send_verification_code():
 def submit_application():
     """
     POST /api/school-registrations/apply
-    Public endpoint to submit a school registration application.
+    Canonical public endpoint to submit a school registration application.
+    Requires valid access_code and verified principal email; reserves code atomically.
     """
-    try:
-        _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {
-        "school_name",
-        "school_email",
-        "school_phone",
-        "school_address",
-        "applicant_name",
-        "applicant_email",
-        "applicant_phone",
-        "verification_code",
-        "access_code",
-    }
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
-
-    try:
-        application = SchoolRegistrationService.submit_application(data)
-        return jsonify(
-            SchoolRegistrationService.serialize_application(application, is_admin=False)
-        ), 201
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    return _handle_application_submission()
 
 
 @school_registration_bp.post("/school-registrations/register")
 def register_school():
     """
     POST /api/school-registrations/register
-    Public endpoint to register a school directly using a valid Super Admin Access Code.
-    Atomically provisions School, Principal, and permanent Super Admin ownership.
+    Redirects through the exact canonical application submission lifecycle
+    (PENDING application + access-code reservation). Does not provision directly.
     """
-    try:
-        _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {
-        "school_name",
-        "school_email",
-        "school_phone",
-        "school_address",
-        "applicant_name",
-        "applicant_email",
-        "applicant_phone",
-        "verification_code",
-        "access_code",
-    }
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
-
-    raw_code = data.get("access_code")
-    if not raw_code or not isinstance(raw_code, str) or not raw_code.strip():
-        return jsonify({"error": "access_code is required."}), 400
-
-    try:
-        result = SchoolRegistrationService.register_school_with_access_code(data)
-        public_school = {
-            "id": result["school"]["id"],
-            "name": result["school"]["name"],
-            "email": result["school"]["email"],
-            "phone": result["school"]["phone"],
-            "address": result["school"]["address"],
-        }
-        public_principal = {
-            "id": result["principal"]["id"],
-            "full_name": result["principal"]["full_name"],
-            "email": result["principal"]["email"],
-            "phone": result["principal"]["phone"],
-            "school_id": result["principal"]["school_id"],
-            "is_active": result["principal"]["is_active"],
-        }
-        public_response = {
-            "registration_committed": result["registration_committed"],
-            "email_sent": result["email_sent"],
-            "application": result["application"],
-            "school": public_school,
-            "principal": public_principal,
-        }
-        if result.get("email_error"):
-            public_response["email_error"] = result["email_error"]
-
-        return jsonify(public_response), 201
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    return _handle_application_submission()
 
 
 # =============================================================================
-# Super Admin Endpoints
+# Super Admin Application Review Endpoints (Strictly Issuer-Scoped)
 # =============================================================================
 
 
 @school_registration_bp.get("/admin/school-registrations")
 @auth_required
 def list_applications():
-    """
-    GET /api/admin/school-registrations
-    Lists registration applications with optional status filter and bounded pagination.
-    Super Admin authorization enforced by service layer.
-    """
     allowed_params = {"status", "page", "per_page"}
     disallowed = [p for p in request.args if p not in allowed_params]
     if disallowed:
@@ -282,6 +306,8 @@ def list_applications():
 
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -289,10 +315,6 @@ def list_applications():
 @school_registration_bp.get("/admin/school-registrations/<int:application_id>")
 @auth_required
 def get_application(application_id: int):
-    """
-    GET /api/admin/school-registrations/<int:application_id>
-    Retrieves full administrative detail of a single registration application.
-    """
     try:
         _validate_no_query_params()
         _validate_optional_empty_json_body()
@@ -305,6 +327,8 @@ def get_application(application_id: int):
         ), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -312,10 +336,6 @@ def get_application(application_id: int):
 @school_registration_bp.post("/admin/school-registrations/<int:application_id>/approve")
 @auth_required
 def approve_application(application_id: int):
-    """
-    POST /api/admin/school-registrations/<int:application_id>/approve
-    Approves a pending registration application, provisioning School and Principal.
-    """
     try:
         _validate_no_query_params()
         _validate_optional_empty_json_body()
@@ -338,6 +358,8 @@ def approve_application(application_id: int):
             "email": school.email,
             "phone": school.phone,
             "address": school.address,
+            "owner_id": school.owner_id,
+            "access_code_id": school.access_code_id,
         }
 
         serialized_principal = {
@@ -361,6 +383,8 @@ def approve_application(application_id: int):
 
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -368,11 +392,6 @@ def approve_application(application_id: int):
 @school_registration_bp.post("/admin/school-registrations/<int:application_id>/reject")
 @auth_required
 def reject_application(application_id: int):
-    """
-    POST /api/admin/school-registrations/<int:application_id>/reject
-    Rejects a pending registration application with a mandatory rejection reason.
-    Applies silent rejection policy (no email dispatch).
-    """
     try:
         _validate_no_query_params()
     except ValueError as e:
@@ -406,6 +425,8 @@ def reject_application(application_id: int):
         }), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -413,10 +434,6 @@ def reject_application(application_id: int):
 @school_registration_bp.post("/admin/school-registrations/<int:application_id>/resend-credentials")
 @auth_required
 def resend_credentials(application_id: int):
-    """
-    POST /api/admin/school-registrations/<int:application_id>/resend-credentials
-    Resends temporary credentials for an approved application if password change is still pending.
-    """
     try:
         _validate_no_query_params()
         _validate_optional_empty_json_body()
@@ -440,5 +457,7 @@ def resend_credentials(application_id: int):
 
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

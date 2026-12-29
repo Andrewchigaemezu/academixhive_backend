@@ -1,26 +1,30 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import create_engine, UniqueConstraint, CheckConstraint, event, inspect
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import UniqueConstraint, create_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
 
 from app.extensions import db
-from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
-from app.models.school import School
-from app.models.user import User
-from app.models.school_registration_application import SchoolRegistrationApplication
-from app.models.verification_code import VerificationCode
-from app.models.user_role import UserRole
 from app.models.academic_session import AcademicSession
+from app.models.school import School
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 from app.models.school_class import SchoolClass
+from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.student import Student
 from app.models.subject import Subject
+from app.models.user import User
+from app.models.user_role import UserRole
+from app.models.verification_code import VerificationCode
 
 
 class TestSchoolAccessCodeModel(unittest.TestCase):
     """
-    Focused unit tests for SchoolAccessCode and SchoolAccessCodeRedemption models.
-    Operates strictly in an in-memory SQLite database, guaranteeing zero mutations to persistent databases.
+    In-memory SQLite unit tests for SchoolAccessCode, SchoolAccessCodeReservation,
+    SchoolAccessCodeRedemption, and strict School/Application constraints.
     """
 
     @classmethod
@@ -37,9 +41,10 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
             User.__table__,
             SchoolAccessCode.__table__,
             School.__table__,
-            SchoolRegistrationApplication.__table__,
-            SchoolAccessCodeRedemption.__table__,
             VerificationCode.__table__,
+            SchoolRegistrationApplication.__table__,
+            SchoolAccessCodeReservation.__table__,
+            SchoolAccessCodeRedemption.__table__,
             UserRole.__table__,
             AcademicSession.__table__,
             SchoolClass.__table__,
@@ -47,6 +52,7 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
             Subject.__table__,
         ]
         saved_indexes = {}
+        saved_fk_rules = {}
         for table in tables:
             problematic = {
                 idx
@@ -56,11 +62,17 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
             if problematic:
                 saved_indexes[table] = problematic
                 table.indexes.difference_update(problematic)
+            for fk in table.foreign_key_constraints:
+                if fk._create_rule is not None:
+                    saved_fk_rules[fk] = fk._create_rule
+                    fk._create_rule = None
 
         try:
             for t in tables:
                 t.create(cls.engine)
         finally:
+            for fk, rule in saved_fk_rules.items():
+                fk._create_rule = rule
             for table, idxs in saved_indexes.items():
                 table.indexes.update(idxs)
 
@@ -73,570 +85,558 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
         self.session.rollback()
         self.session.close()
 
-    def test_00_mapper_configuration_and_relationships_integrity(self):
-        """Verifies all SQLAlchemy models and relationships initialize without mapper errors and cascade configs are correct."""
-        school_mapper = inspect(School)
-        code_mapper = inspect(SchoolAccessCode)
-        app_mapper = inspect(SchoolRegistrationApplication)
+    def _make_issuer(self, email: str) -> User:
+        u = User(full_name="Issuer Admin", email=email, password_hash="pw", is_active=True)
+        self.session.add(u)
+        self.session.flush()
+        return u
 
-        # 1. School <-> Redemption relationship
-        self.assertIn("redemption", school_mapper.relationships)
-        school_red_rel = school_mapper.relationships["redemption"]
-        self.assertFalse(school_red_rel.uselist)
-        self.assertEqual(school_red_rel.passive_deletes, "all")
-        self.assertNotIn("delete-orphan", school_red_rel.cascade)
-
-        # 2. Code <-> Redemptions relationship
-        self.assertIn("redemptions", code_mapper.relationships)
-        code_red_rel = code_mapper.relationships["redemptions"]
-        self.assertEqual(code_red_rel.passive_deletes, "all")
-        self.assertNotIn("delete-orphan", code_red_rel.cascade)
-
-        # 3. Application <-> Redemption relationship
-        self.assertIn("redemption", app_mapper.relationships)
-        app_red_rel = app_mapper.relationships["redemption"]
-        self.assertFalse(app_red_rel.uselist)
-        self.assertTrue(app_red_rel.passive_deletes)
-        self.assertNotIn("delete-orphan", app_red_rel.cascade)
-
-    def test_01_code_hash_has_unique_constraint_without_duplicate_index(self):
-        """Verifies code_hash unique constraint is present and column index is not redundantly duplicated."""
-        table = SchoolAccessCode.__table__
-        # Column index is False
-        self.assertFalse(table.c.code_hash.index)
-
-        # Unique constraint is present
-        uq_names = [uq.name for uq in table.constraints if hasattr(uq, "columns") and "code_hash" in [col.name for col in uq.columns]]
-        self.assertIn("uq_school_access_codes_code_hash", uq_names)
-
-    def test_02_is_expired_handles_naive_and_aware_datetimes_safely(self):
-        """Verifies is_expired safely handles None, naive datetimes, and aware datetimes with offsets."""
+    def _make_code(self, issuer: User, suffix: str, status=SchoolAccessCode.STATUS_ACTIVE) -> SchoolAccessCode:
         code = SchoolAccessCode(
-            code_hash="test_hash_1",
-            code_prefix="DONEC-1234...5678",
-            issuer_id=1,
-            max_uses=1,
+            code_hash=f"hash_{suffix}".ljust(64, "0")[:64],
+            code_prefix=f"ACADEMIX-{suffix}",
+            issuer_id=issuer.id,
+            status=status,
         )
+        self.session.add(code)
+        self.session.flush()
+        return code
 
-        # 1. None
-        code.expires_at = None
-        self.assertFalse(code.is_expired)
+    def _make_vc(self, email: str) -> VerificationCode:
+        vc = VerificationCode(
+            email=email,
+            code_hash="vc_hash",
+            purpose="school_registration",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+            used_at=datetime.now(timezone.utc),
+        )
+        self.session.add(vc)
+        self.session.flush()
+        return vc
 
-        # 2. Naive future
-        code.expires_at = datetime.now() + timedelta(days=2)
-        self.assertFalse(code.is_expired)
+    def _make_app(self, code: SchoolAccessCode, vc: VerificationCode, suffix: str, status="PENDING") -> SchoolRegistrationApplication:
+        now = datetime.now(timezone.utc)
+        app = SchoolRegistrationApplication(
+            school_name=f"School {suffix}",
+            school_email=f"school_{suffix}@test.com",
+            school_phone="08011112222",
+            school_address="1 Street",
+            applicant_name="Applicant",
+            applicant_email=vc.email,
+            applicant_phone="08033334444",
+            access_code_id=code.id,
+            verification_code_id=vc.id,
+            principal_email_verified=True,
+            principal_email_verified_at=now,
+            status=status,
+        )
+        self.session.add(app)
+        self.session.flush()
+        return app
 
-        # 3. Naive past
-        code.expires_at = datetime.now() - timedelta(days=2)
-        self.assertTrue(code.is_expired)
+    def test_00_mapper_configuration_and_no_multi_use_columns(self):
+        ac_cols = set(SchoolAccessCode.__table__.c.keys())
+        self.assertNotIn("max_uses", ac_cols)
+        self.assertNotIn("times_redeemed", ac_cols)
+        self.assertNotIn("last_redeemed_at", ac_cols)
+        self.assertIn("reserved_at", ac_cols)
+        self.assertIn("redeemed_at", ac_cols)
 
-        # 4. Aware UTC future
-        code.expires_at = datetime.now(timezone.utc) + timedelta(days=2)
-        self.assertFalse(code.is_expired)
+        school_mapper = inspect(School)
+        self.assertIn("redemption", school_mapper.relationships)
+        self.assertFalse(school_mapper.relationships["redemption"].uselist)
+        self.assertEqual(school_mapper.relationships["redemption"].passive_deletes, "all")
 
-        # 5. Aware UTC past
-        code.expires_at = datetime.now(timezone.utc) - timedelta(days=2)
-        self.assertTrue(code.is_expired)
+    def test_01_database_check_constraints_for_single_use_states(self):
+        table = SchoolAccessCode.__table__
+        checks = {c.name: str(c.sqltext) for c in table.constraints if hasattr(c, "sqltext")}
+        self.assertIn("ck_school_access_codes_status_valid", checks)
+        for state in ("ACTIVE", "RESERVED", "REDEEMED", "REVOKED", "EXPIRED"):
+            self.assertIn(state, checks["ck_school_access_codes_status_valid"])
+        self.assertNotIn("EXHAUSTED", checks["ck_school_access_codes_status_valid"])
 
-        # 6. Aware with non-UTC offset (e.g., Africa/Lagos UTC+1)
-        lagos_tz = timezone(timedelta(hours=1))
-        code.expires_at = datetime.now(lagos_tz) + timedelta(hours=5)
-        self.assertFalse(code.is_expired)
-
-        code.expires_at = datetime.now(lagos_tz) - timedelta(hours=5)
-        self.assertTrue(code.is_expired)
-
-    def test_03_is_eligible_evaluates_active_not_revoked_not_expired_under_limit(self):
-        """Verifies is_eligible reflects status, revocation, expiration, and usage limits."""
+    def test_02_is_eligible_single_use_states(self):
         code = SchoolAccessCode(
-            code_hash="test_hash_2",
-            code_prefix="DONEC-2345...6789",
+            code_hash="e" * 64,
+            code_prefix="ACADEMIX-ELIG",
             issuer_id=1,
             status=SchoolAccessCode.STATUS_ACTIVE,
-            max_uses=2,
-            times_redeemed=0,
             expires_at=datetime.now(timezone.utc) + timedelta(days=1),
         )
         self.assertTrue(code.is_eligible)
 
-        # Revoked status
-        code.status = SchoolAccessCode.STATUS_REVOKED
-        self.assertFalse(code.is_eligible)
+        for non_active in (
+            SchoolAccessCode.STATUS_RESERVED,
+            SchoolAccessCode.STATUS_REDEEMED,
+            SchoolAccessCode.STATUS_REVOKED,
+            SchoolAccessCode.STATUS_EXPIRED,
+        ):
+            code.status = non_active
+            self.assertFalse(code.is_eligible)
+
         code.status = SchoolAccessCode.STATUS_ACTIVE
-
-        # Revoked timestamp set
-        code.revoked_at = datetime.now(timezone.utc)
-        self.assertFalse(code.is_eligible)
-        code.revoked_at = None
-
-        # Expired
         code.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         self.assertFalse(code.is_eligible)
-        code.expires_at = datetime.now(timezone.utc) + timedelta(days=1)
 
-        # Exhausted by times_redeemed
-        code.times_redeemed = 2
-        self.assertFalse(code.is_eligible)
+    def test_03_school_rejects_null_owner_null_code_and_mismatched_owner(self):
+        issuer_a = self._make_issuer("issuer_a@test.com")
+        issuer_b = self._make_issuer("issuer_b@test.com")
+        code_a = self._make_code(issuer_a, "c03")
 
-        # Exhausted by status
-        code.times_redeemed = 1
-        code.status = SchoolAccessCode.STATUS_EXHAUSTED
-        self.assertFalse(code.is_eligible)
-
-    def test_04_database_check_constraints_retained(self):
-        """Verifies database constraints for status, max_uses, times_redeemed, and usage ceiling."""
-        table = SchoolAccessCode.__table__
-        check_constraints = {
-            c.name: str(c.sqltext)
-            for c in table.constraints
-            if hasattr(c, "sqltext")
-        }
-        self.assertIn("ck_school_access_codes_status_valid", check_constraints)
-        self.assertIn("ck_school_access_codes_max_uses_positive", check_constraints)
-        self.assertIn("ck_school_access_codes_times_redeemed_non_negative", check_constraints)
-        self.assertIn("ck_school_access_codes_times_redeemed_lte_max_uses", check_constraints)
-
-        self.assertIn("status IN ('ACTIVE', 'EXHAUSTED', 'REVOKED', 'EXPIRED')", check_constraints["ck_school_access_codes_status_valid"])
-        self.assertIn("max_uses > 0", check_constraints["ck_school_access_codes_max_uses_positive"])
-        self.assertIn("times_redeemed >= 0", check_constraints["ck_school_access_codes_times_redeemed_non_negative"])
-        self.assertIn("times_redeemed <= max_uses", check_constraints["ck_school_access_codes_times_redeemed_lte_max_uses"])
-
-    def test_05_redemption_uniqueness_and_optional_application(self):
-        """Verifies that SchoolAccessCodeRedemption enforces school and application uniqueness while supporting multiple NULL applications."""
-        table = SchoolAccessCodeRedemption.__table__
-        # 1. school_id unique constraint present
-        uq_constraints = [c for c in table.constraints if isinstance(c, UniqueConstraint)]
-        uq_names = [c.name for c in uq_constraints]
-        self.assertIn("uq_school_access_code_redemptions_school_id", uq_names)
-        self.assertIn("uq_school_access_code_redemptions_application_id", uq_names)
-
-        # 2. Standalone column indexes removed to avoid duplication
-        self.assertFalse(table.c.school_id.index)
-        self.assertFalse(table.c.application_id.index)
-
-        # 3. Composite index ix_school_access_code_redemptions_code_redeemed_at is present
-        index_names = [idx.name for idx in table.indexes]
-        self.assertIn("ix_school_access_code_redemptions_code_redeemed_at", index_names)
-
-        # 4. Verify multiple NULL applications are supported under the unique constraint
-        issuer = User(full_name="Admin", email="adm_uq@donec.test", password_hash="pw")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_uq_test",
-            code_prefix="DONEC-UQ...0001",
-            issuer_id=issuer.id,
-            max_uses=5,
+        # 1. Null owner_id
+        s_null_owner = School(
+            name="No Owner", email="noowner@test.com", phone="0801", address="A",
+            owner_id=None, access_code_id=code_a.id,
         )
-        self.session.add(code)
-        self.session.flush()
-
-        sch1 = School(name="UQ School 1", email="uqs1@donec.test", phone="0801", address="Addr 1", owner_id=issuer.id)
-        sch2 = School(name="UQ School 2", email="uqs2@donec.test", phone="0802", address="Addr 2", owner_id=issuer.id)
-        self.session.add_all([sch1, sch2])
-        self.session.flush()
-
-        # Both have application_id=None -> must succeed
-        r1 = SchoolAccessCodeRedemption(access_code_id=code.id, school_id=sch1.id, application_id=None, redeemed_by_applicant_email="a1@test.com")
-        r2 = SchoolAccessCodeRedemption(access_code_id=code.id, school_id=sch2.id, application_id=None, redeemed_by_applicant_email="a2@test.com")
-        self.session.add_all([r1, r2])
-        self.session.flush()
-
-        # 5. Verify duplicate application_id is rejected by unique constraint
-        app = SchoolRegistrationApplication(
-            school_name="UQ School 3", school_email="uqs3@donec.test", school_phone="0803",
-            school_address="Addr 3", applicant_name="App 3", applicant_email="app3@test.com", applicant_phone="0803"
-        )
-        sch3 = School(name="UQ School 3", email="uqs3@donec.test", phone="0803", address="Addr 3", owner_id=issuer.id)
-        sch4 = School(name="UQ School 4", email="uqs4@donec.test", phone="0804", address="Addr 4", owner_id=issuer.id)
-        self.session.add_all([app, sch3, sch4])
-        self.session.flush()
-
-        r3 = SchoolAccessCodeRedemption(access_code_id=code.id, school_id=sch3.id, application_id=app.id, redeemed_by_applicant_email="app3@test.com")
-        self.session.add(r3)
-        self.session.flush()
-
-        # Duplicate application_id on sch4 must raise IntegrityError
-        r4 = SchoolAccessCodeRedemption(access_code_id=code.id, school_id=sch4.id, application_id=app.id, redeemed_by_applicant_email="app4@test.com")
-        self.session.add(r4)
+        self.session.add(s_null_owner)
         with self.assertRaises(IntegrityError):
             self.session.flush()
         self.session.rollback()
 
-    def test_06_relationships_and_backrefs(self):
-        """Verifies ORM relationships between SchoolAccessCode, Redemptions, School, and Applications."""
-        # Create Super Admin issuer
-        issuer = User(
-            full_name="Super Admin",
-            email="admin@donec.test",
-            password_hash="hashed_pw",
-        )
-        self.session.add(issuer)
-        self.session.flush()
+        issuer_a = self._make_issuer("issuer_a2@test.com")
+        issuer_b = self._make_issuer("issuer_b2@test.com")
+        code_a = self._make_code(issuer_a, "c03b")
 
-        # Create code
-        code = SchoolAccessCode(
-            code_hash="test_hash_rel",
-            code_prefix="DONEC-REL...1234",
-            issuer_id=issuer.id,
-            status=SchoolAccessCode.STATUS_ACTIVE,
-            max_uses=2,
+        # 2. Null access_code_id
+        s_null_code = School(
+            name="No Code", email="nocode@test.com", phone="0801", address="A",
+            owner_id=issuer_a.id, access_code_id=None,
         )
-        self.session.add(code)
-        self.session.flush()
+        self.session.add(s_null_code)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-        # Create School owned by issuer
-        school = School(
-            name="Test Grammar School",
-            email="grammar@donec.test",
-            phone="08012345678",
-            address="123 Education Lane",
-            owner_id=issuer.id,
+        issuer_a = self._make_issuer("issuer_a3@test.com")
+        issuer_b = self._make_issuer("issuer_b3@test.com")
+        code_a = self._make_code(issuer_a, "c03c")
+
+        # 3. Mismatched owner_id != code.issuer_id rejected by composite FK!
+        s_mismatch = School(
+            name="Mismatch Owner", email="mismatch@test.com", phone="0801", address="A",
+            owner_id=issuer_b.id, access_code_id=code_a.id,
+        )
+        self.session.add(s_mismatch)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
+
+    def test_04_reservation_partial_unique_index_and_redemption_uniqueness(self):
+        issuer = self._make_issuer("res_issuer@test.com")
+        code = self._make_code(issuer, "r04")
+        vc1 = self._make_vc("app1@test.com")
+        vc2 = self._make_vc("app2@test.com")
+        app1 = self._make_app(code, vc1, "r1")
+        app2 = self._make_app(code, vc2, "r2")
+
+        res1 = SchoolAccessCodeReservation(
             access_code_id=code.id,
+            application_id=app1.id,
+            applicant_email=vc1.email,
+            status=SchoolAccessCodeReservation.STATUS_ACTIVE,
         )
-        self.session.add(school)
+        self.session.add(res1)
         self.session.flush()
 
-        # Create application
-        app = SchoolRegistrationApplication(
-            school_name="Test Grammar School",
-            school_email="grammar@donec.test",
-            school_phone="08012345678",
-            school_address="123 Education Lane",
-            applicant_name="Principal User",
-            applicant_email="principal@donec.test",
-            applicant_phone="08087654321",
-            status="APPROVED",
+        # Second ACTIVE reservation for same access code fails at DB level
+        res2 = SchoolAccessCodeReservation(
             access_code_id=code.id,
+            application_id=app2.id,
+            applicant_email=vc2.email,
+            status=SchoolAccessCodeReservation.STATUS_ACTIVE,
         )
-        self.session.add(app)
-        self.session.flush()
+        self.session.add(res2)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-        # Create Redemption
-        redemption = SchoolAccessCodeRedemption(
-            access_code_id=code.id,
-            school_id=school.id,
-            application_id=app.id,
-            redeemed_by_applicant_email="principal@donec.test",
+        # Converting res1 still blocks a second ACTIVE reservation for the same code
+        issuer_c = self._make_issuer("res_issuer_c@test.com")
+        code_c = self._make_code(issuer_c, "r04c")
+        vc_c1 = self._make_vc("app_c1@test.com")
+        vc_c2 = self._make_vc("app_c2@test.com")
+        app_c1 = self._make_app(code_c, vc_c1, "rc1")
+        app_c2 = self._make_app(code_c, vc_c2, "rc2")
+        res_c1 = SchoolAccessCodeReservation(
+            access_code_id=code_c.id,
+            application_id=app_c1.id,
+            applicant_email=vc_c1.email,
+            status=SchoolAccessCodeReservation.STATUS_CONVERTED,
+            converted_at=datetime.now(timezone.utc),
         )
-        self.session.add(redemption)
+        self.session.add(res_c1)
         self.session.flush()
 
-        # Test backrefs
-        self.assertEqual(len(code.redemptions), 1)
-        self.assertEqual(code.redemptions[0].school_id, school.id)
-        self.assertEqual(school.redemption.id, redemption.id)
-        self.assertEqual(app.redemption.id, redemption.id)
-        self.assertEqual(code.issuer.id, issuer.id)
-
-    def test_07_revocation_does_not_delete_redemptions_or_alter_school_ownership(self):
-        """Verifies ordinary code revocation preserves redemption records and School.owner_id."""
-        issuer = User(full_name="Admin", email="issuer@donec.test", password_hash="hash")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_rev",
-            code_prefix="DONEC-REV...0001",
-            issuer_id=issuer.id,
-            status=SchoolAccessCode.STATUS_ACTIVE,
-            max_uses=1,
-            times_redeemed=1,
+        res_c2 = SchoolAccessCodeReservation(
+            access_code_id=code_c.id,
+            application_id=app_c2.id,
+            applicant_email=vc_c2.email,
+            status=SchoolAccessCodeReservation.STATUS_ACTIVE,
         )
-        self.session.add(code)
-        self.session.flush()
+        self.session.add(res_c2)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-        school = School(
-            name="School After Revocation",
-            email="rev_test@donec.test",
-            phone="08000000000",
-            address="Street",
-            owner_id=issuer.id,
-            access_code_id=code.id,
+        # Reservation with mismatched application.access_code_id is rejected by composite FK
+        issuer_d = self._make_issuer("res_issuer_d@test.com")
+        code_d1 = self._make_code(issuer_d, "r04d1")
+        code_d2 = self._make_code(issuer_d, "r04d2")
+        vc_d = self._make_vc("app_d@test.com")
+        app_d = self._make_app(code_d1, vc_d, "rd1")
+        res_mismatch = SchoolAccessCodeReservation(
+            access_code_id=code_d2.id,
+            application_id=app_d.id,
+            applicant_email=vc_d.email,
+            status=SchoolAccessCodeReservation.STATUS_ACTIVE,
         )
-        self.session.add(school)
-        self.session.flush()
+        self.session.add(res_mismatch)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-        redemption = SchoolAccessCodeRedemption(
-            access_code_id=code.id,
-            school_id=school.id,
-            redeemed_by_applicant_email="applicant@donec.test",
-        )
-        self.session.add(redemption)
-        self.session.flush()
-
-        # Revoke the code
-        code.status = SchoolAccessCode.STATUS_REVOKED
-        code.revoked_at = datetime.now(timezone.utc)
-        code.revocation_reason = "Security test revocation."
-        self.session.flush()
-
-        # Verify redemption and school ownership survive untouched
-        self.assertEqual(len(code.redemptions), 1)
-        self.assertEqual(code.redemptions[0].id, redemption.id)
-        self.assertEqual(school.owner_id, issuer.id)
-        self.assertEqual(school.access_code_id, code.id)
-
-    def test_08_orm_school_deletion_cascades_without_nulling_school_id(self):
-        """Verifies that deleting a School with loaded redemption cascades and deletes redemption without attempting to set school_id to NULL."""
-        issuer = User(full_name="Admin", email="del_adm@donec.test", password_hash="hash")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_del_test",
-            code_prefix="DONEC-DEL...0001",
-            issuer_id=issuer.id,
-        )
-        self.session.add(code)
-        self.session.flush()
-
-        school = School(
-            name="Deletion Test School",
-            email="del_school@donec.test",
-            phone="08011112222",
-            address="Cascade Ave",
-            owner_id=issuer.id,
-            access_code_id=code.id,
-        )
-        self.session.add(school)
-        self.session.flush()
-
-        redemption = SchoolAccessCodeRedemption(
-            access_code_id=code.id,
-            school_id=school.id,
-            redeemed_by_applicant_email="applicant@donec.test",
-        )
-        self.session.add(redemption)
-        self.session.flush()
-
-        redemption_id = redemption.id
-
-        # Access relationship so it is loaded in the ORM session
-        self.assertEqual(school.redemption.id, redemption_id)
-
-        # Deleting school must follow database cascade and NOT fail with NOT NULL constraint violation on school_id
-        self.session.delete(school)
-        self.session.commit()
-
-        # Verify redemption was deleted from database by foreign key cascade
-        s2 = self.Session()
-        try:
-            remaining_redemption = s2.get(SchoolAccessCodeRedemption, redemption_id)
-            self.assertIsNone(remaining_redemption)
-        finally:
-            s2.close()
-
-    def test_09_orm_school_deletion_with_unloaded_redemption_passive_deletes(self):
-        """Verifies that deleting a School with unloaded redemption uses passive_deletes without attempting to null or load."""
-        issuer = User(full_name="Admin", email="pass_adm@donec.test", password_hash="hash")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_pass_test",
-            code_prefix="DONEC-PAS...0001",
-            issuer_id=issuer.id,
-        )
-        self.session.add(code)
-        self.session.flush()
-
-        school = School(
-            name="Passive Delete School",
-            email="passive_school@donec.test",
-            phone="08022223333",
-            address="Passive Way",
-            owner_id=issuer.id,
-            access_code_id=code.id,
-        )
-        self.session.add(school)
-        self.session.flush()
-
-        redemption = SchoolAccessCodeRedemption(
-            access_code_id=code.id,
-            school_id=school.id,
-            redeemed_by_applicant_email="applicant@donec.test",
-        )
-        self.session.add(redemption)
-        self.session.flush()
-        self.session.commit()
-
-        # In a new session, load school without loading redemption
-        s2 = self.Session()
-        try:
-            school_to_delete = s2.get(School, school.id)
-            # Delete without accessing school_to_delete.redemption
-            s2.delete(school_to_delete)
-            # Must succeed without error
-            s2.flush()
-        finally:
-            s2.rollback()
-            s2.close()
-
-    def test_10_removing_redemption_from_orm_relationship_does_not_silently_delete_it(self):
-        """Verifies that disassociating or removing a redemption from an ORM relationship does not silently delete the record."""
-        issuer = User(full_name="Admin", email="dis_adm@donec.test", password_hash="hash")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_dis_test",
-            code_prefix="DONEC-DIS...0001",
-            issuer_id=issuer.id,
-            max_uses=2,
-        )
-        self.session.add(code)
-        self.session.flush()
-
-        school = School(
-            name="Disassociate School",
-            email="dis_school@donec.test",
-            phone="08033334444",
-            address="Disassociation Blvd",
-            owner_id=issuer.id,
-            access_code_id=code.id,
-        )
-        self.session.add(school)
-        self.session.flush()
-
-        redemption = SchoolAccessCodeRedemption(
-            access_code_id=code.id,
-            school_id=school.id,
-            redeemed_by_applicant_email="applicant@donec.test",
-        )
-        self.session.add(redemption)
-        self.session.flush()
-        redemption_id = redemption.id
-
-        # 1. Removing from code.redemptions collection must not delete redemption from session
-        self.assertIn(redemption, code.redemptions)
-        code.redemptions.remove(redemption)
-        self.assertNotIn(redemption, self.session.deleted)
-        # Re-attach
-        code.redemptions.append(redemption)
-
-        # 2. Setting school.redemption = None must not mark redemption as deleted orphan
-        self.assertEqual(school.redemption.id, redemption_id)
-        school.redemption = None
-        self.assertNotIn(redemption, self.session.deleted)
-
-    def test_11_deleting_application_sets_application_id_null_and_retains_redemption(self):
-        """Verifies that deleting an application follows ON DELETE SET NULL, preserving the redemption and clearing application_id."""
-        issuer = User(full_name="Admin", email="app_del_adm@donec.test", password_hash="hash")
-        self.session.add(issuer)
-        self.session.flush()
-
-        code = SchoolAccessCode(
-            code_hash="hash_app_del_test",
-            code_prefix="DONEC-APD...0001",
-            issuer_id=issuer.id,
-        )
-        self.session.add(code)
-        self.session.flush()
-
-        school = School(
-            name="App Delete School",
-            email="app_del_school@donec.test",
-            phone="08044445555",
-            address="Application Ave",
-            owner_id=issuer.id,
-            access_code_id=code.id,
-        )
-        self.session.add(school)
-        self.session.flush()
-
-        app = SchoolRegistrationApplication(
-            school_name="App Delete School",
-            school_email="app_del_school@donec.test",
-            school_phone="08044445555",
-            school_address="Application Ave",
+    def test_05_redemption_requires_application_and_enforces_one_per_code(self):
+        issuer = self._make_issuer("red_issuer@test.com")
+        code = self._make_code(issuer, "red05")
+        vc1 = self._make_vc("p1@test.com")
+        vc2 = self._make_vc("p2@test.com")
+        now = datetime.now(timezone.utc)
+        app1 = SchoolRegistrationApplication(
+            school_name="School d1",
+            school_email="school_d1@test.com",
+            school_phone="08011112222",
+            school_address="1 Street",
             applicant_name="Applicant",
-            applicant_email="applicant@donec.test",
-            applicant_phone="08044445555",
-            status="APPROVED",
+            applicant_email=vc1.email,
+            applicant_phone="08033334444",
             access_code_id=code.id,
+            verification_code_id=vc1.id,
+            principal_email_verified=True,
+            principal_email_verified_at=now,
+            status=SchoolRegistrationApplication.STATUS_PENDING,
         )
-        self.session.add(app)
+        self.session.add(app1)
+        self.session.flush()
+        sch1 = School(
+            name="S1", email="s1@test.com", phone="0801", address="1",
+            owner_id=issuer.id, access_code_id=code.id,
+        )
+        self.session.add(sch1)
         self.session.flush()
 
-        redemption = SchoolAccessCodeRedemption(
+        # NULL application_id rejected
+        r_null = SchoolAccessCodeRedemption(
+            access_code_id=code.id, school_id=sch1.id, application_id=None,
+            redeemed_by_applicant_email="p1@test.com",
+        )
+        self.session.add(r_null)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
+
+        issuer = self._make_issuer("red_issuer2@test.com")
+        code = self._make_code(issuer, "red05b")
+        vc1 = self._make_vc("p1b@test.com")
+        app1 = self._make_app(code, vc1, "d1b", status="PENDING")
+        sch1 = School(
+            name="S1b", email="s1b@test.com", phone="0801", address="1",
+            owner_id=issuer.id, access_code_id=code.id,
+        )
+        self.session.add(sch1)
+        self.session.flush()
+
+        r1 = SchoolAccessCodeRedemption(
+            access_code_id=code.id, school_id=sch1.id, application_id=app1.id,
+            redeemed_by_applicant_email="p1b@test.com",
+        )
+        self.session.add(r1)
+        self.session.flush()
+
+        # Second school with same access code fails at schools.access_code_id unique constraint
+        sch2 = School(
+            name="S2b", email="s2b@test.com", phone="0802", address="2",
+            owner_id=issuer.id, access_code_id=code.id,
+        )
+        self.session.add(sch2)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+
+    def test_06_application_verification_and_state_check_constraints(self):
+        # principal_email_verified has no silent ORM default
+        self.assertIsNone(SchoolRegistrationApplication.__table__.c.principal_email_verified.default)
+
+        issuer = self._make_issuer("app_chk@test.com")
+        code = self._make_code(issuer, "ac06")
+        vc1 = self._make_vc("app_chk1@test.com")
+        now = datetime.now(timezone.utc)
+
+        # 1. Omitting principal_email_verified fails at DB level
+        app_unverified = SchoolRegistrationApplication(
+            school_name="Unverified",
+            school_email="unv@test.com",
+            school_phone="0801",
+            school_address="A",
+            applicant_name="P",
+            applicant_email=vc1.email,
+            applicant_phone="0802",
             access_code_id=code.id,
-            school_id=school.id,
-            application_id=app.id,
-            redeemed_by_applicant_email="applicant@donec.test",
+            verification_code_id=vc1.id,
+            principal_email_verified_at=now,
+            status=SchoolRegistrationApplication.STATUS_PENDING,
         )
-        self.session.add(redemption)
+        self.session.add(app_unverified)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
+
+        # 2. principal_email_verified=False fails check constraint
+        issuer = self._make_issuer("app_chk2@test.com")
+        code = self._make_code(issuer, "ac06b")
+        vc2 = self._make_vc("app_chk2b@test.com")
+        app_false = SchoolRegistrationApplication(
+            school_name="FalseVerified",
+            school_email="fv@test.com",
+            school_phone="0801",
+            school_address="A",
+            applicant_name="P",
+            applicant_email=vc2.email,
+            applicant_phone="0802",
+            access_code_id=code.id,
+            verification_code_id=vc2.id,
+            principal_email_verified=False,
+            principal_email_verified_at=now,
+            status=SchoolRegistrationApplication.STATUS_PENDING,
+        )
+        self.session.add(app_false)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
+
+        # 3. PENDING application cannot carry provisioned school or reviewer metadata
+        issuer = self._make_issuer("app_chk3@test.com")
+        code = self._make_code(issuer, "ac06c")
+        vc3 = self._make_vc("app_chk3b@test.com")
+        app_bad_pending = SchoolRegistrationApplication(
+            school_name="BadPending",
+            school_email="bp@test.com",
+            school_phone="0801",
+            school_address="A",
+            applicant_name="P",
+            applicant_email=vc3.email,
+            applicant_phone="0802",
+            access_code_id=code.id,
+            verification_code_id=vc3.id,
+            principal_email_verified=True,
+            principal_email_verified_at=now,
+            status=SchoolRegistrationApplication.STATUS_PENDING,
+            reviewed_by_user_id=issuer.id,
+            reviewed_at=now,
+        )
+        self.session.add(app_bad_pending)
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
+
+        # 4. APPROVED application cannot carry rejection_reason, omit provisioned refs, or lack reviewer metadata
+        issuer = self._make_issuer("app_chk4@test.com")
+        code = self._make_code(issuer, "ac06d")
+        vc4 = self._make_vc("app_chk4b@test.com")
+        sch4 = School(
+            name="Sch4", email="sch4@test.com", phone="0801", address="A",
+            owner_id=issuer.id, access_code_id=code.id,
+        )
+        self.session.add(sch4)
         self.session.flush()
-        redemption_id = redemption.id
-        app_id = app.id
-
-        # Case A: Deleting application when redemption is loaded in session
-        self.assertEqual(app.redemption.id, redemption_id)
-        self.session.delete(app)
+        principal4 = User(school_id=sch4.id, full_name="P4", email="p4_chk@test.com", password_hash="pw", is_active=True)
+        self.session.add(principal4)
         self.session.flush()
 
-        # Redemption survives, application_id set to None
-        loaded_redemption = self.session.get(SchoolAccessCodeRedemption, redemption_id)
-        self.assertIsNotNone(loaded_redemption)
-        self.assertIsNone(loaded_redemption.application_id)
-        self.session.commit()
-
-        # Case B: In a new session with an unloaded redemption, DB foreign key ON DELETE SET NULL works
-        s2 = self.Session()
-        try:
-            app2 = SchoolRegistrationApplication(
-                school_name="App Delete School 2",
-                school_email="app_del2@donec.test",
-                school_phone="08055556666",
-                school_address="Application St",
-                applicant_name="Applicant 2",
-                applicant_email="applicant2@donec.test",
-                applicant_phone="08055556666",
-                status="APPROVED",
+        for bad_kwargs in (
+            {
+                "status": SchoolRegistrationApplication.STATUS_APPROVED,
+                "created_school_id": sch4.id,
+                "created_principal_id": principal4.id,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+                "rejection_reason": "Should not be allowed",
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_APPROVED,
+                "created_school_id": None,
+                "created_principal_id": principal4.id,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_APPROVED,
+                "created_school_id": sch4.id,
+                "created_principal_id": None,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_APPROVED,
+                "created_school_id": sch4.id,
+                "created_principal_id": principal4.id,
+                "reviewed_by_user_id": None,
+                "reviewed_at": None,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_PENDING,
+                "created_school_id": sch4.id,
+                "created_principal_id": None,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_REJECTED,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+                "rejection_reason": None,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_REJECTED,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+                "rejection_reason": "   ",
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_REJECTED,
+                "reviewed_by_user_id": issuer.id,
+                "reviewed_at": now,
+                "rejection_reason": "Valid reason",
+                "created_school_id": sch4.id,
+            },
+            {
+                "status": SchoolRegistrationApplication.STATUS_REJECTED,
+                "reviewed_by_user_id": None,
+                "reviewed_at": now,
+                "rejection_reason": "Missing reviewer",
+            },
+        ):
+            app_invalid = SchoolRegistrationApplication(
+                school_name="BadApp",
+                school_email="badapp_chk@test.com",
+                school_phone="0801",
+                school_address="A",
+                applicant_name="P",
+                applicant_email=vc4.email,
+                applicant_phone="0802",
                 access_code_id=code.id,
+                verification_code_id=vc4.id,
+                principal_email_verified=True,
+                principal_email_verified_at=now,
+                **bad_kwargs,
             )
-            s2.add(app2)
-            s2.flush()
+            self.session.add(app_invalid)
+            with self.assertRaises(IntegrityError):
+                self.session.flush()
+            self.session.rollback()
 
-            sch2 = School(
-                name="App Delete School 2",
-                email="app_del2@donec.test",
-                phone="08055556666",
-                address="Application St",
-                owner_id=issuer.id,
-                access_code_id=code.id,
+    def test_07_reservation_terminal_timestamp_constraints(self):
+        now = datetime.now(timezone.utc)
+
+        # 1. RELEASED without released_at -> rejected
+        issuer1 = self._make_issuer("res_ts_issuer1@test.com")
+        code_rel_bad = self._make_code(issuer1, "rt01")
+        vc_rel_bad = self._make_vc("rt01@test.com")
+        app_rel_bad = self._make_app(code_rel_bad, vc_rel_bad, "rt01")
+        self.session.add(
+            SchoolAccessCodeReservation(
+                access_code_id=code_rel_bad.id,
+                application_id=app_rel_bad.id,
+                applicant_email=vc_rel_bad.email,
+                status=SchoolAccessCodeReservation.STATUS_RELEASED,
+                released_at=None,
             )
-            s2.add(sch2)
-            s2.flush()
+        )
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-            r2 = SchoolAccessCodeRedemption(
-                access_code_id=code.id,
-                school_id=sch2.id,
-                application_id=app2.id,
-                redeemed_by_applicant_email="applicant2@donec.test",
+        # 2. RELEASED with released_at -> accepted
+        issuer2 = self._make_issuer("res_ts_issuer2@test.com")
+        code_rel_ok = self._make_code(issuer2, "rt02")
+        vc_rel_ok = self._make_vc("rt02@test.com")
+        app_rel_ok = self._make_app(code_rel_ok, vc_rel_ok, "rt02")
+        res_rel_ok = SchoolAccessCodeReservation(
+            access_code_id=code_rel_ok.id,
+            application_id=app_rel_ok.id,
+            applicant_email=vc_rel_ok.email,
+            status=SchoolAccessCodeReservation.STATUS_RELEASED,
+            released_at=now,
+        )
+        self.session.add(res_rel_ok)
+        self.session.flush()
+        self.assertEqual(res_rel_ok.status, SchoolAccessCodeReservation.STATUS_RELEASED)
+
+        # 3. CONVERTED without converted_at -> rejected
+        code_conv_bad = self._make_code(issuer2, "rt03")
+        vc_conv_bad = self._make_vc("rt03@test.com")
+        app_conv_bad = self._make_app(code_conv_bad, vc_conv_bad, "rt03")
+        self.session.add(
+            SchoolAccessCodeReservation(
+                access_code_id=code_conv_bad.id,
+                application_id=app_conv_bad.id,
+                applicant_email=vc_conv_bad.email,
+                status=SchoolAccessCodeReservation.STATUS_CONVERTED,
+                converted_at=None,
             )
-            s2.add(r2)
-            s2.flush()
-            s2.commit()
+        )
+        with self.assertRaises(IntegrityError):
+            self.session.flush()
+        self.session.rollback()
 
-            # Now delete app2 in another session without loading r2
-            s3 = self.Session()
-            try:
-                app2_to_delete = s3.get(SchoolRegistrationApplication, app2.id)
-                s3.delete(app2_to_delete)
-                s3.commit()
+        # 4. CONVERTED with converted_at -> accepted
+        issuer4 = self._make_issuer("res_ts_issuer4@test.com")
+        code_conv_ok = self._make_code(issuer4, "rt04")
+        vc_conv_ok = self._make_vc("rt04@test.com")
+        app_conv_ok = self._make_app(code_conv_ok, vc_conv_ok, "rt04")
+        res_conv_ok = SchoolAccessCodeReservation(
+            access_code_id=code_conv_ok.id,
+            application_id=app_conv_ok.id,
+            applicant_email=vc_conv_ok.email,
+            status=SchoolAccessCodeReservation.STATUS_CONVERTED,
+            converted_at=now,
+        )
+        self.session.add(res_conv_ok)
+        self.session.flush()
+        self.assertEqual(res_conv_ok.status, SchoolAccessCodeReservation.STATUS_CONVERTED)
 
-                # Verify r2 survived with application_id set to NULL
-                r2_survived = s3.get(SchoolAccessCodeRedemption, r2.id)
-                self.assertIsNotNone(r2_survived)
-                self.assertIsNone(r2_survived.application_id)
-            finally:
-                s3.rollback()
-                s3.close()
-        finally:
-            s2.rollback()
-            s2.close()
+        # 5. ACTIVE with neither terminal timestamp -> accepted
+        code_act_ok = self._make_code(issuer4, "rt05")
+        vc_act_ok = self._make_vc("rt05@test.com")
+        app_act_ok = self._make_app(code_act_ok, vc_act_ok, "rt05")
+        res_act_ok = SchoolAccessCodeReservation(
+            access_code_id=code_act_ok.id,
+            application_id=app_act_ok.id,
+            applicant_email=vc_act_ok.email,
+            status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+        )
+        self.session.add(res_act_ok)
+        self.session.flush()
+        self.assertIsNone(res_act_ok.released_at)
+        self.assertIsNone(res_act_ok.converted_at)
+
+        # 6. ACTIVE with either terminal timestamp -> rejected
+        for bad_kwargs, suffix in (
+            ({"released_at": now}, "rt06a"),
+            ({"converted_at": now}, "rt06b"),
+        ):
+            issuer_bad = self._make_issuer(f"res_ts_{suffix}@test.com")
+            code_act_bad = self._make_code(issuer_bad, suffix)
+            vc_act_bad = self._make_vc(f"{suffix}@test.com")
+            app_act_bad = self._make_app(code_act_bad, vc_act_bad, suffix)
+            self.session.add(
+                SchoolAccessCodeReservation(
+                    access_code_id=code_act_bad.id,
+                    application_id=app_act_bad.id,
+                    applicant_email=vc_act_bad.email,
+                    status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+                    **bad_kwargs,
+                )
+            )
+            with self.assertRaises(IntegrityError):
+                self.session.flush()
+            self.session.rollback()
 
 
 if __name__ == "__main__":

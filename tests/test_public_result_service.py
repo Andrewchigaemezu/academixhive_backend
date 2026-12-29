@@ -1,3 +1,6 @@
+import hashlib
+import threading
+from sqlalchemy import text
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
 import unittest
 from datetime import date, datetime, timezone
@@ -13,10 +16,12 @@ from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.permission import Permission
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.result_computation_run import ResultComputationRun
+from app.models.result_computation_run_grading_band import ResultComputationRunGradingBand
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.school_class import SchoolClass
 from app.models.school_result_configuration import SchoolResultConfiguration
 from app.models.scratch_card import ScratchCard
@@ -29,6 +34,8 @@ from app.models.student_term_result import StudentTermResult
 from app.models.subject import Subject
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.school_service import SchoolService
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.result.public_result_service import PublicResultService
 from app.services.result.result_computation_service import ResultComputationService
 from app.services.result.scratch_card_service import ScratchCardService
@@ -82,12 +89,38 @@ class TestPublicResultService(unittest.TestCase):
         # Pre-cleanup in case previous test run left records
         cls._cleanup_database_by_emails(["public_service@test.com"], ["principal_pub@test.com"])
 
-        # 2. Test School
+        # 2. Platform owner & SchoolAccessCode for Test School
+        cls.user_super_admin = User(
+            full_name="Public Service Super Admin",
+            email="superadmin_pub@test.com",
+            phone="08081112200",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        pub_code = SchoolAccessCode(
+            code_prefix="ACX-PUBS",
+            code_hash=hashlib.sha256(b"PUBLIC_TEST_SCHOOL_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(pub_code)
+        db.session.flush()
+
+        # 2b. Test School
         cls.school = School(
             name="Public Result Test School",
             email="public_service@test.com",
             phone="08081112222",
             address="100 Result Way, Lagos",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=pub_code.id,
+            is_active=True,
         )
         db.session.add(cls.school)
         db.session.flush()
@@ -104,7 +137,7 @@ class TestPublicResultService(unittest.TestCase):
         )
         db.session.add(cls.user_principal)
         db.session.flush()
-        cls.created_user_ids = [cls.user_principal.id]
+        cls.created_user_ids = [cls.user_super_admin.id, cls.user_principal.id]
 
         ur = UserRole(user_id=cls.user_principal.id, role_id=cls.role_principal.id, school_id=cls.school.id)
         db.session.add(ur)
@@ -1008,6 +1041,556 @@ class TestPublicResultService(unittest.TestCase):
         db_card = db.session.get(ScratchCard, card.id)
         self.assertEqual(db_card.status, ScratchCard.STATUS_USED)
         self.assertIsNotNone(db_card.used_at)
+
+    # =========================================================================
+    # Concurrency, Locking Order, Identity-Map Refresh & Discovery Tests
+    # =========================================================================
+
+    def test_redeem_wrong_school_student_session_term_class_or_pin(self):
+        """Mismatched school, student, session, term, class, or PIN rejects without consuming card."""
+        other_class = SchoolClass(
+            school_id=self.school.id,
+            academic_session_id=self.session.id,
+            level="SS1",
+            arm="B",
+        )
+        other_term = AcademicTerm(
+            academic_session_id=self.session.id,
+            name="Second Term",
+            term_number=2,
+            start_date=date(2026, 1, 10),
+            end_date=date(2026, 4, 1),
+            is_active=False,
+        )
+        other_session = AcademicSession(
+            school_id=self.school.id,
+            name="2024/2025 Academic Session",
+            start_date=date(2024, 9, 1),
+            end_date=date(2025, 7, 31),
+            is_active=False,
+        )
+        db.session.add_all([other_class, other_term, other_session])
+        db.session.commit()
+
+        pin = "0" + ScratchCardService.generate_pin(11)
+        card = self._create_active_card_for_student_with_pin(self.student_active.id, pin, use_plaintext=True)
+
+        bad_inputs = [
+            (999999, self.term.id, self.school_class.id, self.student_active.registration_number, pin),
+            (self.school.id, other_term.id, self.school_class.id, self.student_active.registration_number, pin),
+            (self.school.id, self.term.id, other_class.id, self.student_active.registration_number, pin),
+            (self.school.id, self.term.id, self.school_class.id, self.student_blocked.registration_number, pin),
+            (self.school.id, self.term.id, self.school_class.id, self.student_active.registration_number, "000000000001"),
+        ]
+        for sid, tid, cid, reg, pval in bad_inputs:
+            with self.subTest(sid=sid, tid=tid, cid=cid, reg=reg):
+                with self.assertRaises(ValueError) as ctx:
+                    PublicResultService.redeem_scratch_card(sid, tid, cid, reg, pval)
+                self.assertIn(PublicResultService.GENERIC_REDEMPTION_ERROR, str(ctx.exception))
+
+        # Session mismatch between term and card
+        orig_term_session_id = card.academic_session_id
+        card.academic_session_id = other_session.id
+        db.session.commit()
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                PublicResultService.redeem_scratch_card(
+                    self.school.id, self.term.id, self.school_class.id, self.student_active.registration_number, pin
+                )
+            self.assertIn(PublicResultService.GENERIC_REDEMPTION_ERROR, str(ctx.exception))
+        finally:
+            card.academic_session_id = orig_term_session_id
+            db.session.commit()
+            db_card = db.session.get(ScratchCard, card.id)
+            self.assertEqual(db_card.status, ScratchCard.STATUS_ACTIVE)
+            SchoolClass.query.filter_by(id=other_class.id).delete(synchronize_session=False)
+            AcademicTerm.query.filter_by(id=other_term.id).delete(synchronize_session=False)
+            AcademicSession.query.filter_by(id=other_session.id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_placement_transfer_and_enrollment_change_races_abort_redemption(self):
+        """
+        - Concurrent student placement change (to another class or deactivated current placement)
+          between School lock and placement lock rejects redemption cleanly without consuming card.
+        - Concurrent StudentEnrollment deactivation rejects redemption cleanly without consuming card.
+        """
+        alt_class = SchoolClass(
+            school_id=self.school.id,
+            academic_session_id=self.session.id,
+            level="SS1",
+            arm="C",
+        )
+        db.session.add(alt_class)
+        db.session.commit()
+
+        pin_place = "0" + ScratchCardService.generate_pin(11)
+        card_place = self._create_active_card_for_student_with_pin(self.student_active.id, pin_place, use_plaintext=True)
+        pin_enr = "0" + ScratchCardService.generate_pin(11)
+        card_enr = self._create_active_card_for_student_with_pin(self.student_active.id, pin_enr, use_plaintext=True)
+
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+
+        try:
+            # Race A: placement moved to alt_class concurrently
+            entered = threading.Event()
+            moved = threading.Event()
+            once_a = {"flag": False}
+
+            def hook_place(school_id):
+                res = orig_lock(school_id)
+                if not once_a["flag"]:
+                    once_a["flag"] = True
+                    entered.set()
+                    self.assertTrue(moved.wait(timeout=5))
+                return res
+
+            errs_a = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_place):
+                def w_redeem():
+                    with self.app.app_context():
+                        try:
+                            PublicResultService.redeem_scratch_card(
+                                self.school.id,
+                                self.term.id,
+                                self.school_class.id,
+                                self.student_active.registration_number,
+                                pin_place,
+                            )
+                        except Exception as exc:
+                            errs_a.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_move_place():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        db.session.execute(
+                            text(
+                                "UPDATE student_term_placements SET school_class_id = :alt "
+                                "WHERE student_enrollment_id = :eid AND academic_term_id = :tid AND is_current = TRUE"
+                            ),
+                            {"alt": alt_class.id, "eid": self.created_enr_ids[0], "tid": self.term.id},
+                        )
+                        db.session.commit()
+                        moved.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_redeem)
+                t2 = threading.Thread(target=w_move_place)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs_a), 1)
+            self.assertIsInstance(errs_a[0], ValueError)
+            self.assertIn(PublicResultService.GENERIC_REDEMPTION_ERROR, str(errs_a[0]))
+            db.session.expire_all()
+            self.assertEqual(db.session.get(ScratchCard, card_place.id).status, ScratchCard.STATUS_ACTIVE)
+
+            # Restore placement
+            db.session.execute(
+                text(
+                    "UPDATE student_term_placements SET school_class_id = :orig "
+                    "WHERE student_enrollment_id = :eid AND academic_term_id = :tid AND is_current = TRUE"
+                ),
+                {"orig": self.school_class.id, "eid": self.created_enr_ids[0], "tid": self.term.id},
+            )
+            db.session.commit()
+
+            # Race B: enrollment status flipped to inactive concurrently
+            entered.clear()
+            enr_changed = threading.Event()
+            once_b = {"flag": False}
+
+            def hook_enr(school_id):
+                res = orig_lock(school_id)
+                if not once_b["flag"]:
+                    once_b["flag"] = True
+                    entered.set()
+                    self.assertTrue(enr_changed.wait(timeout=5))
+                return res
+
+            errs_b = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_enr):
+                def w_redeem_enr():
+                    with self.app.app_context():
+                        try:
+                            PublicResultService.redeem_scratch_card(
+                                self.school.id,
+                                self.term.id,
+                                self.school_class.id,
+                                self.student_active.registration_number,
+                                pin_enr,
+                            )
+                        except Exception as exc:
+                            errs_b.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_deact_enr():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        db.session.execute(
+                            text("UPDATE student_enrollments SET status = 'inactive' WHERE id = :eid"),
+                            {"eid": self.created_enr_ids[0]},
+                        )
+                        db.session.commit()
+                        enr_changed.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_redeem_enr)
+                t2 = threading.Thread(target=w_deact_enr)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs_b), 1)
+            self.assertIsInstance(errs_b[0], ValueError)
+            self.assertIn(PublicResultService.GENERIC_REDEMPTION_ERROR, str(errs_b[0]))
+            db.session.expire_all()
+            self.assertEqual(db.session.get(ScratchCard, card_enr.id).status, ScratchCard.STATUS_ACTIVE)
+        finally:
+            db.session.execute(
+                text(
+                    "UPDATE student_term_placements SET school_class_id = :orig "
+                    "WHERE student_enrollment_id = :eid AND academic_term_id = :tid AND is_current = TRUE"
+                ),
+                {"orig": self.school_class.id, "eid": self.created_enr_ids[0], "tid": self.term.id},
+            )
+            db.session.execute(
+                text("UPDATE student_enrollments SET status = 'active' WHERE id = :eid"),
+                {"eid": self.created_enr_ids[0]},
+            )
+            SchoolClass.query.filter_by(id=alt_class.id).delete(synchronize_session=False)
+            db.session.commit()
+
+    def test_computation_run_unpublish_access_block_and_card_revocation_races(self):
+        """
+        - Concurrent unpublish_run during redemption/download rejects with UNPUBLISHED_RESULT_ERROR.
+        - Concurrent set_term_result_access_block(True) rejects redemption with BLOCKED_RESULT_ERROR.
+        - Concurrent ScratchCardService.revoke_scratch_card rejects redemption with GENERIC_REDEMPTION_ERROR.
+        """
+        pin_unpub = "0" + ScratchCardService.generate_pin(11)
+        card_unpub = self._create_active_card_for_student_with_pin(self.student_active.id, pin_unpub, use_plaintext=True)
+        pin_blk = "0" + ScratchCardService.generate_pin(11)
+        card_blk = self._create_active_card_for_student_with_pin(self.student_active.id, pin_blk, use_plaintext=True)
+        pin_rev = "0" + ScratchCardService.generate_pin(11)
+        card_rev = self._create_active_card_for_student_with_pin(self.student_active.id, pin_rev, use_plaintext=True)
+
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+
+        try:
+            # Race 1: unpublish_run before redemption locks ResultComputationRun
+            entered = threading.Event()
+            done = threading.Event()
+            once1 = {"flag": False}
+
+            def hook_unpub(school_id):
+                res = orig_lock(school_id)
+                if not once1["flag"]:
+                    once1["flag"] = True
+                    entered.set()
+                    self.assertTrue(done.wait(timeout=5))
+                return res
+
+            errs1 = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_unpub):
+                def w_red():
+                    with self.app.app_context():
+                        try:
+                            PublicResultService.redeem_scratch_card(
+                                self.school.id, self.term.id, self.school_class.id,
+                                self.student_active.registration_number, pin_unpub
+                            )
+                        except Exception as exc:
+                            errs1.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_unpub():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        ResultComputationService.unpublish_run(self.user_principal.id, self.computation_run.id)
+                        done.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_red)
+                t2 = threading.Thread(target=w_unpub)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs1), 1)
+            self.assertIn(PublicResultService.UNPUBLISHED_RESULT_ERROR, str(errs1[0]))
+            db.session.expire_all()
+            self.assertEqual(db.session.get(ScratchCard, card_unpub.id).status, ScratchCard.STATUS_ACTIVE)
+            ResultComputationService.publish_run(self.user_principal.id, self.computation_run.id)
+
+            # Race 2: access block enabled concurrently during redemption
+            entered.clear()
+            done.clear()
+            once2 = {"flag": False}
+
+            def hook_blk(school_id):
+                res = orig_lock(school_id)
+                if not once2["flag"]:
+                    once2["flag"] = True
+                    entered.set()
+                    self.assertTrue(done.wait(timeout=5))
+                return res
+
+            errs2 = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_blk):
+                def w_red2():
+                    with self.app.app_context():
+                        try:
+                            PublicResultService.redeem_scratch_card(
+                                self.school.id, self.term.id, self.school_class.id,
+                                self.student_active.registration_number, pin_blk
+                            )
+                        except Exception as exc:
+                            errs2.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_blk():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        ResultComputationService.set_term_result_access_block(
+                            self.user_principal.id, self.term_result_active.id, True, self.school.id
+                        )
+                        done.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_red2)
+                t2 = threading.Thread(target=w_blk)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs2), 1)
+            self.assertIn(PublicResultService.BLOCKED_RESULT_ERROR, str(errs2[0]))
+            db.session.expire_all()
+            self.assertEqual(db.session.get(ScratchCard, card_blk.id).status, ScratchCard.STATUS_ACTIVE)
+            ResultComputationService.set_term_result_access_block(
+                self.user_principal.id, self.term_result_active.id, False, self.school.id
+            )
+
+            # Race 3: ScratchCard revoked concurrently before redemption locks ScratchCard
+            entered.clear()
+            done.clear()
+            once3 = {"flag": False}
+
+            def hook_rev(school_id):
+                res = orig_lock(school_id)
+                if not once3["flag"]:
+                    once3["flag"] = True
+                    entered.set()
+                    self.assertTrue(done.wait(timeout=5))
+                return res
+
+            errs3 = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_rev):
+                def w_red3():
+                    with self.app.app_context():
+                        try:
+                            PublicResultService.redeem_scratch_card(
+                                self.school.id, self.term.id, self.school_class.id,
+                                self.student_active.registration_number, pin_rev
+                            )
+                        except Exception as exc:
+                            errs3.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_rev():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        ScratchCardService.revoke_scratch_card(self.user_principal.id, card_rev.id)
+                        done.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_red3)
+                t2 = threading.Thread(target=w_rev)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs3), 1)
+            self.assertIn(PublicResultService.GENERIC_REDEMPTION_ERROR, str(errs3[0]))
+            db.session.expire_all()
+            self.assertEqual(db.session.get(ScratchCard, card_rev.id).status, ScratchCard.STATUS_REVOKED)
+        finally:
+            db.session.rollback()
+            run_cur = db.session.get(ResultComputationRun, self.computation_run.id)
+            if run_cur and run_cur.status != ResultComputationRun.STATUS_PUBLISHED:
+                ResultComputationService.publish_run(self.user_principal.id, self.computation_run.id)
+            ResultComputationService.set_term_result_access_block(
+                self.user_principal.id, self.term_result_active.id, False, self.school.id
+            )
+
+    def test_download_school_lifecycle_concurrency_and_lock_order(self):
+        """
+        - get_report_card_for_download acquires School root lock BEFORE ScratchCard lock.
+        - Concurrent download + SchoolService.deactivate_school/reactivate_school complete with zero deadlocks.
+        """
+        pin = "0" + ScratchCardService.generate_pin(11)
+        card = self._create_active_card_for_student_with_pin(self.student_active.id, pin, use_plaintext=True)
+        res = PublicResultService.redeem_scratch_card(
+            self.school.id, self.term.id, self.school_class.id,
+            self.student_active.registration_number, pin
+        )
+        tc = res["token_context"]
+
+        # Verify School lock acquired first in download
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+        events = []
+
+        def track_school(sid):
+            events.append("School")
+            return orig_lock(sid)
+
+        with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=track_school):
+            payload = PublicResultService.get_report_card_for_download(**tc)
+        self.assertEqual(events, ["School"])
+        self.assertEqual(payload["student"]["registration_number"], self.student_active.registration_number)
+
+        # Concurrent download vs School deactivation (zero deadlocks, historical download remains valid)
+        barrier = threading.Barrier(2)
+        conc_errs = []
+
+        def w_dl():
+            with self.app.app_context():
+                try:
+                    barrier.wait(timeout=5)
+                    dl = PublicResultService.get_report_card_for_download(**tc)
+                    self.assertEqual(dl["student"]["registration_number"], self.student_active.registration_number)
+                except Exception as exc:
+                    conc_errs.append(("dl", exc))
+                finally:
+                    db.session.remove()
+
+        def w_school():
+            with self.app.app_context():
+                try:
+                    barrier.wait(timeout=5)
+                    SchoolService.deactivate_school(self.user_super_admin.id, self.school.id)
+                except Exception as exc:
+                    conc_errs.append(("school", exc))
+                finally:
+                    db.session.remove()
+
+        try:
+            t1 = threading.Thread(target=w_dl)
+            t2 = threading.Thread(target=w_school)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertEqual(conc_errs, [])
+        finally:
+            SchoolService.reactivate_school(self.user_super_admin.id, self.school.id)
+
+    def test_stale_identity_map_state_refreshed_under_locks(self):
+        """
+        Pre-loading entities into SQLAlchemy identity map does not let stale cached status
+        bypass row-level checks once populate_existing().with_for_update() runs in redemption or download.
+        """
+        pin = "0" + ScratchCardService.generate_pin(11)
+        card = self._create_active_card_for_student_with_pin(self.student_active.id, pin, use_plaintext=True)
+        res = PublicResultService.redeem_scratch_card(
+            self.school.id, self.term.id, self.school_class.id,
+            self.student_active.registration_number, pin
+        )
+        tc = res["token_context"]
+
+        # Load stale objects into session identity map (card=USED, run=PUBLISHED, tr=unblocked)
+        stale_card = db.session.get(ScratchCard, card.id)
+        stale_run = db.session.get(ResultComputationRun, self.computation_run.id)
+        stale_tr = db.session.get(StudentTermResult, self.term_result_active.id)
+        self.assertEqual(stale_card.status, ScratchCard.STATUS_USED)
+        self.assertEqual(stale_run.status, ResultComputationRun.STATUS_PUBLISHED)
+        self.assertFalse(stale_tr.is_access_blocked)
+
+        # Mutate DB out-of-band on an independent connection so session identity map stays stale
+        raw_conn_str = self.app.config["SQLALCHEMY_DATABASE_URI"].replace("postgresql+psycopg://", "postgresql://")
+        import psycopg
+        with psycopg.connect(raw_conn_str) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {self.schema_name}")
+                cur.execute("UPDATE student_term_results SET is_access_blocked = TRUE WHERE id = %s", (stale_tr.id,))
+            conn.commit()
+
+        try:
+            # Identity map still shows False BEFORE download lookup runs!
+            self.assertFalse(stale_tr.is_access_blocked)
+            with self.assertRaises(ValueError) as ctx:
+                PublicResultService.get_report_card_for_download(**tc)
+            self.assertIn(PublicResultService.BLOCKED_RESULT_ERROR, str(ctx.exception))
+        finally:
+            db.session.rollback()
+            ResultComputationService.set_term_result_access_block(
+                self.user_principal.id, self.term_result_active.id, False, self.school.id
+            )
+
+    def test_historical_grading_snapshot_and_public_discovery(self):
+        """
+        - Report card uses persisted ResultComputationRunGradingBand snapshot even if live
+          ResultGradingBand rows change later.
+        - list_published_terms and list_published_classes return only published active runs.
+        """
+        # Mutate live ResultGradingBand remark
+        live_band = ResultGradingBand.query.filter_by(school_id=self.school.id, grade="A1").first()
+        orig_remark = live_band.remark
+        live_band.remark = "MUTATED_LIVE_REMARK"
+        db.session.commit()
+
+        try:
+            pin = "0" + ScratchCardService.generate_pin(11)
+            card = self._create_active_card_for_student_with_pin(self.student_active.id, pin, use_plaintext=True)
+            res = PublicResultService.redeem_scratch_card(
+                self.school.id, self.term.id, self.school_class.id,
+                self.student_active.registration_number, pin
+            )
+            scale_grades = {b["grade"]: b["remark"] for b in res["report_card"]["grading_scale"]}
+            self.assertEqual(scale_grades["A1"], "Excellent")
+        finally:
+            live_band.remark = orig_remark
+            db.session.commit()
+
+        # Public discovery excludes unpublished terms/classes
+        unpub_term = AcademicTerm(
+            academic_session_id=self.session.id,
+            name="Third Term",
+            term_number=3,
+            start_date=date(2026, 4, 20),
+            end_date=date(2026, 7, 15),
+            is_active=False,
+        )
+        unpub_class = SchoolClass(
+            school_id=self.school.id,
+            academic_session_id=self.session.id,
+            level="SS1",
+            arm="D",
+        )
+        db.session.add_all([unpub_term, unpub_class])
+        db.session.commit()
+
+        try:
+            terms = PublicResultService.list_published_terms(self.school.id)
+            self.assertEqual([t["id"] for t in terms], [self.term.id])
+
+            classes = PublicResultService.list_published_classes(self.school.id, self.term.id)
+            self.assertEqual([c["id"] for c in classes], [self.school_class.id])
+        finally:
+            AcademicTerm.query.filter_by(id=unpub_term.id).delete(synchronize_session=False)
+            SchoolClass.query.filter_by(id=unpub_class.id).delete(synchronize_session=False)
+            db.session.commit()
 
 
 if __name__ == "__main__":

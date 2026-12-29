@@ -125,8 +125,8 @@ class VerificationService:
         - If school_id is invalid (not int and not None): raises ValueError.
         """
         if school_id is not None:
-            if isinstance(school_id, bool) or not isinstance(school_id, int):
-                raise ValueError("school_id must be an integer or None.")
+            if isinstance(school_id, bool) or not isinstance(school_id, int) or school_id <= 0:
+                raise ValueError("school_id must be a positive integer or None.")
             return VerificationCode.school_id == school_id
         if exact_scope:
             return VerificationCode.school_id.is_(None)
@@ -161,20 +161,37 @@ class VerificationService:
             )
 
     @classmethod
+    def _build_verify_advisory_lock_key(
+        cls,
+        normalized_email: str,
+        normalized_purpose: str,
+    ) -> int:
+        lock_str = f"academixhive_vc_verify:{normalized_email}:{normalized_purpose}"
+        return int.from_bytes(
+            hashlib.sha256(lock_str.encode("utf-8")).digest()[:8],
+            byteorder="big",
+            signed=True,
+        )
+
+    @classmethod
     def _persist_failed_attempt(
         cls,
         record_id: int,
         now: datetime,
+        conn: Optional[Any] = None,
     ) -> None:
         """
         Persists a failed verification attempt and optional lockout state out-of-band.
 
         Transaction Lifecycle & Row Lock Release:
-        1. Calls db.session.rollback() to release candidate row locks held by db.session.
-           Architectural Contract: Callers MUST NOT stage uncommitted domain writes in
-           db.session prior to calling verify_code(), as verification failure rolls back
-           db.session to release row locks before the out-of-band transaction updates attempts.
-        2. Executes a single atomic SQL UPDATE on an independent database connection (db.engine.begin()).
+        1. Calls db.session.rollback() to release candidate row locks held by db.session
+           and discard any accidental uncommitted writes without committing them.
+        2. Executes a single atomic SQL UPDATE on an independent database connection
+           (the pinned verification advisory-lock connection when provided on PostgreSQL,
+           or db.engine.begin() otherwise). On PostgreSQL inside verify_code_and_get_record(),
+           the pinned session-level advisory lock remains held across rollback and UPDATE
+           until after the increment commits, preventing concurrent verifiers from exploiting
+           the interval between row-lock release and attempt persistence.
         3. Atomically increments attempts (capped at max_attempts) and marks used_at at the threshold.
         4. Checks affected-row count: handles zero-row update safely if the code was concurrently
            consumed or invalidated.
@@ -200,14 +217,23 @@ class VerificationService:
             )
         )
 
-        with db.engine.begin() as conn:
-            result = conn.execute(stmt)
-            if result.rowcount == 0:
-                logger.debug(
-                    "Failed attempt counter for verification code %s not updated "
-                    "(record was concurrently consumed, invalidated, or not found).",
-                    record_id,
-                )
+        if conn is not None:
+            try:
+                result = conn.execute(stmt)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        else:
+            with db.engine.begin() as out_conn:
+                result = out_conn.execute(stmt)
+
+        if result.rowcount == 0:
+            logger.debug(
+                "Failed attempt counter for verification code %s not updated "
+                "(record was concurrently consumed, invalidated, or not found).",
+                record_id,
+            )
 
     @classmethod
     def invalidate_previous_code(
@@ -253,6 +279,7 @@ class VerificationService:
 
         unused_codes = (
             VerificationCode.query.filter(*filters)
+            .populate_existing()
             .with_for_update()
             .all()
         )
@@ -260,7 +287,7 @@ class VerificationService:
         for record in unused_codes:
             record.used_at = now
 
-        if commit and unused_codes:
+        if commit:
             db.session.commit()
 
         return len(unused_codes)
@@ -368,6 +395,17 @@ class VerificationService:
         normalized_email = cls._normalize_email(email)
         normalized_purpose = cls._normalize_purpose(purpose)
 
+        if text_body is not None:
+            if not isinstance(text_body, str):
+                raise ValueError("text_body must be a string or None.")
+            if text_body.strip() and "{code}" not in text_body:
+                raise ValueError("Custom text_body must include '{code}' placeholder.")
+        if html_body is not None:
+            if not isinstance(html_body, str):
+                raise ValueError("html_body must be a string or None.")
+            if html_body.strip() and "{code}" not in html_body:
+                raise ValueError("Custom html_body must include '{code}' placeholder.")
+
         resolved_expiry_mins = cls._resolve_expiration_minutes(expires_in_minutes)
 
         code, record_id = cls.generate_code(
@@ -412,8 +450,13 @@ class VerificationService:
                 html_body=email_html,
             )
             return True, record_id
-        except EmailDeliveryError:
-            logger.warning("Verification email delivery failed for %s (purpose=%s).", normalized_email, normalized_purpose)
+        except Exception as exc:
+            if isinstance(exc, EmailDeliveryError):
+                logger.warning(
+                    "Verification email delivery failed for %s (purpose=%s).",
+                    normalized_email,
+                    normalized_purpose,
+                )
             try:
                 record = db.session.get(VerificationCode, record_id)
                 if record is not None and record.used_at is None:
@@ -425,7 +468,7 @@ class VerificationService:
             raise
 
     @classmethod
-    def verify_code(
+    def verify_code_and_get_record(
         cls,
         email: str,
         code: str,
@@ -433,38 +476,33 @@ class VerificationService:
         school_id: Optional[int] = None,
         exact_scope: bool = True,
         commit: bool = True,
-    ) -> bool:
+    ) -> Optional[VerificationCode]:
         """
-        Verifies a submitted code against active, unused, unexpired verification codes.
-        Enforces failed-attempt limits and invalidates codes that exceed the threshold.
-
-        Security guarantees & Transaction Boundaries:
-        - Evaluates only unexpired, unused codes matching exact email, purpose, and scope.
-        - Acquires row-level locks via db.session with_for_update() to prevent concurrent double-use.
-        - On successful verification with commit=False, preserves row lock and staged used_at for caller transaction.
-        - On verification failure, releases db.session row locks and atomically persists failed attempt via independent transaction.
-        - Preserves exact scope semantics and legacy registration requirements.
+        Verifies a submitted code against active, unused, unexpired verification codes
+        and returns the consumed VerificationCode ORM instance (locked in db.session when
+        commit=False), or None when verification fails.
 
         Caller Invariant:
-        - Callers MUST invoke verify_code() before staging uncommitted domain writes in db.session.
+        - Callers MUST invoke this before staging uncommitted domain writes in db.session,
+          as verification failure rolls back db.session to release row locks.
         """
         if not email or not isinstance(email, str):
-            return False
+            return None
         try:
             normalized_email = cls._normalize_email(email)
         except ValueError:
-            return False
+            return None
 
         if not code or not isinstance(code, str) or not str(code).strip():
-            return False
+            return None
         clean_code = str(code).strip()
         if not clean_code.isdigit() or len(clean_code) < 4 or len(clean_code) > 12:
-            return False
+            return None
 
         try:
             normalized_purpose = cls._normalize_purpose(purpose)
         except ValueError:
-            return False
+            return None
 
         if normalized_purpose == VerificationPurpose.REGISTRATION.value and school_id is None:
             raise ValueError("school_id is required for registration verification codes.")
@@ -482,39 +520,89 @@ class VerificationService:
             if scope_filter is not None:
                 filters.append(scope_filter)
         except ValueError:
-            return False
+            return None
 
-        # 1. Query candidate active verification codes with row-level locking in db.session
-        candidate_codes = (
-            VerificationCode.query.filter(*filters)
-            .with_for_update()
-            .order_by(VerificationCode.created_at.desc())
-            .all()
+        # 1. Coordinate PostgreSQL verification attempts across row-lock release and failed-attempt persistence
+        bind = db.session.get_bind()
+        use_pg_lock = bind is not None and bind.dialect.name == "postgresql"
+        lock_conn = None
+        verify_lock_key = None
+
+        try:
+            if use_pg_lock:
+                verify_lock_key = cls._build_verify_advisory_lock_key(
+                    normalized_email=normalized_email,
+                    normalized_purpose=normalized_purpose,
+                )
+                lock_conn = db.engine.connect()
+                lock_conn.execute(sa.text("SELECT pg_advisory_lock(:key)"), {"key": verify_lock_key})
+                lock_conn.commit()
+
+            candidate_codes = (
+                VerificationCode.query.filter(*filters)
+                .populate_existing()
+                .with_for_update()
+                .order_by(VerificationCode.created_at.desc(), VerificationCode.id.desc())
+                .all()
+            )
+
+            if not candidate_codes:
+                return None
+
+            for record in candidate_codes:
+                if record.attempts >= record.max_attempts:
+                    cls._persist_failed_attempt(record_id=record.id, now=now, conn=lock_conn)
+                    return None
+
+                if check_password_hash(record.code_hash, clean_code):
+                    record.used_at = now
+                    if commit:
+                        db.session.commit()
+                    return record
+                else:
+                    cls._persist_failed_attempt(record_id=record.id, now=now, conn=lock_conn)
+                    return None
+
+            return None
+        finally:
+            if lock_conn is not None:
+                try:
+                    try:
+                        lock_conn.rollback()
+                    except Exception:
+                        pass
+                    lock_conn.execute(sa.text("SELECT pg_advisory_unlock(:key)"), {"key": verify_lock_key})
+                    lock_conn.commit()
+                except Exception:
+                    logger.exception("Failed to cleanly release verification advisory lock.")
+                finally:
+                    lock_conn.close()
+
+    @classmethod
+    def verify_code(
+        cls,
+        email: str,
+        code: str,
+        purpose: Union[str, VerificationPurpose],
+        school_id: Optional[int] = None,
+        exact_scope: bool = True,
+        commit: bool = True,
+    ) -> bool:
+        """
+        Verifies a submitted code against active, unused, unexpired verification codes.
+        Enforces failed-attempt limits and invalidates codes that exceed the threshold.
+        """
+        return (
+            cls.verify_code_and_get_record(
+                email=email,
+                code=code,
+                purpose=purpose,
+                school_id=school_id,
+                exact_scope=exact_scope,
+                commit=commit,
+            )
+            is not None
         )
-
-        if not candidate_codes:
-            return False
-
-        for record in candidate_codes:
-            # Check if record has already reached maximum attempts
-            if record.attempts >= record.max_attempts:
-                cls._persist_failed_attempt(record_id=record.id, now=now)
-                return False
-
-            # Validate code hash
-            if check_password_hash(record.code_hash, clean_code):
-                # SUCCESS: Mark used in db.session
-                record.used_at = now
-                if commit:
-                    db.session.commit()
-                # If commit=False, row lock remains held by db.session until caller commits
-                return True
-            else:
-                # FAILURE: Mismatch -> persist attempt counter atomically via independent transaction
-                cls._persist_failed_attempt(record_id=record.id, now=now)
-                return False
-
-        return False
 
     @classmethod
     def get_active_code_status(
@@ -534,6 +622,9 @@ class VerificationService:
         except ValueError:
             return None
 
+        if normalized_purpose == VerificationPurpose.REGISTRATION.value and school_id is None:
+            raise ValueError("school_id is required for registration verification codes.")
+
         now = datetime.now(timezone.utc)
         filters = [
             VerificationCode.email == normalized_email,
@@ -542,7 +633,12 @@ class VerificationService:
             VerificationCode.expires_at > now,
         ]
         try:
-            scope_filter = cls._build_scope_filter(school_id=school_id, exact_scope=exact_scope)
+            # Never perform an unscoped cross-school status lookup when school_id is None.
+            effective_exact_scope = True if school_id is None else exact_scope
+            scope_filter = cls._build_scope_filter(
+                school_id=school_id,
+                exact_scope=effective_exact_scope,
+            )
             if scope_filter is not None:
                 filters.append(scope_filter)
         except ValueError:
@@ -550,7 +646,7 @@ class VerificationService:
 
         record = (
             VerificationCode.query.filter(*filters)
-            .order_by(VerificationCode.created_at.desc())
+            .order_by(VerificationCode.created_at.desc(), VerificationCode.id.desc())
             .first()
         )
         if not record or record.attempts >= record.max_attempts:

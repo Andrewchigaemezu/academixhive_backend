@@ -33,6 +33,7 @@ from app.models.user_role import UserRole
 from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.academic.student_subject_score_service import StudentSubjectScoreService
 from app.services.auth.auth_service import AuthService
+from tests.test_schema_isolation_helper import create_test_school
 from app.services.result.scratch_card_service import ScratchCardService
 from app.services.result.report_card_pdf_service import ReportCardPdfService
 from app.services.result.report_export_service import ReportExportService
@@ -85,21 +86,6 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
                     db.session.add(RolePermission(role_id=r.id, permission_id=perm.id))
         db.session.flush()
 
-        cls.school_a = School(
-            name="Configurable CA Exam Academy A",
-            email="cfg_a@academixhive.test",
-            phone="08010000001",
-            address="1 Assessment Way, Lagos",
-        )
-        cls.school_b = School(
-            name="Configurable CA Exam Academy B",
-            email="cfg_b@academixhive.test",
-            phone="08010000002",
-            address="2 Assessment Way, Abuja",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
         cls.user_super_admin = User(
             full_name="Platform Super Admin",
             email="super_cfg@academixhive.test",
@@ -108,6 +94,27 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(
+            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None)
+        )
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Configurable CA Exam Academy A",
+            email="cfg_a@academixhive.test",
+            phone="08010000001",
+            address="1 Assessment Way, Lagos",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Configurable CA Exam Academy B",
+            email="cfg_b@academixhive.test",
+            phone="08010000002",
+            address="2 Assessment Way, Abuja",
+        )
+
         cls.user_principal_a = User(
             full_name="Principal Alpha",
             email="principal_a_cfg@academixhive.test",
@@ -141,7 +148,6 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
             is_active=True,
         )
         db.session.add_all([
-            cls.user_super_admin,
             cls.user_principal_a,
             cls.user_teacher_a,
             cls.user_principal_b,
@@ -149,11 +155,7 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         ])
         db.session.flush()
 
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-
         db.session.add_all([
-            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None),
             UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_a.id),
             UserRole(user_id=cls.user_teacher_a.id, role_id=cls.role_teacher.id, school_id=cls.school_a.id),
             UserRole(user_id=cls.user_principal_b.id, role_id=cls.role_principal.id, school_id=cls.school_b.id),
@@ -2081,14 +2083,13 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
 
         self.assertEqual(db.engine.dialect.name, "postgresql")
 
-        school = School(
+        school = create_test_school(
+            owner_id=self.user_super_admin.id,
             name="PG Snapshot Concurrency Academy",
             email="pg_snap_conc@academixhive.test",
             phone="08099900011",
             address="10 Lock Way",
         )
-        db.session.add(school)
-        db.session.flush()
 
         hashed_pw = generate_password_hash("SnapshotConc123!")
         principal = User(

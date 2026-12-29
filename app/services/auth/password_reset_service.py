@@ -6,6 +6,7 @@ from app.extensions import db
 from app.integrations.ses import send_email, EmailDeliveryError
 from app.models.user import User
 from app.models.verification_code import VerificationCode, VerificationPurpose
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.verification_service import VerificationService
 
 logger = logging.getLogger(__name__)
@@ -47,12 +48,23 @@ class PasswordResetService:
         if not user or not user.is_active:
             return False
 
-        code, verification_code_id = VerificationService.generate_code(
-            email=normalized_email,
-            purpose=VerificationPurpose.PASSWORD_RESET,
-            school_id=user.school_id,
-            user_id=user.id,
-        )
+        if user.school_id is not None:
+            try:
+                ScoreEntryControlLockService.lock_school_shared(user.school_id)
+            except ValueError:
+                db.session.rollback()
+                return False
+
+        try:
+            code, verification_code_id = VerificationService.generate_code(
+                email=normalized_email,
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=user.school_id,
+                user_id=user.id,
+            )
+        except Exception:
+            db.session.rollback()
+            raise
 
         subject = cls.EMAIL_SUBJECT
         text_body = (
@@ -141,21 +153,37 @@ class PasswordResetService:
         if not user or not user.is_active:
             raise ValueError("Invalid or expired verification code.")
 
-        # Verify code without immediate commit to bundle with password update
-        is_valid = VerificationService.verify_code(
-            email=normalized_email,
-            code=clean_code,
-            purpose=VerificationPurpose.PASSWORD_RESET,
-            school_id=user.school_id,
-            commit=False,
-        )
-
-        if not is_valid:
-            raise ValueError("Invalid or expired verification code.")
-
-        password_hash = generate_password_hash(new_password)
+        if user.school_id is not None:
+            try:
+                ScoreEntryControlLockService.lock_school_shared(user.school_id)
+            except ValueError:
+                db.session.rollback()
+                raise ValueError("Invalid or expired verification code.")
 
         try:
+            # Verify code without immediate commit to bundle with password update
+            is_valid = VerificationService.verify_code(
+                email=normalized_email,
+                code=clean_code,
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=user.school_id,
+                commit=False,
+            )
+
+            if not is_valid:
+                raise ValueError("Invalid or expired verification code.")
+
+            user = (
+                db.session.query(User)
+                .filter(User.id == user.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not user or not user.is_active:
+                raise ValueError("Invalid or expired verification code.")
+
+            password_hash = generate_password_hash(new_password)
             user.password_hash = password_hash
             user.must_change_password = False
             db.session.commit()

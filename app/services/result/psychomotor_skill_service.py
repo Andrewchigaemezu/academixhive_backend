@@ -6,6 +6,8 @@ from app.extensions import db
 from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.school import School
 from app.models.user import User
+from app.models.user_role import UserRole
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 
@@ -15,16 +17,95 @@ _UNSET: Any = object()
 class PsychomotorSkillService:
     PERMISSION_NAME: str = "manage_psychomotor_skills"
     PERMISSION_ENTER_SCORES: str = "enter_psychomotor_scores"
+    PG_UNIQUE_VIOLATION_CODE: str = "23505"
     UNIQUE_NAME_INDEX_NAME: str = "uq_psychomotor_skill_school_name_lower"
 
     @classmethod
+    def _enforce_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces platform SUPER_ADMIN strict school ownership and active-school
+        restrictions for school-bound callers against an authoritative School instance.
+        """
+        if AuthorizationService.is_super_admin(user):
+            if school.owner_id != user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+            return
+
+        if user.school_id is None:
+            raise PermissionError("User is not associated with any school.")
+        if user.school_id != school.id:
+            raise PermissionError("Cannot access or operate on another school.")
+        if not school.is_active:
+            raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _lock_actor_and_roles(cls, actor_id: int) -> User:
+        """
+        Acquires exclusive row locks (FOR UPDATE) after the parent School lock:
+        1. Acting user's User row (FOR UPDATE, populate_existing=True).
+        2. Actor's existing UserRole rows in ascending UserRole.id order (FOR UPDATE).
+        Blocking concurrent UserRole updates, deletes, and foreign-key inserts
+        while authorization is evaluated and the mutation commits.
+        """
+        locked_actor = (
+            db.session.query(User)
+            .filter(User.id == actor_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        refreshed_actor = TargetSchoolResolver.resolve_calling_user(locked_actor)
+
+        (
+            db.session.query(UserRole)
+            .filter(UserRole.user_id == refreshed_actor.id)
+            .order_by(UserRole.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+
+        return refreshed_actor
+
+    @classmethod
+    def _revalidate_locked_manager(
+        cls,
+        actor_id: int,
+        target_school: School,
+        explicit_school_id: Optional[int] = None,
+        require_explicit_school_match: bool = False,
+    ) -> User:
+        """
+        Locks the actor and their UserRole assignments, then revalidates active status,
+        authoritative school access/ownership, and manage_psychomotor_skills permission
+        against the locked database state.
+        """
+        locked_actor = cls._lock_actor_and_roles(actor_id)
+        cls._enforce_school_access(user=locked_actor, school=target_school)
+
+        if require_explicit_school_match:
+            resolved_school = TargetSchoolResolver.resolve_target_school(
+                calling_user=locked_actor,
+                explicit_school_id=explicit_school_id,
+            )
+            if resolved_school.id != target_school.id:
+                raise PermissionError("Target school access changed concurrently; retry the operation.")
+
+        if not AuthorizationService.has_permission_for_school(
+            user=locked_actor,
+            permission_name=cls.PERMISSION_NAME,
+            school_id=target_school.id,
+        ):
+            raise PermissionError("User does not have permission to manage psychomotor skills for this school.")
+
+        return locked_actor
+
+    @classmethod
     def _require_permission(cls, calling_user: Union[User, int], school_id: int) -> User:
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
         if not school_id or not isinstance(school_id, int) or isinstance(school_id, bool) or school_id <= 0:
             raise ValueError("Valid school ID is required.")
 
-        user = TargetSchoolResolver.resolve_calling_user(calling_user)
         target_school = TargetSchoolResolver.resolve_target_school(
             calling_user=user,
             explicit_school_id=school_id,
@@ -42,16 +123,28 @@ class PsychomotorSkillService:
     @classmethod
     def _is_unique_name_violation(cls, error: IntegrityError) -> bool:
         """
-        Inspects an IntegrityError to determine whether it was caused by a violation
-        of the specific unique index `uq_psychomotor_skill_school_name_lower`.
+        Inspects an IntegrityError to determine whether it was caused by PostgreSQL
+        SQLSTATE 23505 on the specific unique index `uq_psychomotor_skill_school_name_lower`.
         """
         orig = getattr(error, "orig", None)
-        if orig is not None:
-            diag = getattr(orig, "diag", None)
-            if diag is not None:
-                constraint_name = getattr(diag, "constraint_name", None)
-                if constraint_name == cls.UNIQUE_NAME_INDEX_NAME:
-                    return True
+        if orig is None:
+            return False
+
+        diag = getattr(orig, "diag", None)
+        sqlstate = (
+            getattr(orig, "pgcode", None)
+            or getattr(orig, "sqlstate", None)
+            or (getattr(diag, "sqlstate", None) if diag is not None else None)
+        )
+        if sqlstate != cls.PG_UNIQUE_VIOLATION_CODE:
+            return False
+
+        constraint_name = (
+            (getattr(diag, "constraint_name", None) if diag is not None else None)
+            or getattr(orig, "constraint_name", None)
+        )
+        if constraint_name:
+            return constraint_name == cls.UNIQUE_NAME_INDEX_NAME
 
         return cls.UNIQUE_NAME_INDEX_NAME in str(error).lower()
 
@@ -85,19 +178,20 @@ class PsychomotorSkillService:
     ) -> List[PsychomotorSkill]:
         """
         Lists psychomotor skills belonging to a school:
-        - Validates calling user and enforces manage_psychomotor_skills or enter_psychomotor_scores
-        - For teachers with enter_psychomotor_scores, returns ONLY active skills (never exposes inactive)
-        - For managers (SUPER_ADMIN, PRINCIPAL, ICT_ADMIN with manage_psychomotor_skills),
+        - Validates calling user, school_id, and optional is_active filter (None, True, False)
+        - Enforces manage_psychomotor_skills or enter_psychomotor_scores
+        - For evaluators with enter_psychomotor_scores, returns ONLY active skills (never exposes inactive)
+        - For managers with manage_psychomotor_skills,
           preserves management visibility (can view active, inactive, or all based on is_active param)
         - Verifies school exists
         - Returns skills ordered deterministically by name ascending, then id ascending
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
         if not school_id or not isinstance(school_id, int) or isinstance(school_id, bool) or school_id <= 0:
             raise ValueError("Valid school ID is required.")
+        if is_active is not None and not isinstance(is_active, bool):
+            raise ValueError("is_active must be a boolean or None.")
 
-        user = TargetSchoolResolver.resolve_calling_user(calling_user)
         target_school = TargetSchoolResolver.resolve_target_school(
             calling_user=user,
             explicit_school_id=school_id,
@@ -120,16 +214,16 @@ class PsychomotorSkillService:
         if not is_manager and not is_evaluator:
             raise PermissionError("User does not have permission to view psychomotor skills for this school.")
 
-        school = db.session.get(School, school_id)
+        school = db.session.get(School, target_school.id)
         if not school:
             raise ValueError(f"School with ID {school_id} not found.")
 
-        query = PsychomotorSkill.query.filter_by(school_id=school_id)
+        query = PsychomotorSkill.query.filter_by(school_id=target_school.id)
         if is_manager:
             if is_active is not None:
                 query = query.filter_by(is_active=is_active)
         else:
-            # TEACHER: return ONLY active psychomotor skills (is_active = True); do not expose inactive skills
+            # TEACHER / evaluator: return ONLY active psychomotor skills; never expose inactive skills
             if is_active is False:
                 return []
             query = query.filter_by(is_active=True)
@@ -149,50 +243,54 @@ class PsychomotorSkillService:
     ) -> PsychomotorSkill:
         """
         Creates a new psychomotor skill for a school:
-        - Validates calling user and enforces manage_psychomotor_skills permission
-        - Verifies school exists
-        - Validates fields: name, is_active
+        - Validates calling user, inputs (name, is_active), and pre-lock permissions
+        - Acquires canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) ->
+          Actor UserRole (id ASC, FOR UPDATE)
+        - Revalidates actor status, school access/ownership, and manage_psychomotor_skills permission
         - Prevents duplicate skill names within the school (case-insensitively)
-        - Catches unique index race conditions (IntegrityError) and raises friendly ValueError
-        - Commits once on success and rolls back on failure
+        - Translates only uq_psychomotor_skill_school_name_lower SQLSTATE 23505 into ValueError
+        - Rolls back on any error and re-raises unexpected errors cleanly
         - Returns created PsychomotorSkill
         """
-        cls._require_permission(calling_user, school_id)
-
-        school = db.session.get(School, school_id)
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        actor = cls._require_permission(calling_user, school_id)
 
         c_name = cls._validate_name(name)
         c_active = cls._validate_is_active(is_active)
 
-        duplicate_name = PsychomotorSkill.query.filter(
-            PsychomotorSkill.school_id == school_id,
-            func.lower(PsychomotorSkill.name) == c_name.lower(),
-        ).first()
-        if duplicate_name:
-            raise ValueError(f"A psychomotor skill with name '{c_name}' already exists for this school.")
-
         try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(school_id)
+            cls._revalidate_locked_manager(
+                actor_id=actor.id,
+                target_school=locked_school,
+                explicit_school_id=school_id,
+                require_explicit_school_match=True,
+            )
+
+            duplicate_name = PsychomotorSkill.query.filter(
+                PsychomotorSkill.school_id == locked_school.id,
+                func.lower(PsychomotorSkill.name) == c_name.lower(),
+            ).first()
+            if duplicate_name:
+                raise ValueError(f"A psychomotor skill with name '{c_name}' already exists for this school.")
+
             skill = PsychomotorSkill(
-                school_id=school_id,
+                school_id=locked_school.id,
                 name=c_name,
                 is_active=c_active,
             )
             db.session.add(skill)
             db.session.commit()
             return skill
-        except IntegrityError as e:
+        except IntegrityError as exc:
             db.session.rollback()
-            if cls._is_unique_name_violation(e):
-                raise ValueError(f"A psychomotor skill with name '{c_name}' already exists for this school.")
-            raise ValueError("Failed to create psychomotor skill due to a database error.")
-        except ValueError:
-            db.session.rollback()
+            if cls._is_unique_name_violation(exc):
+                raise ValueError(
+                    f"A psychomotor skill with name '{c_name}' already exists for this school."
+                ) from exc
             raise
         except Exception:
             db.session.rollback()
-            raise ValueError("Failed to create psychomotor skill due to a database error.")
+            raise
 
     @classmethod
     def update_psychomotor_skill(
@@ -205,17 +303,18 @@ class PsychomotorSkillService:
     ) -> PsychomotorSkill:
         """
         Updates an individual psychomotor skill:
-        - Rejects unknown fields via kwargs
+        - Rejects unknown fields via kwargs and validates supplied fields
         - Verifies skill exists and derives school from skill.school_id
-        - Enforces manage_psychomotor_skills permission for the skill's school
-        - Validates supplied fields
+        - Acquires canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) ->
+          Actor UserRole (id ASC, FOR UPDATE) -> PsychomotorSkill (FOR UPDATE)
+        - Revalidates actor status, school access/ownership, manage_psychomotor_skills permission,
+          and that the locked skill still belongs to the originally resolved school
         - Checks for duplicate skill name within school excluding this skill (case-insensitively)
-        - Catches unique index race conditions (IntegrityError) and raises friendly ValueError
-        - Commits once on success and rolls back on failure
+        - Translates only uq_psychomotor_skill_school_name_lower SQLSTATE 23505 into ValueError
+        - Rolls back on any error and re-raises unexpected errors cleanly
         - Returns updated PsychomotorSkill
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        actor = TargetSchoolResolver.resolve_calling_user(calling_user)
         if not skill_id or not isinstance(skill_id, int) or isinstance(skill_id, bool) or skill_id <= 0:
             raise ValueError("Valid psychomotor skill ID is required.")
 
@@ -226,43 +325,66 @@ class PsychomotorSkillService:
         if name is _UNSET and is_active is _UNSET:
             raise ValueError("At least one field must be provided for update.")
 
-        skill = db.session.get(PsychomotorSkill, skill_id)
-        if not skill:
+        validated_name = cls._validate_name(name) if name is not _UNSET else _UNSET
+        validated_active = cls._validate_is_active(is_active) if is_active is not _UNSET else _UNSET
+
+        pre_skill = db.session.get(PsychomotorSkill, skill_id)
+        if not pre_skill:
             raise ValueError(f"Psychomotor skill with ID {skill_id} not found.")
 
-        cls._require_permission(calling_user, skill.school_id)
+        pre_school_id = pre_skill.school_id
+        cls._require_permission(actor, pre_school_id)
 
-        eff_name = cls._validate_name(name) if name is not _UNSET else skill.name
-        eff_active = cls._validate_is_active(is_active) if is_active is not _UNSET else skill.is_active
-
-        if name is not _UNSET:
-            duplicate_name = PsychomotorSkill.query.filter(
-                PsychomotorSkill.school_id == skill.school_id,
-                PsychomotorSkill.id != skill.id,
-                func.lower(PsychomotorSkill.name) == eff_name.lower(),
-            ).first()
-            if duplicate_name:
-                raise ValueError(f"A psychomotor skill with name '{eff_name}' already exists for this school.")
-
+        eff_name = validated_name if validated_name is not _UNSET else pre_skill.name
         try:
-            if name is not _UNSET:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(pre_school_id)
+            cls._revalidate_locked_manager(
+                actor_id=actor.id,
+                target_school=locked_school,
+            )
+
+            skill = (
+                db.session.query(PsychomotorSkill)
+                .filter(PsychomotorSkill.id == skill_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not skill:
+                raise ValueError(f"Psychomotor skill with ID {skill_id} not found.")
+
+            if skill.school_id != locked_school.id:
+                raise ValueError("Psychomotor skill no longer belongs to the authorized school.")
+
+            eff_name = validated_name if validated_name is not _UNSET else skill.name
+            eff_active = validated_active if validated_active is not _UNSET else skill.is_active
+
+            if validated_name is not _UNSET:
+                duplicate_name = PsychomotorSkill.query.filter(
+                    PsychomotorSkill.school_id == skill.school_id,
+                    PsychomotorSkill.id != skill.id,
+                    func.lower(PsychomotorSkill.name) == eff_name.lower(),
+                ).first()
+                if duplicate_name:
+                    raise ValueError(f"A psychomotor skill with name '{eff_name}' already exists for this school.")
+
+            if validated_name is not _UNSET:
                 skill.name = eff_name
-            if is_active is not _UNSET:
+            if validated_active is not _UNSET:
                 skill.is_active = eff_active
 
             db.session.commit()
             return skill
-        except IntegrityError as e:
+        except IntegrityError as exc:
             db.session.rollback()
-            if cls._is_unique_name_violation(e):
-                raise ValueError(f"A psychomotor skill with name '{eff_name}' already exists for this school.")
-            raise ValueError("Failed to update psychomotor skill due to a database error.")
-        except ValueError:
-            db.session.rollback()
+            if cls._is_unique_name_violation(exc):
+                raise ValueError(
+                    f"A psychomotor skill with name '{eff_name}' already exists for this school."
+                ) from exc
             raise
         except Exception:
             db.session.rollback()
-            raise ValueError("Failed to update psychomotor skill due to a database error.")
+            raise
 
     @classmethod
     def delete_psychomotor_skill(
@@ -273,28 +395,47 @@ class PsychomotorSkillService:
         """
         Deletes an individual psychomotor skill:
         - Verifies skill exists and derives school from skill.school_id
-        - Enforces manage_psychomotor_skills permission for the skill's school
-        - Deletes skill, commits once on success and rolls back on failure
+        - Acquires canonical locks: School (FOR SHARE) -> Actor User (FOR UPDATE) ->
+          Actor UserRole (id ASC, FOR UPDATE) -> PsychomotorSkill (FOR UPDATE)
+        - Revalidates actor status, school access/ownership, manage_psychomotor_skills permission,
+          and that the locked skill still belongs to the originally resolved school
+        - Deletes skill, commits once on success, and rolls back + re-raises on any failure
         - Returns True
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        actor = TargetSchoolResolver.resolve_calling_user(calling_user)
         if not skill_id or not isinstance(skill_id, int) or isinstance(skill_id, bool) or skill_id <= 0:
             raise ValueError("Valid psychomotor skill ID is required.")
 
-        skill = db.session.get(PsychomotorSkill, skill_id)
-        if not skill:
+        pre_skill = db.session.get(PsychomotorSkill, skill_id)
+        if not pre_skill:
             raise ValueError(f"Psychomotor skill with ID {skill_id} not found.")
 
-        cls._require_permission(calling_user, skill.school_id)
+        pre_school_id = pre_skill.school_id
+        cls._require_permission(actor, pre_school_id)
 
         try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(pre_school_id)
+            cls._revalidate_locked_manager(
+                actor_id=actor.id,
+                target_school=locked_school,
+            )
+
+            skill = (
+                db.session.query(PsychomotorSkill)
+                .filter(PsychomotorSkill.id == skill_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not skill:
+                raise ValueError(f"Psychomotor skill with ID {skill_id} not found.")
+
+            if skill.school_id != locked_school.id:
+                raise ValueError("Psychomotor skill no longer belongs to the authorized school.")
+
             db.session.delete(skill)
             db.session.commit()
             return True
-        except ValueError:
-            db.session.rollback()
-            raise
         except Exception:
             db.session.rollback()
-            raise ValueError("Failed to delete psychomotor skill due to a database error.")
+            raise

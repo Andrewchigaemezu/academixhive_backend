@@ -4,7 +4,10 @@ from typing import Optional
 from flask import Blueprint, g, jsonify, request
 
 from app.services.auth.decorators import auth_required
-from app.services.auth.school_access_code_service import SchoolAccessCodeService
+from app.services.auth.school_access_code_service import (
+    ConflictError,
+    SchoolAccessCodeService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +26,6 @@ def _validate_no_query_params() -> None:
 
 
 def _parse_optional_json_object(allowed_fields: set) -> dict:
-    """
-    Parses and strictly validates an optional JSON object request body.
-    - If body is genuinely absent or whitespace-only, returns {}.
-    - If non-empty but malformed JSON, raises ValueError("Request body must be a valid JSON object.").
-    - If non-empty valid JSON but not an object (dict), raises ValueError("Request body must be a valid JSON object.").
-    - If body contains duplicate keys at the top or nested level, raises ValueError.
-    - If body contains fields not in allowed_fields, raises ValueError("Fields not allowed: ...").
-    """
     raw_data = request.get_data(cache=True)
     if not raw_data or not raw_data.strip():
         return {}
@@ -68,11 +63,6 @@ def _parse_optional_json_object(allowed_fields: set) -> dict:
 
 
 def _validate_optional_empty_json_body() -> None:
-    """
-    Ensures that for endpoints not accepting a request body (e.g., GET routes),
-    any supplied body must be empty. Rejects malformed JSON, non-object JSON,
-    and non-empty JSON bodies.
-    """
     _parse_optional_json_object(set())
 
 
@@ -96,7 +86,7 @@ def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
 
 
 # =============================================================================
-# Super Admin Access Code Endpoints
+# Super Admin Single-Use Access Code Endpoints
 # =============================================================================
 
 
@@ -105,37 +95,27 @@ def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
 def generate_access_code():
     """
     POST /api/admin/school-access-codes
-    Generates a cryptographically secure School Access Code.
-    The caller is permanently recorded as the code's issuer.
-    Plaintext code is displayed ONLY ONCE in the response; hashes are never exposed.
-
+    Generates a cryptographically secure single-use School Access Code.
     Request Contract:
-    - Accepts an optional JSON object. Absent or empty bodies use defaults:
-      max_uses=1, expires_in_days=None (no expiration).
-    - Allowed fields: 'max_uses' (positive integer), 'expires_in_days' (positive integer).
-    - Absolute expiration ('expires_at') is not supported via the public API route.
+    - Accepts optional JSON object.
+    - Allowed field: 'expires_in_days' (optional positive integer).
+    - Multi-use parameters ('max_uses') are disallowed.
     - Query parameters are not allowed.
     """
     try:
         _validate_no_query_params()
-        data = _parse_optional_json_object({"max_uses", "expires_in_days"})
-
-        if "max_uses" in data:
-            max_uses = data["max_uses"]
-            if max_uses is None:
-                raise ValueError("max_uses must be a positive integer.")
-        else:
-            max_uses = 1
+        data = _parse_optional_json_object({"expires_in_days"})
         expires_in_days = data.get("expires_in_days")
 
         result = SchoolAccessCodeService.generate_access_code(
             calling_user=g.current_user,
-            max_uses=max_uses,
             expires_in_days=expires_in_days,
         )
         return jsonify(result), 201
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except RuntimeError as e:
@@ -148,8 +128,7 @@ def generate_access_code():
 def list_access_codes():
     """
     GET /api/admin/school-access-codes
-    Lists access codes issued by the authenticated Super Admin with bounded pagination and status filter.
-    Never exposes plaintext codes, stored hashes, or codes issued by other Super Admins.
+    Lists single-use access codes issued by the authenticated Super Admin.
     """
     allowed_params = {"status", "page", "per_page"}
     disallowed = [p for p in request.args if p not in allowed_params]
@@ -197,8 +176,7 @@ def list_access_codes():
 def get_access_code(code_id: int):
     """
     GET /api/admin/school-access-codes/<int:code_id>
-    Retrieves metadata and redemption audit history for a code issued by the caller.
-    Never exposes plaintext codes, stored hashes, or codes issued by other Super Admins.
+    Retrieves lifecycle metadata, reservations, and redemption record for caller's code.
     """
     try:
         _validate_no_query_params()
@@ -219,15 +197,7 @@ def get_access_code(code_id: int):
 def revoke_access_code(code_id: int):
     """
     POST /api/admin/school-access-codes/<int:code_id>/revoke
-    Revokes an eligible access code issued by the authenticated Super Admin.
-
-    Request Contract:
-    - Accepts an optional JSON object. Absent or empty bodies revoke with reason=None.
-    - Allowed fields: 'reason' or 'revocation_reason' (aliases).
-    - If both 'reason' and 'revocation_reason' are supplied, the request is rejected with HTTP 400.
-    - Non-string reasons are rejected with HTTP 400.
-    - Maximum length: 1,000 characters. Blank or whitespace-only strings are stored as None.
-    - Query parameters are not allowed.
+    Revokes an ACTIVE or RESERVED access code issued by the authenticated Super Admin.
     """
     try:
         _validate_no_query_params()
@@ -251,5 +221,7 @@ def revoke_access_code(code_id: int):
         return jsonify(result), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

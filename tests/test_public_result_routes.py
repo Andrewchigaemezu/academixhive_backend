@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import io
 import unittest
 from datetime import date, datetime, timezone
@@ -92,21 +96,33 @@ class TestPublicResultRoutes(unittest.TestCase):
             ["principal_public_route@test.com"]
         )
 
-        # 2. Test Schools
-        cls.school = School(
+        # 2. Platform SUPER_ADMIN owner and Test Schools
+        cls.user_super_admin = User(
+            full_name="Public Route Super Admin",
+            email="superadmin_public_route@test.com",
+            phone="08082223330",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        cls.school = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Alpha Public High School",
             email="public_routes_school@test.com",
             phone="08082223333",
             address="200 Public Avenue, Lagos",
         )
-        cls.school_other = School(
+        cls.school_other = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Beta Secondary School",
             email="public_routes_other@test.com",
             phone="08082223334",
             address="201 Public Avenue, Lagos",
         )
-        db.session.add_all([cls.school, cls.school_other])
-        db.session.flush()
         cls.created_school_ids = [cls.school.id, cls.school_other.id]
 
         # 3. Staff User

@@ -1,4 +1,5 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+import hashlib
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,6 +16,7 @@ from app.models.result_computation_run_grading_band import ResultComputationRunG
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.school_class import SchoolClass
 from app.models.school_result_configuration import SchoolResultConfiguration
 from app.models.scratch_card import ScratchCard
@@ -52,25 +54,7 @@ class TestSchoolLifecycle(unittest.TestCase):
         cls.role_ict_admin = Role.query.filter_by(name="ICT_ADMIN").first()
         cls.role_teacher = Role.query.filter_by(name="TEACHER").first()
 
-        # 2. Create test schools
-        cls.school_active = School(
-            name="SchoolLifecycle Active Academy",
-            email="active_school_lifecycle@test.com",
-            phone="08081111001",
-            address="1 Active Way",
-            is_active=True,
-        )
-        cls.school_target = School(
-            name="SchoolLifecycle Target Academy",
-            email="target_school_lifecycle@test.com",
-            phone="08081111002",
-            address="2 Target Way",
-            is_active=True,
-        )
-        db.session.add_all([cls.school_active, cls.school_target])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_active.id, cls.school_target.id]
+        cls.created_school_ids = []
         cls.created_user_ids = []
         cls.created_session_ids = []
         cls.created_term_ids = []
@@ -87,8 +71,7 @@ class TestSchoolLifecycle(unittest.TestCase):
         cls.created_run_ids = []
         cls.created_card_ids = []
 
-        # 3. Create test users
-        # SUPER_ADMIN
+        # 2. Create SUPER_ADMIN owner and single-use access codes first
         cls.user_super_admin = User(
             full_name="Lifecycle Super Admin",
             email="superadmin_lifecycle@test.com",
@@ -99,11 +82,49 @@ class TestSchoolLifecycle(unittest.TestCase):
         )
         db.session.add(cls.user_super_admin)
         db.session.flush()
-        cls.school_active.owner_id = cls.user_super_admin.id
-        cls.school_target.owner_id = cls.user_super_admin.id
-        db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        now = datetime.now(timezone.utc)
+        cls.code_active_school = SchoolAccessCode(
+            code_prefix="ACX-LC1",
+            code_hash=hashlib.sha256(b"SCHOOL_LIFECYCLE_ACTIVE_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        cls.code_target_school = SchoolAccessCode(
+            code_prefix="ACX-LC2",
+            code_hash=hashlib.sha256(b"SCHOOL_LIFECYCLE_TARGET_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([cls.code_active_school, cls.code_target_school])
+        db.session.flush()
+
+        # 3. Create test schools
+        cls.school_active = School(
+            name="SchoolLifecycle Active Academy",
+            email="active_school_lifecycle@test.com",
+            phone="08081111001",
+            address="1 Active Way",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.code_active_school.id,
+            is_active=True,
+        )
+        cls.school_target = School(
+            name="SchoolLifecycle Target Academy",
+            email="target_school_lifecycle@test.com",
+            phone="08081111002",
+            address="2 Target Way",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.code_target_school.id,
+            is_active=True,
+        )
+        db.session.add_all([cls.school_active, cls.school_target])
+        db.session.flush()
+        cls.created_school_ids = [cls.school_active.id, cls.school_target.id]
 
         # PRINCIPAL for target school
         cls.user_principal_target = User(

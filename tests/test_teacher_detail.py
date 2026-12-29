@@ -8,7 +8,11 @@ from app.models.school import School
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.auth.auth_service import AuthService
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 
 
 class TestTeacherDetailEndpoint(unittest.TestCase):
@@ -50,28 +54,9 @@ class TestTeacherDetailEndpoint(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test schools
-        cls.school_1 = School(
-            name="Teacher Detail School 1",
-            email="s1_teacher_detail@test.com",
-            phone="08081111111",
-            address="1 Detail Ave",
-        )
-        cls.school_2 = School(
-            name="Teacher Detail School 2",
-            email="s2_teacher_detail@test.com",
-            phone="08082222222",
-            address="2 Detail Ave",
-        )
-        db.session.add_all([cls.school_1, cls.school_2])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
         cls.created_user_ids = []
 
-        # 3. Create test users
-
-        # Super Admin
+        # 2. Create Super Admin owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Detail Super Admin",
             email="superadmin_tdetail@test.com",
@@ -85,10 +70,24 @@ class TestTeacherDetailEndpoint(unittest.TestCase):
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
-        # Assign ownership of test schools to Super Admin
-        cls.school_1.owner_id = cls.user_super_admin.id
-        cls.school_2.owner_id = cls.user_super_admin.id
-        db.session.flush()
+        cls.school_1 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Teacher Detail School 1",
+            email="s1_teacher_detail@test.com",
+            phone="08081111111",
+            address="1 Detail Ave",
+        )
+        cls.school_2 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Teacher Detail School 2",
+            email="s2_teacher_detail@test.com",
+            phone="08082222222",
+            address="2 Detail Ave",
+        )
+
+        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
+
+        # 3. Create school-bound test users
 
         # School 1 - Principal
         cls.user_principal_s1 = User(

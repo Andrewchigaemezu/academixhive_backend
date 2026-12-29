@@ -11,7 +11,11 @@ from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.auth.auth_service import AuthService
 from app.services.auth.staff_management_service import StaffManagementService
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 
 
 class TestStaffProfileUpdate(unittest.TestCase):
@@ -43,26 +47,7 @@ class TestStaffProfileUpdate(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from test database.")
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Profile Test School A",
-            email="prof_school_a@test.com",
-            phone="08011112233",
-            address="1 School A Way",
-            is_active=True,
-        )
-        cls.school_b = School(
-            name="Profile Test School B",
-            email="prof_school_b@test.com",
-            phone="08022223344",
-            address="2 School B Way",
-            is_active=True,
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        # 3. Create actors
-        # A. SUPER_ADMIN (Platform level, school_id=None, owns School A)
+        # 2. Create platform SUPER_ADMIN owners first (A owns School A; B owns School B)
         cls.user_super_admin = User(
             full_name="Super Admin Profile",
             email="superadmin_profile@test.com",
@@ -71,13 +56,40 @@ class TestStaffProfileUpdate(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
-        db.session.add(cls.user_super_admin)
+        cls.user_super_admin_b = User(
+            full_name="Super Admin Profile B",
+            email="superadmin_profile_b@test.com",
+            phone="08090000099",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add_all([cls.user_super_admin, cls.user_super_admin_b])
         db.session.flush()
-        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+        db.session.add_all([
+            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None),
+            UserRole(user_id=cls.user_super_admin_b.id, role_id=cls.role_super_admin.id, school_id=None),
+        ])
 
-        # Assign ownership of School A to Super Admin
-        cls.school_a.owner_id = cls.user_super_admin.id
+        # 3. Create isolated test schools with valid single-use access codes
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Profile Test School A",
+            email="prof_school_a@test.com",
+            phone="08011112233",
+            address="1 School A Way",
+            is_active=True,
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin_b.id,
+            name="Profile Test School B",
+            email="prof_school_b@test.com",
+            phone="08022223344",
+            address="2 School B Way",
+            is_active=True,
+        )
 
+        # 4. Create school-bound actors
         # B. PRINCIPAL in School A
         cls.user_principal_a = User(
             full_name="Principal School A",
@@ -616,7 +628,7 @@ class TestStaffProfileUpdate(unittest.TestCase):
             json={"full_name": "Cross School Update Attempt"},
         )
         self.assertEqual(res.status_code, 403)
-        self.assertIn("User does not have permission to access resources from another school", res.get_json()["error"])
+        self.assertIn("Cannot access or operate on another school", res.get_json()["error"])
 
         # ICT Admin A tries to update Teacher B -> 403
         res = self.client.patch(

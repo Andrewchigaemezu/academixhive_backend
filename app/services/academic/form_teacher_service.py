@@ -6,10 +6,13 @@ from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
 from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.role import Role
+from app.models.school import School
 from app.models.school_class import SchoolClass
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
+from app.services.auth.target_school_resolver import TargetSchoolResolver
 
 
 class FormTeacherService:
@@ -27,16 +30,85 @@ class FormTeacherService:
         return value
 
     @classmethod
-    def _require_permission(cls, calling_user: Union[User, int], school_id: int) -> None:
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+    def _enforce_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces platform SUPER_ADMIN strict school ownership and active-school
+        restrictions for school-bound callers against an authoritative School instance.
+        """
+        if AuthorizationService.is_super_admin(user):
+            if school.owner_id != user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+            return
+
+        if user.school_id is None:
+            raise PermissionError("User is not associated with any school.")
+        if user.school_id != school.id:
+            raise PermissionError("Cannot access or operate on another school.")
+        if not school.is_active:
+            raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _require_permission(
+        cls,
+        calling_user: Union[User, int],
+        school_id: int,
+        is_resource: bool = False,
+    ) -> User:
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(school_id, "school ID")
+
+        if is_resource:
+            target_school = TargetSchoolResolver.resolve_resource_school(
+                calling_user=user,
+                resource_school_id=school_id,
+            )
+        else:
+            target_school = TargetSchoolResolver.resolve_target_school(
+                calling_user=user,
+                explicit_school_id=school_id,
+            )
+
+        # Refresh School from DB so concurrent deactivation/ownership updates are observed.
+        fresh_school = (
+            db.session.query(School)
+            .filter(School.id == target_school.id)
+            .populate_existing()
+            .first()
+        )
+        if not fresh_school:
+            raise ValueError(f"School with ID {school_id} not found.")
+        cls._enforce_school_access(user=user, school=fresh_school)
+
         if not AuthorizationService.has_permission_for_school(
-            user=calling_user,
+            user=user,
             permission_name=cls.PERMISSION_NAME,
-            school_id=school_id,
+            school_id=fresh_school.id,
         ):
             raise PermissionError("User does not have permission to assign form teachers for this school.")
+
+        return user
+
+    @classmethod
+    def _lock_school_class(cls, school_class_id: int, school_id: int) -> SchoolClass:
+        """
+        Acquires an exclusive row-level lock (FOR UPDATE) on SchoolClass after the
+        parent School shared lock has been acquired, refreshing any cached instance.
+        """
+        cls._validate_id(school_class_id, "school class ID")
+        cls._validate_id(school_id, "school ID")
+
+        school_class = (
+            db.session.query(SchoolClass)
+            .filter(SchoolClass.id == school_class_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not school_class:
+            raise ValueError(f"School class with ID {school_class_id} not found.")
+        if school_class.school_id != school_id:
+            raise ValueError("School class does not belong to the authorized school.")
+        return school_class
 
     @classmethod
     def _validate_teacher(cls, teacher_id: int, school_id: int) -> User:
@@ -77,19 +149,20 @@ class FormTeacherService:
         cls,
         school_class_id: int,
         academic_term_id: int,
+        populate_existing: bool = False,
     ) -> Tuple[SchoolClass, AcademicTerm, int]:
         cls._validate_id(school_class_id, "school class ID")
         cls._validate_id(academic_term_id, "academic term ID")
 
-        school_class = db.session.get(SchoolClass, school_class_id)
+        school_class = db.session.get(SchoolClass, school_class_id, populate_existing=populate_existing)
         if not school_class:
             raise ValueError(f"School class with ID {school_class_id} not found.")
 
-        term = db.session.get(AcademicTerm, academic_term_id)
+        term = db.session.get(AcademicTerm, academic_term_id, populate_existing=populate_existing)
         if not term:
             raise ValueError(f"Academic term with ID {academic_term_id} not found.")
 
-        session = db.session.get(AcademicSession, term.academic_session_id)
+        session = db.session.get(AcademicSession, term.academic_session_id, populate_existing=populate_existing)
         if not session:
             raise ValueError("Associated academic session not found.")
 
@@ -124,8 +197,7 @@ class FormTeacherService:
         - Prevents duplicate active assignment for the same teacher + class + term
         - Commits once and returns the created or reactivated FormTeacherAssignment
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         cls._validate_id(teacher_id, "teacher ID")
         cls._validate_id(school_class_id, "school class ID")
@@ -134,65 +206,79 @@ class FormTeacherService:
         if not isinstance(is_portfolio, bool):
             raise ValueError("is_portfolio must be a boolean.")
 
-        school_class = db.session.get(SchoolClass, school_class_id)
-        if not school_class:
-            raise ValueError(f"School class with ID {school_class_id} not found.")
-
-        cls._require_permission(calling_user, school_class.school_id)
-
-        term = db.session.get(AcademicTerm, academic_term_id)
-        if not term:
-            raise ValueError(f"Academic term with ID {academic_term_id} not found.")
-
-        session = db.session.get(AcademicSession, term.academic_session_id)
-        if not session or session.school_id != school_class.school_id:
-            raise ValueError("Academic term does not belong to the same school as the class.")
-
-        if school_class.academic_session_id != term.academic_session_id:
-            raise ValueError("Academic term does not belong to the same academic session as the class.")
-
-        teacher = cls._validate_teacher(teacher_id, school_class.school_id)
-
-        existing_assignment = FormTeacherAssignment.query.filter_by(
-            teacher_id=teacher.id,
-            school_class_id=school_class.id,
-            academic_term_id=term.id,
-        ).first()
-
-        if existing_assignment and existing_assignment.is_active:
-            raise ValueError("An active form teacher assignment already exists for this teacher, class, and term.")
-
-        if is_portfolio:
-            active_portfolio_query = FormTeacherAssignment.query.filter(
-                FormTeacherAssignment.school_class_id == school_class.id,
-                FormTeacherAssignment.academic_term_id == term.id,
-                FormTeacherAssignment.is_active.is_(True),
-                FormTeacherAssignment.is_portfolio.is_(True),
-            )
-            if existing_assignment:
-                active_portfolio_query = active_portfolio_query.filter(
-                    FormTeacherAssignment.id != existing_assignment.id
-                )
-            if active_portfolio_query.first() is not None:
-                raise ValueError("An active portfolio teacher already exists for this class and term.")
-
-        if existing_assignment:
-            existing_assignment.is_active = True
-            existing_assignment.is_portfolio = is_portfolio
-            db.session.commit()
-            return existing_assignment
-
-        assignment = FormTeacherAssignment(
-            teacher_id=teacher.id,
-            school_class_id=school_class.id,
-            academic_term_id=term.id,
-            is_portfolio=is_portfolio,
-            is_active=True,
+        school_class, term, school_id = cls._validate_and_get_scope(
+            school_class_id=school_class_id,
+            academic_term_id=academic_term_id,
         )
-        db.session.add(assignment)
-        db.session.commit()
 
-        return assignment
+        cls._require_permission(user, school_id, is_resource=False)
+
+        try:
+            # Canonical root lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> User/Assignments (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(school_id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            locked_class = cls._lock_school_class(school_class.id, locked_school.id)
+
+            _, refreshed_term, refreshed_school_id = cls._validate_and_get_scope(
+                school_class_id=locked_class.id,
+                academic_term_id=term.id,
+                populate_existing=True,
+            )
+            if refreshed_school_id != locked_school.id:
+                raise ValueError("School class does not belong to the authorized school.")
+
+            # Lock User before FormTeacherAssignment rows to stay deadlock-free with StaffManagementService.deactivate_staff()
+            teacher = cls._validate_teacher(teacher_id, locked_school.id)
+
+            locked_assignments = (
+                db.session.query(FormTeacherAssignment)
+                .filter(
+                    FormTeacherAssignment.school_class_id == locked_class.id,
+                    FormTeacherAssignment.academic_term_id == refreshed_term.id,
+                )
+                .order_by(FormTeacherAssignment.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+
+            existing_assignment = next(
+                (a for a in locked_assignments if a.teacher_id == teacher.id),
+                None,
+            )
+
+            if existing_assignment and existing_assignment.is_active:
+                raise ValueError("An active form teacher assignment already exists for this teacher, class, and term.")
+
+            if is_portfolio:
+                existing_id = existing_assignment.id if existing_assignment else None
+                has_active_portfolio = any(
+                    a.is_active and a.is_portfolio and a.id != existing_id
+                    for a in locked_assignments
+                )
+                if has_active_portfolio:
+                    raise ValueError("An active portfolio teacher already exists for this class and term.")
+
+            if existing_assignment:
+                existing_assignment.is_active = True
+                existing_assignment.is_portfolio = is_portfolio
+                db.session.commit()
+                return existing_assignment
+
+            assignment = FormTeacherAssignment(
+                teacher_id=teacher.id,
+                school_class_id=locked_class.id,
+                academic_term_id=refreshed_term.id,
+                is_portfolio=is_portfolio,
+                is_active=True,
+            )
+            db.session.add(assignment)
+            db.session.commit()
+
+            return assignment
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def list_form_teachers(
@@ -210,31 +296,17 @@ class FormTeacherService:
         - Verifies the academic term exists and belongs to the same school through its session
         - Returns assignments deterministically ordered by ID ascending
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        cls._validate_id(school_class_id, "school class ID")
-        cls._validate_id(academic_term_id, "academic term ID")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         if is_active is not None and not isinstance(is_active, bool):
             raise ValueError("is_active must be a boolean.")
 
-        school_class = db.session.get(SchoolClass, school_class_id)
-        if not school_class:
-            raise ValueError(f"School class with ID {school_class_id} not found.")
+        school_class, term, school_id = cls._validate_and_get_scope(
+            school_class_id=school_class_id,
+            academic_term_id=academic_term_id,
+        )
 
-        cls._require_permission(calling_user, school_class.school_id)
-
-        term = db.session.get(AcademicTerm, academic_term_id)
-        if not term:
-            raise ValueError(f"Academic term with ID {academic_term_id} not found.")
-
-        session = db.session.get(AcademicSession, term.academic_session_id)
-        if not session or session.school_id != school_class.school_id:
-            raise ValueError("Academic term does not belong to the same school as the class.")
-
-        if school_class.academic_session_id != term.academic_session_id:
-            raise ValueError("Academic term does not belong to the same academic session as the class.")
+        cls._require_permission(user, school_id, is_resource=False)
 
         query = FormTeacherAssignment.query.filter(
             FormTeacherAssignment.school_class_id == school_class.id,
@@ -262,8 +334,7 @@ class FormTeacherService:
         - Supports optional is_active boolean filter
         - Deterministically orders results: session -> term -> class level/arm -> id
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         cls._validate_id(teacher_id, "teacher ID")
 
@@ -291,7 +362,7 @@ class FormTeacherService:
         if not has_teacher_role:
             raise ValueError("Teacher must have the TEACHER role.")
 
-        cls._require_permission(calling_user, teacher.school_id)
+        cls._require_permission(user, teacher.school_id, is_resource=True)
 
         query = (
             FormTeacherAssignment.query
@@ -337,8 +408,7 @@ class FormTeacherService:
         - Enforces assign_form_teachers permission for the assignment's class school
         - Returns the FormTeacherAssignment
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         cls._validate_id(assignment_id, "assignment ID")
 
@@ -351,7 +421,7 @@ class FormTeacherService:
             academic_term_id=assignment.academic_term_id,
         )
 
-        cls._require_permission(calling_user, school_id)
+        cls._require_permission(user, school_id, is_resource=True)
 
         return assignment
 
@@ -374,8 +444,7 @@ class FormTeacherService:
         - Allows deactivating portfolio assignments
         - Commits once and returns the updated FormTeacherAssignment
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         cls._validate_id(assignment_id, "assignment ID")
 
@@ -392,39 +461,85 @@ class FormTeacherService:
         if is_active is not None and not isinstance(is_active, bool):
             raise ValueError("is_active must be a boolean.")
 
-        assignment = db.session.get(FormTeacherAssignment, assignment_id)
-        if not assignment:
+        pre_assignment = db.session.get(FormTeacherAssignment, assignment_id)
+        if not pre_assignment:
             raise ValueError(f"Form teacher assignment with ID {assignment_id} not found.")
 
-        school_class, _, school_id = cls._validate_and_get_scope(
-            school_class_id=assignment.school_class_id,
-            academic_term_id=assignment.academic_term_id,
+        _, _, school_id = cls._validate_and_get_scope(
+            school_class_id=pre_assignment.school_class_id,
+            academic_term_id=pre_assignment.academic_term_id,
         )
 
-        cls._require_permission(calling_user, school_id)
+        cls._require_permission(user, school_id, is_resource=True)
 
-        target_is_portfolio = assignment.is_portfolio if is_portfolio is None else is_portfolio
-        target_is_active = assignment.is_active if is_active is None else is_active
+        try:
+            # Canonical root lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> User/Assignments (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(school_id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            locked_class = cls._lock_school_class(pre_assignment.school_class_id, locked_school.id)
 
-        if target_is_active:
-            cls._validate_teacher(assignment.teacher_id, school_id)
+            refreshed_pre = (
+                db.session.query(FormTeacherAssignment)
+                .filter(FormTeacherAssignment.id == assignment_id)
+                .populate_existing()
+                .first()
+            )
+            if not refreshed_pre:
+                raise ValueError(f"Form teacher assignment with ID {assignment_id} not found.")
+            if refreshed_pre.school_class_id != locked_class.id:
+                raise ValueError("Form teacher assignment does not belong to the locked school class.")
 
-            if target_is_portfolio:
-                active_portfolio = FormTeacherAssignment.query.filter(
-                    FormTeacherAssignment.school_class_id == assignment.school_class_id,
-                    FormTeacherAssignment.academic_term_id == assignment.academic_term_id,
-                    FormTeacherAssignment.is_active.is_(True),
-                    FormTeacherAssignment.is_portfolio.is_(True),
-                    FormTeacherAssignment.id != assignment.id,
-                ).first()
-                if active_portfolio:
+            # Validate/lock User before FormTeacherAssignment rows when target state is active
+            # to preserve lock order compatibility with StaffManagementService.deactivate_staff()
+            needs_active_teacher_check = (is_active is True) or (is_active is None and refreshed_pre.is_active)
+            if needs_active_teacher_check:
+                cls._validate_teacher(refreshed_pre.teacher_id, locked_school.id)
+
+            locked_class_assignments = (
+                db.session.query(FormTeacherAssignment)
+                .filter(
+                    FormTeacherAssignment.school_class_id == locked_class.id,
+                    FormTeacherAssignment.academic_term_id == refreshed_pre.academic_term_id,
+                )
+                .order_by(FormTeacherAssignment.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+            assignment = next(
+                (a for a in locked_class_assignments if a.id == assignment_id),
+                None,
+            )
+            if not assignment:
+                raise ValueError(f"Form teacher assignment with ID {assignment_id} not found.")
+
+            _, _, refreshed_school_id = cls._validate_and_get_scope(
+                school_class_id=assignment.school_class_id,
+                academic_term_id=assignment.academic_term_id,
+                populate_existing=True,
+            )
+            if refreshed_school_id != locked_school.id:
+                raise ValueError("Form teacher assignment does not belong to the authorized school.")
+
+            target_is_portfolio = assignment.is_portfolio if is_portfolio is None else is_portfolio
+            target_is_active = assignment.is_active if is_active is None else is_active
+
+            if target_is_active and target_is_portfolio:
+                has_other_portfolio = any(
+                    a.is_active and a.is_portfolio and a.id != assignment.id
+                    for a in locked_class_assignments
+                )
+                if has_other_portfolio:
                     raise ValueError("An active portfolio teacher already exists for this class and term.")
 
-        assignment.is_portfolio = target_is_portfolio
-        assignment.is_active = target_is_active
-        db.session.commit()
+            assignment.is_portfolio = target_is_portfolio
+            assignment.is_active = target_is_active
+            db.session.commit()
 
-        return assignment
+            return assignment
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def remove_form_teacher_assignment(
@@ -440,38 +555,65 @@ class FormTeacherService:
         - Deactivates assignment (is_active = False) preserving assignment history
         - Commits once and returns the deactivated FormTeacherAssignment
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
 
         cls._validate_id(assignment_id, "assignment ID")
 
-        assignment = db.session.get(FormTeacherAssignment, assignment_id)
-        if not assignment:
+        pre_assignment = db.session.get(FormTeacherAssignment, assignment_id)
+        if not pre_assignment:
             raise ValueError(f"Form teacher assignment with ID {assignment_id} not found.")
 
         _, _, school_id = cls._validate_and_get_scope(
-            school_class_id=assignment.school_class_id,
-            academic_term_id=assignment.academic_term_id,
+            school_class_id=pre_assignment.school_class_id,
+            academic_term_id=pre_assignment.academic_term_id,
         )
 
-        cls._require_permission(calling_user, school_id)
+        cls._require_permission(user, school_id, is_resource=True)
 
-        assignment.is_active = False
-        db.session.commit()
+        try:
+            # Canonical root lock order: School (FOR SHARE) -> SchoolClass (FOR UPDATE) -> FormTeacherAssignment (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(school_id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            locked_class = cls._lock_school_class(pre_assignment.school_class_id, locked_school.id)
 
-        return assignment
+            assignment = (
+                db.session.query(FormTeacherAssignment)
+                .filter(FormTeacherAssignment.id == assignment_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not assignment:
+                raise ValueError(f"Form teacher assignment with ID {assignment_id} not found.")
+            if assignment.school_class_id != locked_class.id:
+                raise ValueError("Form teacher assignment does not belong to the locked school class.")
+
+            _, _, refreshed_school_id = cls._validate_and_get_scope(
+                school_class_id=assignment.school_class_id,
+                academic_term_id=assignment.academic_term_id,
+                populate_existing=True,
+            )
+            if refreshed_school_id != locked_school.id:
+                raise ValueError("Form teacher assignment does not belong to the authorized school.")
+
+            assignment.is_active = False
+            db.session.commit()
+
+            return assignment
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def deactivate_all_assignments_for_teacher(cls, teacher_id: int) -> int:
         """
         Soft-closes all active form teacher assignments for a teacher:
-        - Acquires row-level locks on matching active assignments.
+        - Acquires row-level locks on matching active assignments in deterministic ID order.
         - Sets is_active = False without deleting rows, preserving assignment history.
-        - Flushes session changes (caller manages transaction boundary).
+        - Flushes session changes (caller manages transaction boundary and parent School/User locks).
         - Returns the count of closed assignments.
         """
-        if not teacher_id or not isinstance(teacher_id, int) or isinstance(teacher_id, bool) or teacher_id <= 0:
-            raise ValueError("Valid teacher ID is required.")
+        cls._validate_id(teacher_id, "teacher ID")
 
         assignments = (
             db.session.query(FormTeacherAssignment)
@@ -479,6 +621,8 @@ class FormTeacherService:
                 FormTeacherAssignment.teacher_id == teacher_id,
                 FormTeacherAssignment.is_active.is_(True),
             )
+            .order_by(FormTeacherAssignment.id.asc())
+            .populate_existing()
             .with_for_update()
             .all()
         )

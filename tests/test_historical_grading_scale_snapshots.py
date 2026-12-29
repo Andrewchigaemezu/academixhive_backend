@@ -39,6 +39,7 @@ from app.services.result.report_card_pdf_service import ReportCardPdfService
 from app.services.result.result_computation_service import ResultComputationService
 from app.services.result.result_configuration_service import ResultConfigurationService
 from app.services.result.scratch_card_service import ScratchCardService
+from tests.test_schema_isolation_helper import create_test_school
 
 
 class _SnapshotSQLiteMemoryConfig:
@@ -172,15 +173,13 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
 
     def _create_school_context(self, tag: str, with_scores: bool = True):
         uid = f"{tag}_{secrets.token_hex(4)}"
-        school = School(
+        school = create_test_school(
+            owner_id=self.super_admin.id,
             name=f"Snapshot School {uid}",
             email=f"{uid}@snapshots.test",
             phone=f"080{secrets.randbelow(90000000) + 10000000}",
             address=f"1 {uid} Street",
-            owner_id=self.super_admin.id,
         )
-        db.session.add(school)
-        db.session.flush()
 
         principal = User(
             full_name=f"Principal {uid}",

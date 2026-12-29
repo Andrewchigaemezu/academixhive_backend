@@ -6,7 +6,12 @@ from flask_jwt_extended import create_access_token
 
 from app import create_app
 from app.extensions import db
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema, copy_reference_rbac_tables
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+    copy_reference_rbac_tables,
+)
 
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
@@ -54,27 +59,9 @@ class TestAuthorizationArchitecture(unittest.TestCase):
         if not rp:
             raise RuntimeError("SUPER_ADMIN role does not have 'manage_academic_sessions' permission assigned. Ensure migration a4b5c6d7e8f9 is applied.")
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Auth Arch Test School A",
-            email="school_a_arch@test.com",
-            phone="08031111111",
-            address="1 School A Way",
-        )
-        cls.school_b = School(
-            name="Auth Arch Test School B",
-            email="school_b_arch@test.com",
-            phone="08032222222",
-            address="2 School B Way",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
         cls.created_user_ids = []
 
-        # 3. Create test users
-        # A. SUPER_ADMIN user (platform level, school_id=None)
+        # 2. Create platform SUPER_ADMIN owner first
         cls.user_super_admin = User(
             full_name="Arch Super Admin",
             email="superadmin_arch@test.com",
@@ -85,11 +72,28 @@ class TestAuthorizationArchitecture(unittest.TestCase):
         )
         db.session.add(cls.user_super_admin)
         db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-        db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        # 3. Create isolated test schools with valid single-use access codes
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Auth Arch Test School A",
+            email="school_a_arch@test.com",
+            phone="08031111111",
+            address="1 School A Way",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Auth Arch Test School B",
+            email="school_b_arch@test.com",
+            phone="08032222222",
+            address="2 School B Way",
+        )
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 4. Create remaining test users
 
         # B. PRINCIPAL user (School A)
         cls.user_principal_a = User(

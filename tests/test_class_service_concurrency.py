@@ -1,8 +1,9 @@
+import hashlib
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
-from datetime import date
+from unittest.mock import MagicMock, patch
+from datetime import date, datetime, timezone
 from werkzeug.security import generate_password_hash
 from sqlalchemy.exc import IntegrityError
 
@@ -19,6 +20,7 @@ from app.models.result_computation_run import ResultComputationRun
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.school_class import SchoolClass
 from app.models.score_entry_suspension import ScoreEntrySuspension
 from app.models.student_term_placement import StudentTermPlacement
@@ -26,6 +28,8 @@ from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.academic.class_service import SchoolClassService
+from app.services.academic.school_service import SchoolService
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.academic.session_service import AcademicSessionService
 
 
@@ -105,24 +109,44 @@ class TestClassServiceConcurrency(unittest.TestCase):
             School.query.filter(School.id.in_(s_ids)).delete(synchronize_session=False)
             db.session.commit()
 
-        # 2. Create isolated test School A
+        # 2. Create single-use access codes owned by SUPER_ADMIN and isolated test schools
+        now = datetime.now(timezone.utc)
+        cls.access_code_a = SchoolAccessCode(
+            code_prefix="ACX-CLSA",
+            code_hash=hashlib.sha256(b"CLASS_CONC_SCHOOL_A").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        cls.access_code_b = SchoolAccessCode(
+            code_prefix="ACX-CLSB",
+            code_hash=hashlib.sha256(b"CLASS_CONC_SCHOOL_B").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([cls.access_code_a, cls.access_code_b])
+        db.session.flush()
+
         cls.test_school = School(
             name="Concurrency Test School A",
             email="concurrency_test_school_a@example.com",
             phone="08000000001",
             address="123 Test Avenue A",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.access_code_a.id,
+            is_active=True,
         )
-        # Create isolated test School B
         cls.school_b = School(
             name="Concurrency Test School B",
             email="concurrency_test_school_b@example.com",
             phone="08000000002",
             address="123 Test Avenue B",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.access_code_b.id,
+            is_active=True,
         )
         db.session.add_all([cls.test_school, cls.school_b])
-        db.session.flush()
-        cls.test_school.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
 
         # 3. Create isolated test AcademicSession for School A
@@ -188,17 +212,49 @@ class TestClassServiceConcurrency(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
-        db.session.add_all([cls.user_principal_a, cls.user_principal_b, cls.user_teacher_a])
+        cls.user_super_admin_other = User(
+            full_name="Other Super Admin Class Test",
+            email="other_sa_class@test.com",
+            phone="08061111004",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        cls.user_inactive_caller = User(
+            full_name="Inactive Caller Class Test",
+            email="inactive_caller_class@test.com",
+            phone="08061111005",
+            school_id=cls.school_id,
+            password_hash=hashed_password,
+            is_active=False,
+        )
+        db.session.add_all([
+            cls.user_principal_a,
+            cls.user_principal_b,
+            cls.user_teacher_a,
+            cls.user_super_admin_other,
+            cls.user_inactive_caller,
+        ])
         db.session.flush()
-        cls.created_user_ids.extend([cls.user_principal_a.id, cls.user_principal_b.id, cls.user_teacher_a.id])
+        cls.created_user_ids.extend([
+            cls.user_principal_a.id,
+            cls.user_principal_b.id,
+            cls.user_teacher_a.id,
+            cls.user_super_admin_other.id,
+            cls.user_inactive_caller.id,
+        ])
 
         db.session.add(UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_id))
         db.session.add(UserRole(user_id=cls.user_principal_b.id, role_id=cls.role_principal.id, school_id=cls.school_b_id))
         db.session.add(UserRole(user_id=cls.user_teacher_a.id, role_id=cls.role_teacher.id, school_id=cls.school_id))
+        db.session.add(UserRole(user_id=cls.user_super_admin_other.id, role_id=cls.role_super_admin.id, school_id=None))
+        db.session.add(UserRole(user_id=cls.user_inactive_caller.id, role_id=cls.role_principal.id, school_id=cls.school_id))
 
         cls.user_principal_a_id = cls.user_principal_a.id
         cls.user_principal_b_id = cls.user_principal_b.id
         cls.user_teacher_a_id = cls.user_teacher_a.id
+        cls.user_super_admin_other_id = cls.user_super_admin_other.id
+        cls.user_inactive_caller_id = cls.user_inactive_caller.id
 
         db.session.commit()
 
@@ -267,6 +323,15 @@ class TestClassServiceConcurrency(unittest.TestCase):
                 ~AcademicSession.id.in_([self.session_id, getattr(self, 'session_b_id', -1)]),
             ).delete(synchronize_session=False)
             db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+        # Ensure test_school is reactivated between tests if a test deactivated it
+        try:
+            school_a = db.session.get(School, self.school_id)
+            if school_a and not school_a.is_active:
+                school_a.is_active = True
+                db.session.commit()
         except Exception:
             db.session.rollback()
 
@@ -1350,6 +1415,349 @@ class TestClassServiceConcurrency(unittest.TestCase):
             self.assertIsNone(sess_in_db)
             class_in_db = SchoolClass.query.filter_by(school_id=self.school_id, academic_session_id=sess_id, arm="LiveRace").first()
             self.assertIsNone(class_in_db)
+
+    def test_inactive_school_blocks_tenant_users_but_preserves_owning_super_admin(self):
+        """
+        Verify established school lifecycle policy in SchoolClassService:
+        - School-bound users (Principal) are rejected with PermissionError across all
+          class operations (create, list, get, update, delete) when their school is inactive.
+        - Owning platform SUPER_ADMIN can still create, list, get, update, and delete classes
+          when the school is inactive.
+        - Reactivating the school restores school-bound access.
+        """
+        existing_cls = SchoolClassService.create_class(
+            calling_user=self.user_principal_a_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="SS 1",
+            arm="Lifecycle",
+        )
+
+        # Load School into session identity map before deactivation to also verify stale-cache protection
+        _ = db.session.get(School, self.school_id)
+
+        SchoolService.deactivate_school(self.admin_user_id, self.school_id)
+        try:
+            # School-bound Principal A is blocked across all operations
+            with self.assertRaises(PermissionError) as ctx_create:
+                SchoolClassService.create_class(
+                    calling_user=self.user_principal_a_id,
+                    school_id=self.school_id,
+                    academic_session_id=self.session_id,
+                    level="SS 1",
+                    arm="Blocked",
+                )
+            self.assertIn("School is deactivated", str(ctx_create.exception))
+
+            with self.assertRaises(PermissionError) as ctx_list:
+                SchoolClassService.list_classes(
+                    calling_user=self.user_principal_a_id,
+                    school_id=self.school_id,
+                    academic_session_id=self.session_id,
+                )
+            self.assertIn("School is deactivated", str(ctx_list.exception))
+
+            with self.assertRaises(PermissionError) as ctx_get:
+                SchoolClassService.get_class(
+                    calling_user=self.user_principal_a_id,
+                    school_class_id=existing_cls.id,
+                )
+            self.assertIn("School is deactivated", str(ctx_get.exception))
+
+            with self.assertRaises(PermissionError) as ctx_update:
+                SchoolClassService.update_class(
+                    calling_user=self.user_principal_a_id,
+                    school_class_id=existing_cls.id,
+                    arm="BlockedUpdate",
+                )
+            self.assertIn("School is deactivated", str(ctx_update.exception))
+
+            with self.assertRaises(PermissionError) as ctx_delete:
+                SchoolClassService.delete_class(
+                    calling_user=self.user_principal_a_id,
+                    school_class_id=existing_cls.id,
+                )
+            self.assertIn("School is deactivated", str(ctx_delete.exception))
+
+            # Owning SUPER_ADMIN retains access on the inactive school they own
+            sa_created = SchoolClassService.create_class(
+                calling_user=self.admin_user_id,
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+                level="SS 1",
+                arm="SuperAdminInactive",
+            )
+            self.assertIsNotNone(sa_created.id)
+            listed = SchoolClassService.list_classes(
+                calling_user=self.admin_user_id,
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+            )
+            self.assertTrue(any(c.id == sa_created.id for c in listed))
+            fetched = SchoolClassService.get_class(
+                calling_user=self.admin_user_id,
+                school_class_id=sa_created.id,
+            )
+            self.assertEqual(fetched.id, sa_created.id)
+            updated = SchoolClassService.update_class(
+                calling_user=self.admin_user_id,
+                school_class_id=sa_created.id,
+                arm="SuperAdminUpdated",
+            )
+            self.assertEqual(updated.arm, "SuperAdminUpdated")
+            self.assertTrue(
+                SchoolClassService.delete_class(
+                    calling_user=self.admin_user_id,
+                    school_class_id=sa_created.id,
+                )
+            )
+        finally:
+            SchoolService.reactivate_school(self.admin_user_id, self.school_id)
+
+        # After reactivation, Principal A access is restored
+        fetched_after = SchoolClassService.get_class(
+            calling_user=self.user_principal_a_id,
+            school_class_id=existing_cls.id,
+        )
+        self.assertEqual(fetched_after.id, existing_cls.id)
+
+    def test_super_admin_ownership_and_tenant_read_isolation(self):
+        """
+        Verify:
+        - A non-owning SUPER_ADMIN is denied across create, list, get, update, delete
+          (both when the school is active and inactive).
+        - A foreign school-bound user (Principal A) is denied on School B list/get as well.
+        """
+        class_a = SchoolClassService.create_class(
+            calling_user=self.user_principal_a_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="SS 2",
+            arm="OwnedA",
+        )
+        class_b = SchoolClassService.create_class(
+            calling_user=self.user_principal_b_id,
+            school_id=self.school_b_id,
+            academic_session_id=self.session_b_id,
+            level="SS 2",
+            arm="OwnedB",
+        )
+
+        # Foreign tenant user rejected on list_classes and get_class
+        with self.assertRaises(PermissionError):
+            SchoolClassService.list_classes(
+                calling_user=self.user_principal_a_id,
+                school_id=self.school_b_id,
+                academic_session_id=self.session_b_id,
+            )
+        with self.assertRaises(PermissionError):
+            SchoolClassService.get_class(
+                calling_user=self.user_principal_a_id,
+                school_class_id=class_b.id,
+            )
+
+        # Non-owning SUPER_ADMIN rejected across all 5 operations (active school)
+        for fn in (
+            lambda: SchoolClassService.create_class(
+                calling_user=self.user_super_admin_other_id,
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+                level="SS 2",
+                arm="UnauthorizedSA",
+            ),
+            lambda: SchoolClassService.list_classes(
+                calling_user=self.user_super_admin_other_id,
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+            ),
+            lambda: SchoolClassService.get_class(
+                calling_user=self.user_super_admin_other_id,
+                school_class_id=class_a.id,
+            ),
+            lambda: SchoolClassService.update_class(
+                calling_user=self.user_super_admin_other_id,
+                school_class_id=class_a.id,
+                arm="Hijacked",
+            ),
+            lambda: SchoolClassService.delete_class(
+                calling_user=self.user_super_admin_other_id,
+                school_class_id=class_a.id,
+            ),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                fn()
+            self.assertIn("do not own this school", str(ctx.exception))
+
+        # Verify inactive school is ALSO denied to non-owning SUPER_ADMIN
+        SchoolService.deactivate_school(self.admin_user_id, self.school_id)
+        try:
+            with self.assertRaises(PermissionError) as ctx_inact:
+                SchoolClassService.get_class(
+                    calling_user=self.user_super_admin_other_id,
+                    school_class_id=class_a.id,
+                )
+            self.assertIn("do not own this school", str(ctx_inact.exception))
+        finally:
+            SchoolService.reactivate_school(self.admin_user_id, self.school_id)
+
+    def test_invalid_calling_user_inputs_rejected_authoritatively(self):
+        """
+        Verify invalid calling_user inputs (None, booleans including True, 0, negative ints,
+        bad types, nonexistent user ID, inactive user ORM/ID) are rejected across all methods
+        by TargetSchoolResolver.resolve_calling_user().
+        """
+        seed_cls = SchoolClassService.create_class(
+            calling_user=self.admin_user_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="JS 1",
+            arm="CallingUserSeed",
+        )
+
+        inactive_user_orm = db.session.get(User, self.user_inactive_caller_id)
+        invalid_callers = [
+            None,
+            True,
+            False,
+            0,
+            -1,
+            "1",
+            1.5,
+            9999999,
+            inactive_user_orm,
+            self.user_inactive_caller_id,
+        ]
+        for bad_caller in invalid_callers:
+            for fn in (
+                lambda c=bad_caller: SchoolClassService.create_class(
+                    calling_user=c,
+                    school_id=self.school_id,
+                    academic_session_id=self.session_id,
+                    level="JS 1",
+                    arm="BadCaller",
+                ),
+                lambda c=bad_caller: SchoolClassService.list_classes(
+                    calling_user=c,
+                    school_id=self.school_id,
+                    academic_session_id=self.session_id,
+                ),
+                lambda c=bad_caller: SchoolClassService.get_class(
+                    calling_user=c,
+                    school_class_id=seed_cls.id,
+                ),
+                lambda c=bad_caller: SchoolClassService.update_class(
+                    calling_user=c,
+                    school_class_id=seed_cls.id,
+                    arm="Changed",
+                ),
+                lambda c=bad_caller: SchoolClassService.delete_class(
+                    calling_user=c,
+                    school_class_id=seed_cls.id,
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    fn()
+
+    def test_deactivation_race_between_auth_and_lock_aborts_create_update_delete(self):
+        """
+        Deterministic race verification:
+        When SchoolService.deactivate_school() completes and commits after initial pre-lock
+        authorization has passed and before ScoreEntryControlLockService.lock_school_shared()
+        acquires the School FOR SHARE lock:
+        - create_class() must see locked_school.is_active == False and abort with PermissionError.
+        - update_class() must see locked_school.is_active == False and abort with PermissionError.
+        - delete_class() must see locked_school.is_active == False and abort with PermissionError.
+        """
+        # 1. Race vs create_class()
+        target_cls = SchoolClassService.create_class(
+            calling_user=self.user_principal_a_id,
+            school_id=self.school_id,
+            academic_session_id=self.session_id,
+            level="SS 3",
+            arm="PreRace",
+        )
+
+        def run_interleaved_deactivation_race(operation_fn):
+            entered_lock = threading.Event()
+            deactivated = threading.Event()
+            orig_lock = ScoreEntryControlLockService.lock_school_shared
+            trigger_once = {"done": False}
+
+            def wrapped_lock_shared(school_id):
+                if not trigger_once["done"]:
+                    trigger_once["done"] = True
+                    entered_lock.set()
+                    self.assertTrue(deactivated.wait(timeout=5))
+                return orig_lock(school_id)
+
+            op_errors = []
+
+            def op_worker():
+                with self.app.app_context():
+                    try:
+                        operation_fn()
+                    except Exception as exc:
+                        op_errors.append(exc)
+
+            def deactivate_worker():
+                with self.app.app_context():
+                    self.assertTrue(entered_lock.wait(timeout=5))
+                    SchoolService.deactivate_school(self.admin_user_id, self.school_id)
+                    deactivated.set()
+
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=wrapped_lock_shared):
+                t_op = threading.Thread(target=op_worker)
+                t_deact = threading.Thread(target=deactivate_worker)
+                t_op.start()
+                t_deact.start()
+                t_op.join(timeout=10)
+                t_deact.join(timeout=10)
+
+            self.assertEqual(len(op_errors), 1, f"Expected PermissionError, got {op_errors}")
+            self.assertIsInstance(op_errors[0], PermissionError)
+            self.assertIn("School is deactivated", str(op_errors[0]))
+
+        # A. create_class loses race to deactivate_school
+        run_interleaved_deactivation_race(
+            lambda: SchoolClassService.create_class(
+                calling_user=self.user_principal_a_id,
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+                level="SS 3",
+                arm="ShouldNotExist",
+            )
+        )
+        db.session.expire_all()
+        self.assertIsNone(
+            SchoolClass.query.filter_by(
+                school_id=self.school_id,
+                academic_session_id=self.session_id,
+                arm="ShouldNotExist",
+            ).first()
+        )
+
+        # Reactivate, then B. update_class loses race to deactivate_school
+        SchoolService.reactivate_school(self.admin_user_id, self.school_id)
+        run_interleaved_deactivation_race(
+            lambda: SchoolClassService.update_class(
+                calling_user=self.user_principal_a_id,
+                school_class_id=target_cls.id,
+                arm="ShouldNotUpdate",
+            )
+        )
+        db.session.expire_all()
+        self.assertEqual(db.session.get(SchoolClass, target_cls.id).arm, "PreRace")
+
+        # Reactivate, then C. delete_class loses race to deactivate_school
+        SchoolService.reactivate_school(self.admin_user_id, self.school_id)
+        run_interleaved_deactivation_race(
+            lambda: SchoolClassService.delete_class(
+                calling_user=self.user_principal_a_id,
+                school_class_id=target_cls.id,
+            )
+        )
+        db.session.expire_all()
+        self.assertIsNotNone(db.session.get(SchoolClass, target_cls.id))
 
 
 if __name__ == "__main__":

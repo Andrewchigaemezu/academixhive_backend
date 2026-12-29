@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import threading
 import time
 import unittest
@@ -91,24 +95,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                     db.session.flush()
                     cls.created_rp_ids.append(new_rp_sa.id)
 
-            # 2. Create isolated test schools
-            cls.school_a = School(
-                name="DONEC Report Test School A",
-                email="donec_report_a@test.com",
-                phone="08011112222",
-                address="1 Report Way, Lagos",
-            )
-            cls.school_b = School(
-                name="DONEC Report Test School B",
-                email="donec_report_b@test.com",
-                phone="08033334444",
-                address="2 Report Way, Abuja",
-            )
-            db.session.add_all([cls.school_a, cls.school_b])
-            db.session.flush()
-            cls.created_school_ids.extend([cls.school_a.id, cls.school_b.id])
-
-            # 3. Create test users
+            # 2. Create platform SUPER_ADMIN owner and isolated test schools
             cls.user_super_admin = User(
                 full_name="Report Super Admin",
                 email="super_report@test.com",
@@ -117,6 +104,28 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 password_hash=hashed_pwd,
                 is_active=True,
             )
+            db.session.add(cls.user_super_admin)
+            db.session.flush()
+            cls.created_user_ids.append(cls.user_super_admin.id)
+            db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+            cls.school_a = create_test_school(
+                owner_id=cls.user_super_admin.id,
+                name="DONEC Report Test School A",
+                email="donec_report_a@test.com",
+                phone="08011112222",
+                address="1 Report Way, Lagos",
+            )
+            cls.school_b = create_test_school(
+                owner_id=cls.user_super_admin.id,
+                name="DONEC Report Test School B",
+                email="donec_report_b@test.com",
+                phone="08033334444",
+                address="2 Report Way, Abuja",
+            )
+            cls.created_school_ids.extend([cls.school_a.id, cls.school_b.id])
+
+            # 3. Create school-bound test users
             cls.user_principal_a = User(
                 full_name="Report Principal A",
                 email="principal_report_a@test.com",
@@ -158,7 +167,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 is_active=True,
             )
             db.session.add_all([
-                cls.user_super_admin,
                 cls.user_principal_a,
                 cls.user_ict_admin_a,
                 cls.user_teacher_a,
@@ -166,11 +174,7 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 cls.user_no_role,
             ])
             db.session.flush()
-            cls.school_a.owner_id = cls.user_super_admin.id
-            cls.school_b.owner_id = cls.user_super_admin.id
-            db.session.flush()
             cls.created_user_ids.extend([
-                cls.user_super_admin.id,
                 cls.user_principal_a.id,
                 cls.user_ict_admin_a.id,
                 cls.user_teacher_a.id,
@@ -180,7 +184,6 @@ class TestReportServicesAndRoutes(unittest.TestCase):
 
             # Assign roles
             roles_to_assign = [
-                (cls.user_super_admin, cls.role_super_admin, None),
                 (cls.user_principal_a, cls.role_principal, cls.school_a.id),
                 (cls.user_ict_admin_a, cls.role_ict_admin, cls.school_a.id),
                 (cls.user_teacher_a, cls.role_teacher, cls.school_a.id),

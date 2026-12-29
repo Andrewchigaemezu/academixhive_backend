@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -74,24 +78,7 @@ class TestResultAccessControls(unittest.TestCase):
                     db.session.flush()
                     cls.created_rp_ids.append(new_rp.id)
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Result Access School A",
-            email="result_access_a@test.com",
-            phone="08091112222",
-            address="1 Result Way, Lagos",
-        )
-        cls.school_b = School(
-            name="Result Access School B",
-            email="result_access_b@test.com",
-            phone="08093334444",
-            address="2 Result Way, Abuja",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
-
-        # 3. Create test users
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Result Super Admin",
             email="super_admin_results@test.com",
@@ -100,6 +87,26 @@ class TestResultAccessControls(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Result Access School A",
+            email="result_access_a@test.com",
+            phone="08091112222",
+            address="1 Result Way, Lagos",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Result Access School B",
+            email="result_access_b@test.com",
+            phone="08093334444",
+            address="2 Result Way, Abuja",
+        )
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 3. Create school-bound test users
         cls.user_principal_a = User(
             full_name="Result Principal A",
             email="principal_a_results@test.com",
@@ -213,8 +220,7 @@ class TestResultAccessControls(unittest.TestCase):
             is_active=True,
         )
 
-        all_users = [
-            cls.user_super_admin,
+        school_users = [
             cls.user_principal_a,
             cls.user_ict_admin_a,
             cls.user_form_teacher_a,
@@ -230,12 +236,9 @@ class TestResultAccessControls(unittest.TestCase):
             cls.user_principal_b,
             cls.user_teacher_b,
         ]
-        db.session.add_all(all_users)
+        db.session.add_all(school_users)
         db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-        db.session.flush()
-        cls.created_user_ids = [u.id for u in all_users]
+        cls.created_user_ids = [u.id for u in ([cls.user_super_admin] + school_users)]
 
         # Assign Roles
         role_assignments = [

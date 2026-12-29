@@ -1,8 +1,12 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+import hashlib
 import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
+import sqlalchemy as sa
 from werkzeug.security import check_password_hash, generate_password_hash
 from sqlalchemy.exc import IntegrityError
 
@@ -11,6 +15,7 @@ from app.extensions import db
 from app.integrations.ses import EmailDeliveryError
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode, VerificationPurpose
@@ -61,17 +66,7 @@ class TestPasswordResetVerification(unittest.TestCase):
         if not cls.role_super_admin or not cls.role_teacher:
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test school
-        cls.school = School(
-            name="Password Reset Test School",
-            email="school_pwd_reset_test@test.com",
-            phone="08099881122",
-            address="42 Reset Avenue",
-        )
-        db.session.add(cls.school)
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school.id]
+        cls.created_school_ids = []
         cls.created_user_ids = []
         cls.tracked_emails = [
             "superadmin_reset_test@test.com",
@@ -88,8 +83,7 @@ class TestPasswordResetVerification(unittest.TestCase):
             "return_tuple_test@test.com",
         ]
 
-        # 3. Create test users
-        # A. SUPER_ADMIN user (platform level, school_id=None)
+        # 2. Create SUPER_ADMIN owner and isolated single-use access code first
         cls.user_super_admin = User(
             full_name="Super Admin Reset Test",
             email="superadmin_reset_test@test.com",
@@ -103,7 +97,31 @@ class TestPasswordResetVerification(unittest.TestCase):
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
-        # B. TENANT user (school-scoped, school_id=cls.school.id)
+        cls.school_access_code = SchoolAccessCode(
+            code_prefix="TESTPWD1",
+            code_hash=hashlib.sha256(b"TESTPWD1-RESET-CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(cls.school_access_code)
+        db.session.flush()
+
+        # 3. Create isolated test school bound to issuer & access code
+        cls.school = School(
+            name="Password Reset Test School",
+            email="school_pwd_reset_test@test.com",
+            phone="08099881122",
+            address="42 Reset Avenue",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=cls.school_access_code.id,
+        )
+        db.session.add(cls.school)
+        db.session.flush()
+        cls.created_school_ids.append(cls.school.id)
+
+        # 4. Create tenant users bound to cls.school.id
+        # A. TENANT user (school-scoped, school_id=cls.school.id)
         cls.user_tenant = User(
             full_name="Tenant Reset Test User",
             email="tenant_user_reset_test@test.com",
@@ -113,8 +131,6 @@ class TestPasswordResetVerification(unittest.TestCase):
             is_active=True,
         )
         db.session.add(cls.user_tenant)
-        db.session.flush()
-        cls.school.owner_id = cls.user_super_admin.id
         db.session.flush()
         cls.created_user_ids.append(cls.user_tenant.id)
         db.session.add(UserRole(user_id=cls.user_tenant.id, role_id=cls.role_teacher.id, school_id=cls.school.id))
@@ -1067,4 +1083,459 @@ class TestPasswordResetVerification(unittest.TestCase):
         mock_rollback.assert_called_once()
         self.assertTrue(
             any("Failed to invalidate generated password reset code" in msg for msg in log_cm.output)
+        )
+
+    # =========================================================================
+    # Test Case 16: M1 Failed-Attempt Concurrency & Final-Attempt Serialization
+    # =========================================================================
+
+    def test_16_concurrent_failed_attempts_and_final_attempt_race(self):
+        """
+        Proves M1 concurrency guarantees on PostgreSQL:
+        1. Parallel wrong attempts serialize safely, lock out at max_attempts, and never exceed max_attempts.
+        2. A correct verification cannot execute between row-lock release and failed-attempt persistence
+           on the final permitted failed attempt.
+        3. Successful consumption prevents subsequent failed attempts from incrementing attempts.
+        """
+        # Part A: 6 parallel wrong attempts on max_attempts=3
+        code_a, rec_a_id = VerificationService.generate_code(
+            email="concurrent_fail_a@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+            max_attempts=3,
+        )
+        barrier_a = threading.Barrier(6)
+
+        def fail_worker():
+            try:
+                with self.app.app_context():
+                    barrier_a.wait(timeout=10)
+                    return (
+                        "RES",
+                        VerificationService.verify_code(
+                            email="concurrent_fail_a@test.com",
+                            code="000000",
+                            purpose=VerificationPurpose.PASSWORD_RESET,
+                            school_id=self.school.id,
+                        ),
+                    )
+            except Exception as exc:
+                return ("ERR", repr(exc))
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            results_a = [f.result(timeout=15) for f in [ex.submit(fail_worker) for _ in range(6)]]
+
+        self.assertEqual([r for r in results_a if r[0] == "ERR"], [])
+        self.assertEqual([r[1] for r in results_a], [False] * 6)
+
+        db.session.expire_all()
+        rec_a = db.session.get(VerificationCode, rec_a_id)
+        self.assertEqual(rec_a.attempts, 3)
+        self.assertIsNotNone(rec_a.used_at)
+        # Subsequent correct code must fail and keep attempts == 3
+        self.assertFalse(
+            VerificationService.verify_code(
+                email="concurrent_fail_a@test.com",
+                code=code_a,
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+        db.session.expire_all()
+        self.assertEqual(db.session.get(VerificationCode, rec_a_id).attempts, 3)
+
+        # Part B: Deterministic reproduction of the former TOCTOU window between
+        # db.session.rollback() and out-of-band attempt increment on the final permitted attempt.
+        code_b, rec_b_id = VerificationService.generate_code(
+            email="concurrent_final_race@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+            max_attempts=2,
+        )
+        # Consume 1st attempt -> attempts == 1 (1 attempt remaining)
+        self.assertFalse(
+            VerificationService.verify_code(
+                email="concurrent_final_race@test.com",
+                code="111111",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+
+        rollback_reached = threading.Event()
+        orig_rollback = db.session.rollback
+        wrong_tid = [None]
+        race_results = {}
+
+        def hooked_rollback(*args, **kwargs):
+            orig_rollback(*args, **kwargs)
+            if threading.get_ident() == wrong_tid[0]:
+                rollback_reached.set()
+                # Yield CPU slightly so Thread 2 has every chance to overtake if unlocked
+                threading.Event().wait(0.05)
+
+        def wrong_final_worker():
+            wrong_tid[0] = threading.get_ident()
+            try:
+                with self.app.app_context():
+                    race_results["wrong"] = VerificationService.verify_code(
+                        email="concurrent_final_race@test.com",
+                        code="999999",
+                        purpose=VerificationPurpose.PASSWORD_RESET,
+                        school_id=self.school.id,
+                    )
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        def right_racing_worker():
+            self.assertTrue(rollback_reached.wait(timeout=10))
+            try:
+                with self.app.app_context():
+                    race_results["right"] = VerificationService.verify_code(
+                        email="concurrent_final_race@test.com",
+                        code=code_b,
+                        purpose=VerificationPurpose.PASSWORD_RESET,
+                        school_id=self.school.id,
+                    )
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        with patch.object(db.session, "rollback", side_effect=hooked_rollback):
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_wrong = ex.submit(wrong_final_worker)
+                f_right = ex.submit(right_racing_worker)
+                f_wrong.result(timeout=15)
+                f_right.result(timeout=15)
+
+        self.assertFalse(race_results["wrong"])
+        self.assertFalse(race_results["right"])
+        db.session.expire_all()
+        rec_b = db.session.get(VerificationCode, rec_b_id)
+        self.assertEqual(rec_b.attempts, 2)
+        self.assertIsNotNone(rec_b.used_at)
+
+        # Part C: Racing right + wrong attempts when fresh -> mutually consistent & never > max_attempts,
+        # and no attempt increment after successful consumption
+        code_c, rec_c_id = VerificationService.generate_code(
+            email="concurrent_consume_race@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+            max_attempts=5,
+        )
+        barrier_c = threading.Barrier(2)
+
+        def verify_c(submitted_code):
+            try:
+                with self.app.app_context():
+                    barrier_c.wait(timeout=10)
+                    return VerificationService.verify_code(
+                        email="concurrent_consume_race@test.com",
+                        code=submitted_code,
+                        purpose=VerificationPurpose.PASSWORD_RESET,
+                        school_id=self.school.id,
+                    )
+            finally:
+                with self.app.app_context():
+                    db.session.remove()
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            r_ok = ex.submit(verify_c, code_c)
+            r_bad = ex.submit(verify_c, "000000")
+            self.assertTrue(r_ok.result(timeout=15))
+            self.assertFalse(r_bad.result(timeout=15))
+
+        db.session.expire_all()
+        rec_c = db.session.get(VerificationCode, rec_c_id)
+        self.assertIsNotNone(rec_c.used_at)
+        attempts_after_consume = rec_c.attempts
+        self.assertLessEqual(attempts_after_consume, 1)
+        # Further wrong guess after consumption must never increment attempts
+        self.assertFalse(
+            VerificationService.verify_code(
+                email="concurrent_consume_race@test.com",
+                code="000000",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+        db.session.expire_all()
+        self.assertEqual(db.session.get(VerificationCode, rec_c_id).attempts, attempts_after_consume)
+
+    # =========================================================================
+    # Test Case 17: L1 Identity-Map Refresh & L2 Standalone Invalidation Tx
+    # =========================================================================
+
+    def test_17_stale_identity_map_refresh_and_invalidation_tx_contract(self):
+        """
+        Proves:
+        - L1: verify_code_and_get_record() and invalidate_previous_code() use populate_existing()
+          and honor concurrent DB updates even when an ORM row is cached in db.session.
+        - L2: invalidate_previous_code(commit=True) closes tx and advisory lock when 0 rows match,
+          while commit=False preserves unrelated staged changes.
+        """
+        code, rec_id = VerificationService.generate_code(
+            email="stale_imap@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        # Load row into db.session identity map BEFORE external DB mutation
+        cached = db.session.get(VerificationCode, rec_id)
+        self.assertIsNone(cached.used_at)
+        self.assertEqual(cached.attempts, 0)
+
+        # External connection marks row used_at & attempts=5
+        with db.engine.begin() as conn:
+            conn.execute(
+                sa.update(VerificationCode)
+                .where(VerificationCode.id == rec_id)
+                .values(attempts=5, used_at=datetime.now(timezone.utc))
+            )
+
+        # Without populate_existing(), cached ORM row would appear unused
+        self.assertIsNone(
+            VerificationService.verify_code_and_get_record(
+                email="stale_imap@test.com",
+                code=code,
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+
+        # Second check: stale identity map during verify (expires_at) & invalidate_previous_code() (used_at)
+        code2, rec2_id = VerificationService.generate_code(
+            email="stale_inv@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        _ = db.session.get(VerificationCode, rec2_id)
+        past_exp = datetime.now(timezone.utc) - timedelta(minutes=20)
+        with db.engine.begin() as conn:
+            conn.execute(
+                sa.update(VerificationCode)
+                .where(VerificationCode.id == rec2_id)
+                .values(expires_at=past_exp)
+            )
+        refreshed = VerificationService.verify_code_and_get_record(
+            email="stale_inv@test.com",
+            code=code2,
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        self.assertIsNone(refreshed)
+
+        # Also test invalidate_previous_code() with stale identity-map row modified externally to used
+        _, rec3_id = VerificationService.generate_code(
+            email="stale_inv_refresh@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        _ = db.session.get(VerificationCode, rec3_id)
+        ext_used_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        with db.engine.begin() as conn:
+            conn.execute(
+                sa.update(VerificationCode)
+                .where(VerificationCode.id == rec3_id)
+                .values(used_at=ext_used_at)
+            )
+        inv_stale = VerificationService.invalidate_previous_code(
+            email="stale_inv_refresh@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        self.assertEqual(inv_stale, 0)
+        db.session.expire_all()
+        self.assertEqual(db.session.get(VerificationCode, rec3_id).used_at, ext_used_at)
+
+        # L2: invalidate_previous_code(commit=True) with 0 matching rows closes tx cleanly
+        db.session.commit()
+        inv_count = VerificationService.invalidate_previous_code(
+            email="no_unused_codes@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+            commit=True,
+        )
+        self.assertEqual(inv_count, 0)
+        self.assertIsNone(db.session().get_transaction())
+        self.assertFalse(db.session().in_transaction())
+        adv_locks = db.session.execute(
+            sa.text(
+                "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+        ).scalar()
+        self.assertEqual(adv_locks, 0)
+        db.session.commit()
+
+        # L2: commit=False does not commit unrelated staged writes
+        staged_code = VerificationCode(
+            school_id=self.school.id,
+            email="staged_uncommitted@test.com",
+            user_id=None,
+            code_hash=generate_password_hash("123456"),
+            purpose=VerificationPurpose.PASSWORD_RESET.value,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+        )
+        db.session.add(staged_code)
+        VerificationService.invalidate_previous_code(
+            email="other_user@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+            commit=False,
+        )
+        self.assertTrue(db.session().in_transaction())
+        # Must still be uncommitted from an independent connection's perspective
+        with db.engine.connect() as ext_conn:
+            committed_count = ext_conn.execute(
+                sa.text(
+                    "SELECT COUNT(*) FROM verification_codes WHERE email = 'staged_uncommitted@test.com'"
+                )
+            ).scalar()
+            self.assertEqual(committed_count, 0)
+        db.session.rollback()
+        self.assertEqual(
+            VerificationCode.query.filter_by(email="staged_uncommitted@test.com").count(),
+            0,
+        )
+
+    # =========================================================================
+    # Test Case 18: L3 Ordering Tiebreaker & L4 Validation / Scope Guards
+    # =========================================================================
+
+    def test_18_deterministic_ordering_and_validation_edge_cases(self):
+        """
+        Proves L3 & L4:
+        - Equal created_at timestamps deterministically prefer highest VerificationCode.id DESC.
+        - school_id <= 0 rejected on generation/invalidation and returns None/False on verify/status.
+        - get_active_code_status() enforces REGISTRATION school_id and blocks unscoped tenant leakage.
+        - send_verification_email() rejects non-empty custom templates lacking '{code}' before minting.
+        """
+        # L3: Same created_at tiebreaker selects higher ID first in both status & verify
+        fixed_ts = datetime.now(timezone.utc)
+        rec_low = VerificationCode(
+            school_id=self.school.id,
+            email="tiebreak@test.com",
+            code_hash=generate_password_hash("111111"),
+            purpose=VerificationPurpose.PASSWORD_RESET.value,
+            expires_at=fixed_ts + timedelta(minutes=15),
+            created_at=fixed_ts,
+        )
+        rec_high = VerificationCode(
+            school_id=self.school.id,
+            email="tiebreak@test.com",
+            code_hash=generate_password_hash("222222"),
+            purpose=VerificationPurpose.PASSWORD_RESET.value,
+            expires_at=fixed_ts + timedelta(minutes=15),
+            created_at=fixed_ts,
+        )
+        db.session.add_all([rec_low, rec_high])
+        db.session.commit()
+
+        status = VerificationService.get_active_code_status(
+            email="tiebreak@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        self.assertIsNotNone(status)
+        self.assertEqual(status["id"], rec_high.id)
+        self.assertTrue(
+            VerificationService.verify_code(
+                email="tiebreak@test.com",
+                code="222222",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+
+        # L4: school_id <= 0 validation
+        for bad_school_id in (0, -1):
+            with self.assertRaises(ValueError):
+                VerificationService.generate_code(
+                    email="bad_sid@test.com",
+                    purpose=VerificationPurpose.PASSWORD_RESET,
+                    school_id=bad_school_id,
+                )
+            with self.assertRaises(ValueError):
+                VerificationService.invalidate_previous_code(
+                    email="bad_sid@test.com",
+                    purpose=VerificationPurpose.PASSWORD_RESET,
+                    school_id=bad_school_id,
+                )
+            self.assertFalse(
+                VerificationService.verify_code(
+                    email="bad_sid@test.com",
+                    code="123456",
+                    purpose=VerificationPurpose.PASSWORD_RESET,
+                    school_id=bad_school_id,
+                )
+            )
+            self.assertIsNone(
+                VerificationService.get_active_code_status(
+                    email="bad_sid@test.com",
+                    purpose=VerificationPurpose.PASSWORD_RESET,
+                    school_id=bad_school_id,
+                )
+            )
+
+        # L4: get_active_code_status() REGISTRATION & cross-school scope guard
+        with self.assertRaises(ValueError):
+            VerificationService.get_active_code_status(
+                email="scope_guard@test.com",
+                purpose=VerificationPurpose.REGISTRATION,
+                school_id=None,
+            )
+
+        VerificationService.generate_code(
+            email="tenant_only_status@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        self.assertIsNone(
+            VerificationService.get_active_code_status(
+                email="tenant_only_status@test.com",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=None,
+                exact_scope=False,
+            )
+        )
+        self.assertIsNotNone(
+            VerificationService.get_active_code_status(
+                email="tenant_only_status@test.com",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+            )
+        )
+
+        # L4: Custom email templates omitting '{code}' fail before generating any record
+        VerificationService.generate_code(
+            email="template_guard@test.com",
+            purpose=VerificationPurpose.PASSWORD_RESET,
+            school_id=self.school.id,
+        )
+        before_count = VerificationCode.query.filter_by(
+            email="template_guard@test.com", used_at=None
+        ).count()
+        self.assertEqual(before_count, 1)
+
+        with self.assertRaises(ValueError):
+            VerificationService.send_verification_email(
+                email="template_guard@test.com",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+                text_body="Missing placeholder body",
+            )
+        with self.assertRaises(ValueError):
+            VerificationService.send_verification_email(
+                email="template_guard@test.com",
+                purpose=VerificationPurpose.PASSWORD_RESET,
+                school_id=self.school.id,
+                html_body="<p>Missing placeholder html</p>",
+            )
+        # Existing code was NOT invalidated and no spare code was created
+        self.assertEqual(
+            VerificationCode.query.filter_by(email="template_guard@test.com", used_at=None).count(),
+            1,
         )

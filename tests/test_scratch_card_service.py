@@ -1,6 +1,9 @@
+import hashlib
+import threading
+from datetime import date, datetime, timezone
+from sqlalchemy import text
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
 import unittest
-from datetime import date
 from unittest.mock import patch
 from werkzeug.security import generate_password_hash
 
@@ -9,16 +12,27 @@ from app.extensions import db
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
 from app.models.permission import Permission
+from app.models.result_computation_run import ResultComputationRun
+from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.school_class import SchoolClass
+from app.models.school_result_configuration import SchoolResultConfiguration
 from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
+from app.models.student_subject_score import StudentSubjectScore
 from app.models.student_term_placement import StudentTermPlacement
+from app.models.subject import Subject
+from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.school_service import SchoolService
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
+from app.services.result.public_result_service import PublicResultService
+from app.services.result.result_computation_service import ResultComputationService
 from app.services.result.scratch_card_service import ScratchCardService
 
 
@@ -71,30 +85,7 @@ class TestScratchCardService(unittest.TestCase):
         # Pre-clean stale test data if a previous test run was interrupted
         cls._cleanup_stale_data()
 
-        # 2. Create isolated test schools
-        cls.school_alpha = School(
-            name="ScratchCard Test Alpha School",
-            email="sc_alpha@test.com",
-            phone="08080000001",
-            address="1 Alpha Way",
-        )
-        cls.school_beta = School(
-            name="ScratchCard Test Beta School",
-            email="sc_beta@test.com",
-            phone="08080000002",
-            address="2 Beta Way",
-        )
-        cls.school_gamma = School(
-            name="ScratchCard Test Gamma School",
-            email="sc_gamma@test.com",
-            phone="08080000003",
-            address="3 Gamma Way",
-        )
-        db.session.add_all([cls.school_alpha, cls.school_beta, cls.school_gamma])
-        db.session.flush()
-        cls.created_school_ids = [cls.school_alpha.id, cls.school_beta.id, cls.school_gamma.id]
-
-        # 3. Create test users
+        # 2. Create platform owner user + access codes before schools
         cls.user_super_admin = User(
             full_name="SC Super Admin",
             email="superadmin_sc@test.com",
@@ -103,6 +94,70 @@ class TestScratchCardService(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(
+            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None)
+        )
+
+        now = datetime.now(timezone.utc)
+        code_alpha = SchoolAccessCode(
+            code_prefix="ACX-SCA1",
+            code_hash=hashlib.sha256(b"SC_TEST_ALPHA").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        code_beta = SchoolAccessCode(
+            code_prefix="ACX-SCB1",
+            code_hash=hashlib.sha256(b"SC_TEST_BETA").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        code_gamma = SchoolAccessCode(
+            code_prefix="ACX-SCG1",
+            code_hash=hashlib.sha256(b"SC_TEST_GAMMA").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([code_alpha, code_beta, code_gamma])
+        db.session.flush()
+
+        # 2b. Create isolated test schools
+        cls.school_alpha = School(
+            name="ScratchCard Test Alpha School",
+            email="sc_alpha@test.com",
+            phone="08080000001",
+            address="1 Alpha Way",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_alpha.id,
+            is_active=True,
+        )
+        cls.school_beta = School(
+            name="ScratchCard Test Beta School",
+            email="sc_beta@test.com",
+            phone="08080000002",
+            address="2 Beta Way",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_beta.id,
+            is_active=True,
+        )
+        cls.school_gamma = School(
+            name="ScratchCard Test Gamma School",
+            email="sc_gamma@test.com",
+            phone="08080000003",
+            address="3 Gamma Way",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_gamma.id,
+            is_active=True,
+        )
+        db.session.add_all([cls.school_alpha, cls.school_beta, cls.school_gamma])
+        db.session.flush()
+        cls.created_school_ids = [cls.school_alpha.id, cls.school_beta.id, cls.school_gamma.id]
+
+        # 3. Create school test users
         cls.user_principal_alpha = User(
             full_name="SC Principal Alpha",
             email="principal_alpha_sc@test.com",
@@ -136,24 +191,18 @@ class TestScratchCardService(unittest.TestCase):
             is_active=True,
         )
 
-        all_users = [
-            cls.user_super_admin,
+        all_school_users = [
             cls.user_principal_alpha,
             cls.user_ict_admin_alpha,
             cls.user_teacher_alpha,
             cls.user_principal_beta,
         ]
-        db.session.add_all(all_users)
+        db.session.add_all(all_school_users)
         db.session.flush()
-        cls.school_alpha.owner_id = cls.user_super_admin.id
-        cls.school_beta.owner_id = cls.user_super_admin.id
-        cls.school_gamma.owner_id = cls.user_super_admin.id
-        db.session.flush()
-        cls.created_user_ids = [u.id for u in all_users]
+        cls.created_user_ids = [cls.user_super_admin.id] + [u.id for u in all_school_users]
 
-        # Assign user roles
+        # Assign remaining user roles
         user_roles = [
-            UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None),
             UserRole(user_id=cls.user_principal_alpha.id, role_id=cls.role_principal.id, school_id=cls.school_alpha.id),
             UserRole(user_id=cls.user_ict_admin_alpha.id, role_id=cls.role_ict_admin.id, school_id=cls.school_alpha.id),
             UserRole(user_id=cls.user_teacher_alpha.id, role_id=cls.role_teacher.id, school_id=cls.school_alpha.id),
@@ -3211,6 +3260,918 @@ class TestScratchCardVerifyPin(unittest.TestCase):
                 pin_hash=None,
             )
         )
+
+
+class TestScratchCardServiceConcurrencyAndSecurity(unittest.TestCase):
+    """
+    PostgreSQL-backed concurrency, lock-ordering, and authorization-revalidation suite
+    for ScratchCardService.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        setup_isolated_schema(cls, prefix="test_sc_conc")
+        cls.app.config["SCRATCH_CARD_HMAC_SECRET"] = "test_scratch_card_hmac_secret_32_bytes_long_min!"
+        hashed_pw = generate_password_hash("SecureSCConcPass123!")
+
+        cls.role_sa = Role.query.filter_by(name="SUPER_ADMIN").first()
+        cls.role_p = Role.query.filter_by(name="PRINCIPAL").first()
+        cls.role_ict = Role.query.filter_by(name="ICT_ADMIN").first()
+        cls.role_t = Role.query.filter_by(name="TEACHER").first()
+
+        for perm_name, roles in (
+            ("print_scratch_cards", [cls.role_p, cls.role_ict]),
+            ("manage_result_computation", [cls.role_p]),
+            ("publish_results", [cls.role_p]),
+        ):
+            perm = Permission.query.filter_by(name=perm_name).first()
+            if not perm:
+                perm = Permission(name=perm_name, description=perm_name)
+                db.session.add(perm)
+                db.session.flush()
+            for r in roles:
+                if not RolePermission.query.filter_by(role_id=r.id, permission_id=perm.id).first():
+                    db.session.add(RolePermission(role_id=r.id, permission_id=perm.id))
+        db.session.flush()
+
+        cls.sa_owner = User(
+            full_name="SC Conc SA Owner", email="sa_owner_scc@test.com",
+            phone="08041000001", school_id=None, password_hash=hashed_pw, is_active=True,
+        )
+        cls.sa_other = User(
+            full_name="SC Conc SA Other", email="sa_other_scc@test.com",
+            phone="08041000002", school_id=None, password_hash=hashed_pw, is_active=True,
+        )
+        db.session.add_all([cls.sa_owner, cls.sa_other])
+        db.session.flush()
+        db.session.add_all([
+            UserRole(user_id=cls.sa_owner.id, role_id=cls.role_sa.id, school_id=None),
+            UserRole(user_id=cls.sa_other.id, role_id=cls.role_sa.id, school_id=None),
+        ])
+
+        now = datetime.now(timezone.utc)
+        code = SchoolAccessCode(
+            code_prefix="ACX-SCCC",
+            code_hash=hashlib.sha256(b"SC_CONC_SCHOOL").hexdigest(),
+            issuer_id=cls.sa_owner.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add(code)
+        db.session.flush()
+
+        cls.school = School(
+            name="SC Conc School", email="school_scc@test.com",
+            phone="08042000001", address="1 Conc Way",
+            owner_id=cls.sa_owner.id, access_code_id=code.id, is_active=True,
+        )
+        db.session.add(cls.school)
+        db.session.flush()
+
+        cls.principal = User(
+            full_name="SC Conc Principal", email="principal_scc@test.com",
+            phone="08043000001", school_id=cls.school.id, password_hash=hashed_pw, is_active=True,
+        )
+        cls.ict = User(
+            full_name="SC Conc ICT", email="ict_scc@test.com",
+            phone="08043000002", school_id=cls.school.id, password_hash=hashed_pw, is_active=True,
+        )
+        db.session.add_all([cls.principal, cls.ict])
+        db.session.flush()
+        db.session.add_all([
+            UserRole(user_id=cls.principal.id, role_id=cls.role_p.id, school_id=cls.school.id),
+            UserRole(user_id=cls.ict.id, role_id=cls.role_ict.id, school_id=cls.school.id),
+        ])
+
+        cls.session = AcademicSession(
+            school_id=cls.school.id, name="2025/2026 Conc",
+            start_date=date(2025, 9, 1), end_date=date(2026, 7, 31), is_active=True,
+        )
+        cls.other_session = AcademicSession(
+            school_id=cls.school.id, name="2024/2025 Conc",
+            start_date=date(2024, 9, 1), end_date=date(2025, 7, 31), is_active=False,
+        )
+        db.session.add_all([cls.session, cls.other_session])
+        db.session.flush()
+
+        cls.term = AcademicTerm(
+            academic_session_id=cls.session.id, name="First Term Conc",
+            term_number=1, start_date=date(2025, 9, 1), end_date=date(2025, 12, 15), is_active=True,
+        )
+        db.session.add(cls.term)
+        db.session.flush()
+
+        cls.class_a = SchoolClass(
+            school_id=cls.school.id, academic_session_id=cls.session.id, level="JSS1", arm="A",
+        )
+        cls.class_b = SchoolClass(
+            school_id=cls.school.id, academic_session_id=cls.session.id, level="JSS1", arm="B",
+        )
+        db.session.add_all([cls.class_a, cls.class_b])
+        db.session.flush()
+
+        db.session.add(SchoolResultConfiguration(school_id=cls.school.id, ca_weight=40, exam_weight=60))
+        db.session.add(ResultGradingBand(school_id=cls.school.id, min_score=0, max_score=100, grade="A1", remark="Pass", display_order=1))
+        subj = Subject(school_id=cls.school.id, name="English", code="ENG", is_active=True)
+        db.session.add(subj)
+        db.session.flush()
+        offering = ClassSubjectOffering(
+            school_class_id=cls.class_a.id, subject_id=subj.id, academic_term_id=cls.term.id,
+            display_order=1, is_active=True,
+        )
+        db.session.add(offering)
+        db.session.flush()
+
+        cls.s1 = Student(
+            school_id=cls.school.id, registration_number="SCC/001",
+            surname="Adebayo", first_name="Bola", gender="Female", date_of_birth=date(2012, 1, 1), is_active=True,
+        )
+        cls.s2 = Student(
+            school_id=cls.school.id, registration_number="SCC/002",
+            surname="Chidi", first_name="Kelechi", gender="Male", date_of_birth=date(2012, 2, 2), is_active=True,
+        )
+        db.session.add_all([cls.s1, cls.s2])
+        db.session.flush()
+
+        cls.e1 = StudentEnrollment(student_id=cls.s1.id, academic_session_id=cls.session.id, enrollment_date=date(2025, 9, 1), status="active")
+        cls.e2 = StudentEnrollment(student_id=cls.s2.id, academic_session_id=cls.session.id, enrollment_date=date(2025, 9, 1), status="active")
+        db.session.add_all([cls.e1, cls.e2])
+        db.session.flush()
+
+        cls.p1 = StudentTermPlacement(student_enrollment_id=cls.e1.id, academic_term_id=cls.term.id, school_class_id=cls.class_a.id, placement_date=date(2025, 9, 1), is_current=True)
+        cls.p2 = StudentTermPlacement(student_enrollment_id=cls.e2.id, academic_term_id=cls.term.id, school_class_id=cls.class_a.id, placement_date=date(2025, 9, 1), is_current=True)
+        db.session.add_all([cls.p1, cls.p2])
+        db.session.flush()
+
+        db.session.add_all([
+            StudentSubjectScore(class_subject_offering_id=offering.id, student_id=cls.s1.id, ca_score=35, exam_score=50, entered_by=cls.principal.id),
+            StudentSubjectScore(class_subject_offering_id=offering.id, student_id=cls.s2.id, ca_score=30, exam_score=45, entered_by=cls.principal.id),
+        ])
+        db.session.flush()
+
+        cls.computation_run = ResultComputationService.compute_results(
+            cls.principal.id, cls.school.id, cls.session.id, cls.term.id, cls.class_a.id
+        )
+        cls.computation_run = ResultComputationService.publish_run(cls.principal.id, cls.computation_run.id)
+        db.session.commit()
+
+    @classmethod
+    def tearDownClass(cls):
+        teardown_isolated_schema(cls)
+
+    def tearDown(self):
+        db.session.rollback()
+        ScratchCard.query.filter_by(school_id=self.school.id).delete(synchronize_session=False)
+        for uid in (self.principal.id, self.ict.id):
+            u = db.session.get(User, uid)
+            if u:
+                u.is_active = True
+        if not UserRole.query.filter_by(user_id=self.ict.id, role_id=self.role_ict.id, school_id=self.school.id).first():
+            db.session.add(UserRole(user_id=self.ict.id, role_id=self.role_ict.id, school_id=self.school.id))
+        sc = db.session.get(School, self.school.id)
+        if sc:
+            sc.is_active = True
+            sc.owner_id = self.sa_owner.id
+        for eid in (self.e1.id, self.e2.id):
+            enr = db.session.get(StudentEnrollment, eid)
+            if enr:
+                enr.status = "active"
+        for pid in (self.p1.id, self.p2.id):
+            pl = db.session.get(StudentTermPlacement, pid)
+            if pl:
+                pl.school_class_id = self.class_a.id
+                pl.is_current = True
+        tm = db.session.get(AcademicTerm, self.term.id)
+        if tm:
+            tm.academic_session_id = self.session.id
+        db.session.commit()
+
+    def test_01_role_revocation_races_across_generation_lifecycle_and_reprint(self):
+        """
+        Concurrent role revocation (UserRole DELETE after pre-lock check, before lock acquisition)
+        aborts individual generation, bulk generation, replacement, revocation, and plaintext PIN reprinting.
+        """
+        existing_card, _ = ScratchCardService.generate_scratch_card(
+            self.principal.id, self.school.id, self.s1.id, self.session.id, self.term.id
+        )
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+
+        ops = [
+            ("generate", lambda: ScratchCardService.generate_scratch_card(
+                self.ict.id, self.school.id, self.s2.id, self.session.id, self.term.id
+            )),
+            ("bulk", lambda: ScratchCardService.generate_scratch_cards_bulk(
+                self.ict.id, self.school.id, [self.s2.id], self.session.id, self.term.id
+            )),
+            ("replace", lambda: ScratchCardService.replace_scratch_card(self.ict.id, existing_card.id)),
+            ("revoke", lambda: ScratchCardService.revoke_scratch_card(self.ict.id, existing_card.id)),
+            ("reprint", lambda: ScratchCardService.reprint_scratch_cards(
+                self.ict.id, self.school.id, card_ids=[existing_card.id]
+            )),
+        ]
+
+        for op_name, fn in ops:
+            entered = threading.Event()
+            revoked = threading.Event()
+            once = {"flag": False}
+
+            def hook_lock(school_id):
+                if not once["flag"]:
+                    once["flag"] = True
+                    entered.set()
+                    self.assertTrue(revoked.wait(timeout=5))
+                return orig_lock(school_id)
+
+            errs = []
+            with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_lock):
+                def w_op():
+                    with self.app.app_context():
+                        try:
+                            fn()
+                        except Exception as exc:
+                            errs.append(exc)
+                        finally:
+                            db.session.remove()
+
+                def w_rev():
+                    with self.app.app_context():
+                        self.assertTrue(entered.wait(timeout=5))
+                        UserRole.query.filter_by(
+                            user_id=self.ict.id, role_id=self.role_ict.id, school_id=self.school.id
+                        ).delete(synchronize_session=False)
+                        db.session.commit()
+                        revoked.set()
+                        db.session.remove()
+
+                t1 = threading.Thread(target=w_op)
+                t2 = threading.Thread(target=w_rev)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+            self.assertEqual(len(errs), 1, f"Expected PermissionError for {op_name}")
+            self.assertIsInstance(errs[0], PermissionError)
+            # Restore ICT role for next sub-test
+            db.session.add(UserRole(user_id=self.ict.id, role_id=self.role_ict.id, school_id=self.school.id))
+            db.session.commit()
+
+        self.assertEqual(db.session.get(ScratchCard, existing_card.id).status, ScratchCard.STATUS_ACTIVE)
+        self.assertIsNone(ScratchCard.query.filter_by(student_id=self.s2.id).first())
+
+    def test_02_school_deactivation_and_sa_ownership_enforcement(self):
+        """
+        - Concurrent school deactivation rejects school-bound generation and reprinting.
+        - Owning SUPER_ADMIN retains access when school is inactive; non-owner SUPER_ADMIN is denied.
+        """
+        card, _ = ScratchCardService.generate_scratch_card(
+            self.sa_owner.id, self.school.id, self.s1.id, self.session.id, self.term.id
+        )
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+        entered = threading.Event()
+        deactivated = threading.Event()
+        once = {"flag": False}
+
+        def hook_deact(school_id):
+            if not once["flag"]:
+                once["flag"] = True
+                entered.set()
+                self.assertTrue(deactivated.wait(timeout=5))
+            return orig_lock(school_id)
+
+        errs = []
+        with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_deact):
+            def w_reprint():
+                with self.app.app_context():
+                    try:
+                        ScratchCardService.reprint_scratch_cards(
+                            self.principal.id, self.school.id, card_ids=[card.id]
+                        )
+                    except Exception as exc:
+                        errs.append(exc)
+                    finally:
+                        db.session.remove()
+
+            def w_deact():
+                with self.app.app_context():
+                    self.assertTrue(entered.wait(timeout=5))
+                    SchoolService.deactivate_school(self.sa_owner.id, self.school.id)
+                    deactivated.set()
+                    db.session.remove()
+
+            t1 = threading.Thread(target=w_reprint)
+            t2 = threading.Thread(target=w_deact)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(len(errs), 1)
+        self.assertIsInstance(errs[0], PermissionError)
+        self.assertIn("deactivated", str(errs[0]).lower())
+
+        # Inactive school blocks school-bound generation too
+        with self.assertRaises(PermissionError):
+            ScratchCardService.generate_scratch_card(
+                self.principal.id, self.school.id, self.s2.id, self.session.id, self.term.id
+            )
+
+        # Owning SUPER_ADMIN succeeds; non-owner sa_other is denied
+        sa_reprinted = ScratchCardService.reprint_scratch_cards(
+            self.sa_owner.id, self.school.id, card_ids=[card.id]
+        )
+        self.assertEqual(len(sa_reprinted), 1)
+        with self.assertRaises(PermissionError):
+            ScratchCardService.generate_scratch_card(
+                self.sa_other.id, self.school.id, self.s2.id, self.session.id, self.term.id
+            )
+
+    def test_03_roster_transfer_enrollment_deactivation_and_term_mutation_races(self):
+        """
+        - Transferring s2 out of class_a between roster selection and Student lock skips s2 (only s1 gets card).
+        - Deactivating s1's enrollment during roster generation aborts empty revalidated roster.
+        - Mutating AcademicTerm.academic_session_id before AcademicTerm lock rejects card generation.
+        """
+        orig_lock_enroll = ScratchCardService._lock_and_validate_enrollments
+        # Transfer s2 out of class_a AFTER candidate roster query finds [s1, s2], BEFORE _lock_and_validate_enrollments
+        # Note: in PostgreSQL READ COMMITTED, hook right after Student FOR UPDATE (which is before _lock_and_validate_enrollments)
+        entered = threading.Event()
+        moved = threading.Event()
+        once = {"flag": False}
+
+        def hook_enr(sorted_student_ids, session_id):
+            if not once["flag"]:
+                once["flag"] = True
+                entered.set()
+                self.assertTrue(moved.wait(timeout=5))
+            return orig_lock_enroll(sorted_student_ids, session_id)
+
+        res_box = []
+        with patch.object(ScratchCardService, "_lock_and_validate_enrollments", side_effect=hook_enr):
+            def w_roster():
+                with self.app.app_context():
+                    res = ScratchCardService.generate_scratch_cards_for_class_roster(
+                        self.principal.id, self.school.id, self.session.id, self.term.id,
+                        school_class_id=self.class_a.id,
+                    )
+                    res_box.extend([c.student_id for c, _ in res])
+                    db.session.remove()
+
+            def w_move():
+                with self.app.app_context():
+                    self.assertTrue(entered.wait(timeout=5))
+                    db.session.execute(
+                        text("UPDATE student_term_placements SET school_class_id = :cb WHERE id = :pid"),
+                        {"cb": self.class_b.id, "pid": self.p2.id},
+                    )
+                    db.session.commit()
+                    moved.set()
+                    db.session.remove()
+
+            t1 = threading.Thread(target=w_roster)
+            t2 = threading.Thread(target=w_move)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(res_box, [self.s1.id])
+        self.assertIsNone(ScratchCard.query.filter_by(student_id=self.s2.id).first())
+
+        # Deactivating s2's enrollment when s2 is the sole student remaining without a card
+        ScratchCard.query.filter_by(school_id=self.school.id).delete(synchronize_session=False)
+        db.session.execute(
+            text("UPDATE student_term_placements SET is_current = FALSE WHERE id = :pid"),
+            {"pid": self.p1.id},
+        )
+        db.session.execute(
+            text("UPDATE student_term_placements SET school_class_id = :ca WHERE id = :pid"),
+            {"ca": self.class_a.id, "pid": self.p2.id},
+        )
+        db.session.commit()
+
+        entered.clear()
+        moved.clear()
+        once2 = {"flag": False}
+
+        def hook_enr2(sorted_student_ids, session_id):
+            if not once2["flag"]:
+                once2["flag"] = True
+                entered.set()
+                self.assertTrue(moved.wait(timeout=5))
+            return orig_lock_enroll(sorted_student_ids, session_id)
+
+        errs_enr = []
+        with patch.object(ScratchCardService, "_lock_and_validate_enrollments", side_effect=hook_enr2):
+            def w_roster2():
+                with self.app.app_context():
+                    try:
+                        ScratchCardService.generate_scratch_cards_for_class_roster(
+                            self.principal.id, self.school.id, self.session.id, self.term.id,
+                            school_class_id=self.class_a.id,
+                        )
+                    except Exception as exc:
+                        errs_enr.append(exc)
+                    finally:
+                        db.session.remove()
+
+            def w_deact_enr():
+                with self.app.app_context():
+                    self.assertTrue(entered.wait(timeout=5))
+                    db.session.execute(
+                        text("UPDATE student_enrollments SET status = 'inactive' WHERE id = :eid"),
+                        {"eid": self.e2.id},
+                    )
+                    db.session.commit()
+                    moved.set()
+                    db.session.remove()
+
+            t1 = threading.Thread(target=w_roster2)
+            t2 = threading.Thread(target=w_deact_enr)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(len(errs_enr), 1)
+        self.assertIsInstance(errs_enr[0], ValueError)
+        self.assertIsNone(ScratchCard.query.filter_by(school_id=self.school.id).first())
+
+        # AcademicTerm reassigned to other_session before term lock aborts generation
+        orig_sess_term = ScratchCardService._lock_and_validate_session_term
+        entered.clear()
+        moved.clear()
+        once3 = {"flag": False}
+
+        def hook_st(school_id, academic_session_id, academic_term_id):
+            if not once3["flag"]:
+                once3["flag"] = True
+                entered.set()
+                self.assertTrue(moved.wait(timeout=5))
+            return orig_sess_term(school_id, academic_session_id, academic_term_id)
+
+        errs_term = []
+        with patch.object(ScratchCardService, "_lock_and_validate_session_term", side_effect=hook_st):
+            def w_gen():
+                with self.app.app_context():
+                    try:
+                        ScratchCardService.generate_scratch_card(
+                            self.principal.id, self.school.id, self.s1.id, self.session.id, self.term.id
+                        )
+                    except Exception as exc:
+                        errs_term.append(exc)
+                    finally:
+                        db.session.remove()
+
+            def w_mut_term():
+                with self.app.app_context():
+                    self.assertTrue(entered.wait(timeout=5))
+                    db.session.execute(
+                        text("UPDATE academic_terms SET academic_session_id = :os WHERE id = :tid"),
+                        {"os": self.other_session.id, "tid": self.term.id},
+                    )
+                    db.session.commit()
+                    moved.set()
+                    db.session.remove()
+
+            t1 = threading.Thread(target=w_gen)
+            t2 = threading.Thread(target=w_mut_term)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(len(errs_term), 1)
+        self.assertIn("does not belong to the specified academic session", str(errs_term[0]))
+
+    def test_04_concurrent_generation_replacement_redemption_and_revocation(self):
+        """
+        - Concurrent generate_scratch_card for the same student commits exactly 1 ACTIVE card.
+        - Concurrent replace_scratch_card + generate_scratch_card leaves at most 1 ACTIVE card.
+        - Concurrent replace_scratch_card + redeem_scratch_card preserves card integrity without deadlocks.
+        - Concurrent revoke_scratch_card + redeem_scratch_card serializes cleanly (at most one succeeds).
+        """
+        principal_id = self.principal.id
+        school_id = self.school.id
+        session_id = self.session.id
+        term_id = self.term.id
+        class_a_id = self.class_a.id
+        s1_id = self.s1.id
+        s1_reg = self.s1.registration_number
+        s2_id = self.s2.id
+        s2_reg = self.s2.registration_number
+
+        # A. Concurrent duplicate generation
+        b1 = threading.Barrier(2)
+        ok_gen, err_gen = [], []
+
+        def w_gen():
+            with self.app.app_context():
+                try:
+                    b1.wait(timeout=5)
+                    c, _ = ScratchCardService.generate_scratch_card(
+                        principal_id, school_id, s1_id, session_id, term_id
+                    )
+                    ok_gen.append(c.id)
+                except Exception as exc:
+                    err_gen.append(exc)
+                finally:
+                    db.session.remove()
+
+        t1, t2 = threading.Thread(target=w_gen), threading.Thread(target=w_gen)
+        t1.start(); t2.start(); t1.join(timeout=15); t2.join(timeout=15)
+        self.assertEqual(len(ok_gen), 1)
+        self.assertEqual(len(err_gen), 1)
+        self.assertEqual(
+            ScratchCard.query.filter_by(
+                student_id=s1_id, academic_term_id=term_id, status=ScratchCard.STATUS_ACTIVE
+            ).count(),
+            1,
+        )
+
+        # B. Concurrent replace + generate on s1
+        card_id = ok_gen[0]
+        b2 = threading.Barrier(2)
+        rg_errs = []
+
+        def w_rep():
+            with self.app.app_context():
+                try:
+                    b2.wait(timeout=5)
+                    ScratchCardService.replace_scratch_card(principal_id, card_id)
+                except Exception as exc:
+                    rg_errs.append(("rep", exc))
+                finally:
+                    db.session.remove()
+
+        def w_gen2():
+            with self.app.app_context():
+                try:
+                    b2.wait(timeout=5)
+                    ScratchCardService.generate_scratch_card(
+                        principal_id, school_id, s1_id, session_id, term_id
+                    )
+                except ValueError:
+                    pass
+                except Exception as exc:
+                    rg_errs.append(("gen", exc))
+                finally:
+                    db.session.remove()
+
+        t1, t2 = threading.Thread(target=w_rep), threading.Thread(target=w_gen2)
+        t1.start(); t2.start(); t1.join(timeout=15); t2.join(timeout=15)
+        self.assertEqual(rg_errs, [])
+        self.assertEqual(
+            ScratchCard.query.filter_by(
+                student_id=s1_id, academic_term_id=term_id, status=ScratchCard.STATUS_ACTIVE
+            ).count(),
+            1,
+        )
+
+        # C. Concurrent replace + redeem on active card for s1
+        active_card = ScratchCard.query.filter_by(
+            student_id=s1_id, academic_term_id=term_id, status=ScratchCard.STATUS_ACTIVE
+        ).first()
+        active_card_id = active_card.id
+        active_pin = active_card.pin
+        b3 = threading.Barrier(2)
+        rr_unexpected = []
+
+        def w_rep2():
+            with self.app.app_context():
+                try:
+                    b3.wait(timeout=5)
+                    ScratchCardService.replace_scratch_card(principal_id, active_card_id)
+                except Exception as exc:
+                    rr_unexpected.append(("rep2", exc))
+                finally:
+                    db.session.remove()
+
+        def w_red():
+            with self.app.app_context():
+                try:
+                    b3.wait(timeout=5)
+                    PublicResultService.redeem_scratch_card(
+                        school_id, term_id, class_a_id, s1_reg, active_pin
+                    )
+                except ValueError:
+                    pass
+                except Exception as exc:
+                    rr_unexpected.append(("red", exc))
+                finally:
+                    db.session.remove()
+
+        t1, t2 = threading.Thread(target=w_rep2), threading.Thread(target=w_red)
+        t1.start(); t2.start(); t1.join(timeout=15); t2.join(timeout=15)
+        self.assertEqual(rr_unexpected, [])
+        db.session.expire_all()
+        refreshed_old = db.session.get(ScratchCard, active_card_id)
+        self.assertIn(refreshed_old.status, {ScratchCard.STATUS_REVOKED, ScratchCard.STATUS_USED})
+
+        # D. Concurrent revoke + redeem on s2 card
+        c2, p2 = ScratchCardService.generate_scratch_card(
+            principal_id, school_id, s2_id, session_id, term_id
+        )
+        c2_id = c2.id
+        b4 = threading.Barrier(2)
+        rev_red_ok, rev_red_err, rev_red_unexp = [], [], []
+
+        def w_revoke():
+            with self.app.app_context():
+                try:
+                    b4.wait(timeout=5)
+                    ScratchCardService.revoke_scratch_card(principal_id, c2_id)
+                    rev_red_ok.append("revoked")
+                except ValueError as ve:
+                    rev_red_err.append(("rev", ve))
+                except Exception as exc:
+                    rev_red_unexp.append(("rev", exc))
+                finally:
+                    db.session.remove()
+
+        def w_redeem2():
+            with self.app.app_context():
+                try:
+                    b4.wait(timeout=5)
+                    PublicResultService.redeem_scratch_card(
+                        school_id, term_id, class_a_id, s2_reg, p2
+                    )
+                    rev_red_ok.append("redeemed")
+                except ValueError as ve:
+                    rev_red_err.append(("red", ve))
+                except Exception as exc:
+                    rev_red_unexp.append(("red", exc))
+                finally:
+                    db.session.remove()
+
+        t1, t2 = threading.Thread(target=w_revoke), threading.Thread(target=w_redeem2)
+        t1.start(); t2.start(); t1.join(timeout=15); t2.join(timeout=15)
+        self.assertEqual(rev_red_unexp, [])
+        self.assertEqual(len(rev_red_ok), 1)
+        self.assertEqual(len(rev_red_err), 1)
+
+    def test_05_concurrent_revocation_and_explicit_or_criteria_reprinting(self):
+        """
+        - Explicit-ID reprinting preserves caller order [c2.id, c1.id] while locking deterministically.
+        - If card is revoked before explicit-ID reprint locks cards, reprint rejects cleanly with ValueError.
+        - Criteria-based reprinting excludes any card concurrently revoked before card lock acquisition.
+        - Revoked card never exposes plaintext PIN via reprinting.
+        """
+        c1, p1 = ScratchCardService.generate_scratch_card(
+            self.principal.id, self.school.id, self.s1.id, self.session.id, self.term.id
+        )
+        c2, p2 = ScratchCardService.generate_scratch_card(
+            self.principal.id, self.school.id, self.s2.id, self.session.id, self.term.id
+        )
+
+        # Preserve caller's reverse order [c2.id, c1.id]
+        reprinted = ScratchCardService.reprint_scratch_cards(
+            self.principal.id, self.school.id, card_ids=[c2.id, c1.id]
+        )
+        self.assertEqual([item["card"]["id"] for item in reprinted], [c2.id, c1.id])
+        self.assertEqual([item["pin"] for item in reprinted], [p2, p1])
+
+        # Revoke c2 concurrently before reprint locks cards -> explicit fails; criteria excludes c2
+        orig_lock = ScoreEntryControlLockService.lock_school_shared
+        entered = threading.Event()
+        revoked = threading.Event()
+        once = {"flag": False}
+
+        def hook_rev(school_id):
+            if not once["flag"]:
+                once["flag"] = True
+                entered.set()
+                self.assertTrue(revoked.wait(timeout=5))
+            return orig_lock(school_id)
+
+        exp_errs = []
+        with patch.object(ScoreEntryControlLockService, "lock_school_shared", side_effect=hook_rev):
+            def w_reprint_exp():
+                with self.app.app_context():
+                    try:
+                        ScratchCardService.reprint_scratch_cards(
+                            self.principal.id, self.school.id, card_ids=[c1.id, c2.id]
+                        )
+                    except Exception as exc:
+                        exp_errs.append(exc)
+                    finally:
+                        db.session.remove()
+
+            def w_rev_c2():
+                with self.app.app_context():
+                    self.assertTrue(entered.wait(timeout=5))
+                    ScratchCardService.revoke_scratch_card(self.principal.id, c2.id)
+                    revoked.set()
+                    db.session.remove()
+
+            t1 = threading.Thread(target=w_reprint_exp)
+            t2 = threading.Thread(target=w_rev_c2)
+            t1.start(); t2.start(); t1.join(timeout=10); t2.join(timeout=10)
+
+        self.assertEqual(len(exp_errs), 1)
+        self.assertIsInstance(exp_errs[0], ValueError)
+        self.assertIn("not active", str(exp_errs[0]).lower())
+
+        # Criteria-based reprint never returns c2
+        crit = ScratchCardService.reprint_scratch_cards(
+            self.principal.id, self.school.id,
+            academic_session_id=self.session.id, academic_term_id=self.term.id,
+            school_class_id=self.class_a.id,
+        )
+        self.assertEqual([item["card"]["id"] for item in crit], [c1.id])
+        self.assertEqual(crit[0]["pin"], p1)
+
+        # Explicitly reject direct reprint of revoked c2
+        with self.assertRaises(ValueError):
+            ScratchCardService.reprint_scratch_cards(self.principal.id, self.school.id, card_ids=[c2.id])
+
+    def test_06_explicit_id_reprint_hierarchy_locks_order_and_concurrent_mutation(self):
+        """
+        - Explicit-ID reprint without hierarchy filters locks referenced AcademicSession rows
+          (id ASC) -> AcademicTerm rows (id ASC) using FOR SHARE and reuses them for metadata.
+        - Explicit-ID reprint with only academic_term_id still locks AcademicSession before AcademicTerm.
+        - Explicit-ID reprint with both academic_session_id and academic_term_id succeeds.
+        - Multiple cards whose session_id / term_id ordering opposes card_id ordering lock deterministically
+          while preserving the caller's requested card_ids order in the returned payload.
+        - Concurrent AcademicSession/AcademicTerm mutation either blocks while reprint holds FOR SHARE
+          or is observed cleanly via populate_existing() / raises inconsistency if term moved sessions.
+        """
+        # Create second term under session and a card in other_session (lower or higher ID vs session)
+        term_other_sess = AcademicTerm(
+            academic_session_id=self.other_session.id,
+            name="Other Session Term",
+            term_number=1,
+            start_date=date(2024, 9, 1),
+            end_date=date(2024, 12, 15),
+            is_active=False,
+        )
+        db.session.add(term_other_sess)
+        db.session.flush()
+        db.session.add(
+            StudentEnrollment(
+                student_id=self.s2.id,
+                academic_session_id=self.other_session.id,
+                enrollment_date=date(2024, 9, 1),
+                status="active",
+            )
+        )
+        db.session.commit()
+
+        try:
+            # Card 1 (lower card_id): references self.other_session (id=2 > 1) and term_other_sess (id=2 > 1)
+            c_lower, p_lower = ScratchCardService.generate_scratch_card(
+                self.principal.id, self.school.id, self.s2.id, self.other_session.id, term_other_sess.id
+            )
+            # Card 2 (higher card_id): references self.session (id=1) and self.term (id=1)
+            c_higher, p_higher = ScratchCardService.generate_scratch_card(
+                self.principal.id, self.school.id, self.s1.id, self.session.id, self.term.id
+            )
+            self.assertLess(c_lower.id, c_higher.id)
+            self.assertGreater(self.other_session.id, self.session.id)
+            self.assertGreater(term_other_sess.id, self.term.id)
+
+            school_id = self.school.id
+            principal_id = self.principal.id
+            session_id = self.session.id
+            other_session_id = self.other_session.id
+            term_id = self.term.id
+            term_other_id = term_other_sess.id
+            c_low_id, c_high_id = c_lower.id, c_higher.id
+
+            # 1. Track exact SQL FOR SHARE statements across mixed-order cards without filters
+            from sqlalchemy import event
+            captured_sql = []
+
+            def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+                if "FOR SHARE" in statement and (
+                    "academic_sessions" in statement
+                    or "academic_terms" in statement
+                    or "scratch_cards" in statement
+                ):
+                    captured_sql.append(statement)
+
+            event.listen(db.engine, "before_cursor_execute", before_cursor_execute)
+            try:
+                # Request in [c_high_id, c_low_id] order
+                res_no_filters = ScratchCardService.reprint_scratch_cards(
+                    principal_id, school_id, card_ids=[c_high_id, c_low_id]
+                )
+                self.assertEqual([r["card"]["id"] for r in res_no_filters], [c_high_id, c_low_id])
+                self.assertEqual([r["pin"] for r in res_no_filters], [p_higher, p_lower])
+                self.assertEqual(res_no_filters[0]["card"]["session_name"], "2025/2026 Conc")
+                self.assertEqual(res_no_filters[1]["card"]["session_name"], "2024/2025 Conc")
+
+                # Verify canonical order: scratch_cards -> academic_sessions (ORDER BY id ASC) -> academic_terms (ORDER BY id ASC)
+                tables = []
+                for stmt in captured_sql:
+                    if "FROM scratch_cards" in stmt:
+                        tables.append("scratch_cards")
+                    elif "FROM academic_sessions" in stmt:
+                        self.assertIn("ORDER BY academic_sessions.id ASC", stmt)
+                        tables.append("academic_sessions")
+                    elif "FROM academic_terms" in stmt:
+                        self.assertIn("ORDER BY academic_terms.id ASC", stmt)
+                        tables.append("academic_terms")
+                self.assertEqual(tables, ["scratch_cards", "academic_sessions", "academic_terms"])
+
+                # 2. Explicit-ID reprint with ONLY academic_term_id supplied -> still locks Session BEFORE Term
+                captured_sql.clear()
+                res_term_only = ScratchCardService.reprint_scratch_cards(
+                    principal_id, school_id, card_ids=[c_high_id], academic_term_id=term_id
+                )
+                self.assertEqual([r["card"]["id"] for r in res_term_only], [c_high_id])
+                term_only_tables = []
+                for stmt in captured_sql:
+                    if "FROM scratch_cards" in stmt:
+                        term_only_tables.append("scratch_cards")
+                    elif "FROM academic_sessions" in stmt:
+                        term_only_tables.append("academic_sessions")
+                    elif "FROM academic_terms" in stmt:
+                        term_only_tables.append("academic_terms")
+                self.assertEqual(term_only_tables, ["scratch_cards", "academic_sessions", "academic_terms"])
+
+                # 3. Explicit-ID reprint with BOTH academic_session_id and academic_term_id
+                captured_sql.clear()
+                res_both = ScratchCardService.reprint_scratch_cards(
+                    principal_id, school_id,
+                    card_ids=[c_low_id],
+                    academic_session_id=other_session_id,
+                    academic_term_id=term_other_id,
+                )
+                self.assertEqual([r["card"]["id"] for r in res_both], [c_low_id])
+                self.assertEqual(res_both[0]["card"]["term_name"], "Other Session Term")
+            finally:
+                event.remove(db.engine, "before_cursor_execute", before_cursor_execute)
+
+            # 4. Concurrent AcademicSession/AcademicTerm mutation while explicit-ID reprint holds locks
+            #    and concurrent reassignment before locks
+            entered = threading.Event()
+            release_reprint = threading.Event()
+            orig_serialize = ScratchCardService.serialize_card_for_printing
+            once_hold = {"flag": False}
+
+            def hook_hold_sess(card):
+                if not once_hold["flag"]:
+                    once_hold["flag"] = True
+                    entered.set()
+                    self.assertTrue(release_reprint.wait(timeout=5))
+                return orig_serialize(card)
+
+            mut_finished = threading.Event()
+            mut_errs = []
+            with patch.object(ScratchCardService, "serialize_card_for_printing", side_effect=hook_hold_sess):
+                def w_reprint_hold():
+                    with self.app.app_context():
+                        ScratchCardService.reprint_scratch_cards(
+                            principal_id, school_id, card_ids=[c_high_id]
+                        )
+                        db.session.remove()
+
+                def w_rename_session():
+                    with self.app.app_context():
+                        try:
+                            self.assertTrue(entered.wait(timeout=5))
+                            db.session.execute(
+                                text("UPDATE academic_sessions SET name = 'Mutated Concurrent' WHERE id = :sid"),
+                                {"sid": session_id},
+                            )
+                            db.session.commit()
+                            mut_finished.set()
+                        except Exception as exc:
+                            mut_errs.append(exc)
+                        finally:
+                            db.session.remove()
+
+                p = threading.Thread(target=w_reprint_hold)
+                m = threading.Thread(target=w_rename_session)
+                p.start()
+                self.assertTrue(entered.wait(timeout=5))
+                m.start()
+                # UPDATE academic_sessions must block until explicit reprint commits and releases FOR SHARE
+                self.assertFalse(mut_finished.wait(timeout=0.15))
+                release_reprint.set()
+                p.join(timeout=10)
+                m.join(timeout=10)
+
+            self.assertEqual(mut_errs, [])
+            self.assertTrue(mut_finished.is_set())
+
+            # Next reprint observes the updated session name cleanly via populate_existing()
+            refreshed = ScratchCardService.reprint_scratch_cards(
+                principal_id, school_id, card_ids=[c_high_id]
+            )
+            self.assertEqual(refreshed[0]["card"]["session_name"], "Mutated Concurrent")
+        finally:
+            db.session.execute(
+                text("UPDATE academic_sessions SET name = '2025/2026 Conc' WHERE id = :sid"),
+                {"sid": self.session.id},
+            )
+            ScratchCard.query.filter_by(school_id=self.school.id).delete(synchronize_session=False)
+            StudentEnrollment.query.filter_by(
+                student_id=self.s2.id, academic_session_id=self.other_session.id
+            ).delete(synchronize_session=False)
+            AcademicTerm.query.filter_by(id=term_other_sess.id).delete(synchronize_session=False)
+            db.session.commit()
 
 
 if __name__ == "__main__":

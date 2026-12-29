@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 from typing import Any, List, Optional, Set, Union
 from sqlalchemy import and_, func, or_
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models.academic_session import AcademicSession
@@ -14,6 +15,7 @@ from app.models.student_enrollment import StudentEnrollment
 from app.models.student_term_placement import StudentTermPlacement
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 
@@ -25,6 +27,99 @@ class StudentService:
     VIEW_PERMISSION: str = "view_students"
     EDIT_PERMISSION: str = "edit_students"
     ADMIN_ROLES: Set[str] = {"PRINCIPAL", "ICT_ADMIN"}
+    PG_UNIQUE_VIOLATION_CODE: str = "23505"
+    REG_NUM_UNIQUE_CONSTRAINT: str = "uq_student_school_registration_number"
+
+    @classmethod
+    def _enforce_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces platform SUPER_ADMIN strict school ownership and active-school
+        restrictions for school-bound callers against an authoritative School instance.
+        """
+        if AuthorizationService.is_super_admin(user):
+            if school.owner_id != user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+            return
+
+        if user.school_id is None:
+            raise PermissionError("User is not associated with any school.")
+        if user.school_id != school.id:
+            raise PermissionError("Cannot access or operate on another school.")
+        if not school.is_active:
+            raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _resolve_fresh_target_school(cls, user: User, school_id: Optional[int] = None) -> School:
+        if school_id is not None:
+            cls._validate_id(school_id, "school ID")
+        target_school = TargetSchoolResolver.resolve_target_school(
+            calling_user=user,
+            explicit_school_id=school_id,
+        )
+        fresh_school = (
+            db.session.query(School)
+            .filter(School.id == target_school.id)
+            .populate_existing()
+            .first()
+        )
+        if not fresh_school:
+            raise ValueError(f"School with ID {target_school.id} not found.")
+        cls._enforce_school_access(user=user, school=fresh_school)
+        return fresh_school
+
+    @classmethod
+    def _resolve_fresh_resource_school(cls, user: User, resource_school_id: int) -> School:
+        cls._validate_id(resource_school_id, "school ID")
+        target_school = TargetSchoolResolver.resolve_resource_school(
+            calling_user=user,
+            resource_school_id=resource_school_id,
+        )
+        fresh_school = (
+            db.session.query(School)
+            .filter(School.id == target_school.id)
+            .populate_existing()
+            .first()
+        )
+        if not fresh_school:
+            raise ValueError(f"School with ID {resource_school_id} not found.")
+        cls._enforce_school_access(user=user, school=fresh_school)
+        return fresh_school
+
+    @classmethod
+    def _is_registration_number_unique_violation(cls, error: IntegrityError) -> bool:
+        orig = getattr(error, "orig", None)
+        if orig is None:
+            return False
+        diag = getattr(orig, "diag", None)
+        sqlstate = (
+            getattr(orig, "pgcode", None)
+            or getattr(orig, "sqlstate", None)
+            or (getattr(diag, "sqlstate", None) if diag is not None else None)
+        )
+        if sqlstate != cls.PG_UNIQUE_VIOLATION_CODE:
+            return False
+        constraint_name = (
+            (getattr(diag, "constraint_name", None) if diag is not None else None)
+            or getattr(orig, "constraint_name", None)
+        )
+        if constraint_name:
+            return constraint_name == cls.REG_NUM_UNIQUE_CONSTRAINT
+        return cls.REG_NUM_UNIQUE_CONSTRAINT in str(error)
+
+    @classmethod
+    def _lock_school_class(cls, school_class_id: int, school_id: int) -> SchoolClass:
+        school_class = (
+            db.session.query(SchoolClass)
+            .filter(SchoolClass.id == school_class_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not school_class:
+            raise ValueError(f"School class with ID {school_class_id} not found.")
+        if school_class.school_id != school_id:
+            raise ValueError("School class does not belong to this school.")
+        return school_class
 
     @classmethod
     def _validate_id(cls, value: Any, name: str) -> int:
@@ -137,6 +232,31 @@ class StudentService:
         }
 
     @classmethod
+    def _revalidate_form_teacher_caller(
+        cls,
+        user_id: int,
+        school_id: int,
+        error_message: str,
+    ) -> User:
+        """
+        Revalidates under active locks that the caller remains an active user in the
+        authoritative school and still holds the school-scoped TEACHER role.
+        """
+        refreshed_caller = db.session.get(User, user_id, populate_existing=True)
+        if (
+            not refreshed_caller
+            or not refreshed_caller.is_active
+            or refreshed_caller.school_id != school_id
+        ):
+            raise PermissionError(error_message)
+
+        refreshed_roles = cls._get_caller_roles(refreshed_caller, school_id)
+        if "TEACHER" not in refreshed_roles:
+            raise PermissionError(error_message)
+
+        return refreshed_caller
+
+    @classmethod
     def create_student(
         cls,
         calling_user: Union[User, int],
@@ -164,17 +284,15 @@ class StudentService:
         - Commits once and returns the created Student
         """
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
-
         cls._validate_id(school_id, "school ID")
 
-        school = db.session.get(School, school_id)
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        target_school = cls._resolve_fresh_target_school(user=user, school_id=school_id)
 
         is_super_admin = AuthorizationService.is_super_admin(user)
+        is_admin = is_super_admin
+        is_teacher = False
 
         if is_super_admin:
-            target_school = TargetSchoolResolver.resolve_target_school(calling_user=user, explicit_school_id=school.id)
             if not AuthorizationService.has_permission_for_school(
                 user=user,
                 permission_name=cls.CREATE_PERMISSION,
@@ -182,10 +300,7 @@ class StudentService:
             ):
                 raise PermissionError("User does not have permission to create students for this school.")
         else:
-            if user.school_id is None or user.school_id != school.id:
-                raise PermissionError("User does not have permission to create students for this school.")
-
-            roles = cls._get_caller_roles(user, school.id)
+            roles = cls._get_caller_roles(user, target_school.id)
             is_admin = bool(roles & cls.ADMIN_ROLES)
             is_teacher = "TEACHER" in roles
 
@@ -196,10 +311,12 @@ class StudentService:
                 if not AuthorizationService.has_permission_for_school(
                     user=user,
                     permission_name=cls.CREATE_PERMISSION,
-                    school_id=school.id,
+                    school_id=target_school.id,
                 ):
                     raise PermissionError("User does not have permission to create students for this school.")
             elif is_teacher:
+                cls._validate_id(school_class_id, "school class ID")
+                cls._validate_id(academic_term_id, "academic term ID")
                 assignment = (
                     FormTeacherAssignment.query
                     .join(SchoolClass, SchoolClass.id == FormTeacherAssignment.school_class_id)
@@ -208,7 +325,7 @@ class StudentService:
                         FormTeacherAssignment.school_class_id == school_class_id,
                         FormTeacherAssignment.academic_term_id == academic_term_id,
                         FormTeacherAssignment.is_active.is_(True),
-                        SchoolClass.school_id == school.id,
+                        SchoolClass.school_id == target_school.id,
                         SchoolClass.school_id == user.school_id,
                     )
                     .first()
@@ -229,77 +346,116 @@ class StudentService:
         parsed_dob = cls._parse_date_of_birth(date_of_birth)
         cleaned_passport = cls._normalize_optional_passport_photo_key(passport_photo_key)
 
-        # Verify registration number uniqueness within the school
-        existing_reg = Student.query.filter(
-            Student.school_id == school.id,
-            func.lower(Student.registration_number) == cleaned_reg.lower(),
-        ).first()
-        if existing_reg:
-            raise ValueError(f"A student with registration number '{cleaned_reg}' already exists for this school.")
-
-        # Validate academic session
+        # Validate academic session, term, class IDs before locking
         cls._validate_id(academic_session_id, "academic session ID")
-        session = db.session.get(AcademicSession, academic_session_id)
-        if not session:
-            raise ValueError(f"Academic session with ID {academic_session_id} not found.")
-        if session.school_id != school.id:
-            raise ValueError("Academic session does not belong to this school.")
-
-        # Validate academic term
         cls._validate_id(academic_term_id, "academic term ID")
-        term = db.session.get(AcademicTerm, academic_term_id)
-        if not term:
-            raise ValueError(f"Academic term with ID {academic_term_id} not found.")
-        if term.academic_session_id != session.id:
-            raise ValueError("Academic term does not belong to the specified academic session.")
-
-        # Validate school class
         cls._validate_id(school_class_id, "school class ID")
-        school_class = db.session.get(SchoolClass, school_class_id)
-        if not school_class:
-            raise ValueError(f"School class with ID {school_class_id} not found.")
-        if school_class.school_id != school.id:
-            raise ValueError("School class does not belong to this school.")
-        if school_class.academic_session_id != session.id:
-            raise ValueError("School class does not belong to the specified academic session.")
 
-        current_date = datetime.now(timezone.utc).date()
+        try:
+            # Canonical root lock: School (FOR UPDATE) serializes concurrent registration-number
+            # uniqueness checks within the same school, followed by SchoolClass (FOR UPDATE).
+            locked_school = ScoreEntryControlLockService.lock_school_exclusive(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
 
-        # Atomic creation workflow
-        student = Student(
-            school_id=school.id,
-            registration_number=cleaned_reg,
-            surname=cleaned_surname,
-            first_name=cleaned_first_name,
-            other_name=cleaned_other_name,
-            gender=cleaned_gender,
-            date_of_birth=parsed_dob,
-            passport_photo_key=cleaned_passport,
-            is_active=True,
-        )
-        db.session.add(student)
-        db.session.flush()
+            # Validate school class under lock (School -> SchoolClass)
+            school_class = cls._lock_school_class(school_class_id, locked_school.id)
 
-        enrollment = StudentEnrollment(
-            student_id=student.id,
-            academic_session_id=session.id,
-            enrollment_date=current_date,
-            status="active",
-        )
-        db.session.add(enrollment)
-        db.session.flush()
+            # Validate academic session
+            session = db.session.get(AcademicSession, academic_session_id, populate_existing=True)
+            if not session:
+                raise ValueError(f"Academic session with ID {academic_session_id} not found.")
+            if session.school_id != locked_school.id:
+                raise ValueError("Academic session does not belong to this school.")
 
-        placement = StudentTermPlacement(
-            student_enrollment_id=enrollment.id,
-            academic_term_id=term.id,
-            school_class_id=school_class.id,
-            placement_date=current_date,
-            is_current=True,
-        )
-        db.session.add(placement)
+            # Validate academic term
+            term = db.session.get(AcademicTerm, academic_term_id, populate_existing=True)
+            if not term:
+                raise ValueError(f"Academic term with ID {academic_term_id} not found.")
+            if term.academic_session_id != session.id:
+                raise ValueError("Academic term does not belong to the specified academic session.")
+            if school_class.academic_session_id != session.id:
+                raise ValueError("School class does not belong to the specified academic session.")
 
-        db.session.commit()
-        return student
+            # Revalidate caller role and active FormTeacherAssignment under School -> SchoolClass locks
+            if is_teacher and not is_admin:
+                refreshed_caller = cls._revalidate_form_teacher_caller(
+                    user_id=user.id,
+                    school_id=locked_school.id,
+                    error_message="User does not have permission to create students for this school.",
+                )
+                locked_assignment = (
+                    db.session.query(FormTeacherAssignment)
+                    .join(SchoolClass, SchoolClass.id == FormTeacherAssignment.school_class_id)
+                    .filter(
+                        FormTeacherAssignment.teacher_id == refreshed_caller.id,
+                        FormTeacherAssignment.school_class_id == school_class.id,
+                        FormTeacherAssignment.academic_term_id == term.id,
+                        FormTeacherAssignment.is_active.is_(True),
+                        SchoolClass.school_id == locked_school.id,
+                    )
+                    .order_by(FormTeacherAssignment.id.asc())
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_assignment:
+                    raise PermissionError(
+                        "Form teacher assignment is no longer active for the specified class and academic term."
+                    )
+
+            # Verify case-insensitive registration number uniqueness within the school under lock
+            existing_reg = Student.query.filter(
+                Student.school_id == locked_school.id,
+                func.lower(Student.registration_number) == cleaned_reg.lower(),
+            ).first()
+            if existing_reg:
+                raise ValueError(f"A student with registration number '{cleaned_reg}' already exists for this school.")
+
+            current_date = datetime.now(timezone.utc).date()
+
+            # Atomic creation workflow
+            student = Student(
+                school_id=locked_school.id,
+                registration_number=cleaned_reg,
+                surname=cleaned_surname,
+                first_name=cleaned_first_name,
+                other_name=cleaned_other_name,
+                gender=cleaned_gender,
+                date_of_birth=parsed_dob,
+                passport_photo_key=cleaned_passport,
+                is_active=True,
+            )
+            db.session.add(student)
+            db.session.flush()
+
+            enrollment = StudentEnrollment(
+                student_id=student.id,
+                academic_session_id=session.id,
+                enrollment_date=current_date,
+                status="active",
+            )
+            db.session.add(enrollment)
+            db.session.flush()
+
+            placement = StudentTermPlacement(
+                student_enrollment_id=enrollment.id,
+                academic_term_id=term.id,
+                school_class_id=school_class.id,
+                placement_date=current_date,
+                is_current=True,
+            )
+            db.session.add(placement)
+
+            db.session.commit()
+            return student
+        except IntegrityError as exc:
+            db.session.rollback()
+            if cls._is_registration_number_unique_violation(exc):
+                raise ValueError(f"A student with registration number '{cleaned_reg}' already exists for this school.")
+            raise
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def list_students(
@@ -323,27 +479,21 @@ class StudentService:
         - Returns students deterministically ordered by surname, first_name, then id
         """
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
-
         cls._validate_id(school_id, "school ID")
 
-        school = db.session.get(School, school_id)
-        if not school:
-            raise ValueError(f"School with ID {school_id} not found.")
+        school = cls._resolve_fresh_target_school(user=user, school_id=school_id)
 
         is_super_admin = AuthorizationService.is_super_admin(user)
+        is_admin = is_super_admin
 
         if is_super_admin:
-            target_school = TargetSchoolResolver.resolve_target_school(calling_user=user, explicit_school_id=school.id)
             if not AuthorizationService.has_permission_for_school(
                 user=user,
                 permission_name=cls.VIEW_PERMISSION,
-                school_id=target_school.id,
+                school_id=school.id,
             ):
                 raise PermissionError("User does not have permission to view students for this school.")
         else:
-            if user.school_id is None or user.school_id != school.id:
-                raise PermissionError("User does not have permission to view students for this school.")
-
             roles = cls._get_caller_roles(user, school.id)
             is_admin = bool(roles & cls.ADMIN_ROLES)
             is_teacher = "TEACHER" in roles
@@ -476,8 +626,12 @@ class StudentService:
             subquery = (
                 db.session.query(StudentEnrollment.student_id)
                 .join(StudentTermPlacement, StudentTermPlacement.student_enrollment_id == StudentEnrollment.id)
+                .join(SchoolClass, SchoolClass.id == StudentTermPlacement.school_class_id)
+                .join(AcademicSession, AcademicSession.id == StudentEnrollment.academic_session_id)
                 .filter(
                     StudentTermPlacement.is_current.is_(True),
+                    SchoolClass.school_id == school.id,
+                    AcademicSession.school_id == school.id,
                     or_(*placement_filters),
                 )
             )
@@ -516,8 +670,8 @@ class StudentService:
         if not student:
             raise ValueError(f"Student with ID {student_id} not found.")
 
-        # Establish school-level access via TargetSchoolResolver
-        target_school = TargetSchoolResolver.resolve_resource_school(calling_user=user, resource_school_id=student.school_id)
+        # Establish school-level access via TargetSchoolResolver (refreshed from DB)
+        target_school = cls._resolve_fresh_resource_school(user=user, resource_school_id=student.school_id)
 
         roles = cls._get_caller_roles(user, student.school_id)
         is_super_admin = AuthorizationService.is_super_admin(user)
@@ -543,9 +697,11 @@ class StudentService:
             current_placements = (
                 db.session.query(StudentTermPlacement)
                 .join(StudentEnrollment, StudentEnrollment.id == StudentTermPlacement.student_enrollment_id)
+                .join(SchoolClass, SchoolClass.id == StudentTermPlacement.school_class_id)
                 .filter(
                     StudentEnrollment.student_id == student.id,
                     StudentTermPlacement.is_current.is_(True),
+                    SchoolClass.school_id == target_school.id,
                 )
                 .all()
             )
@@ -554,12 +710,18 @@ class StudentService:
 
             is_authorized = False
             for placement in current_placements:
-                matching_assignment = FormTeacherAssignment.query.filter_by(
-                    teacher_id=user.id,
-                    school_class_id=placement.school_class_id,
-                    academic_term_id=placement.academic_term_id,
-                    is_active=True,
-                ).first()
+                matching_assignment = (
+                    FormTeacherAssignment.query
+                    .join(SchoolClass, SchoolClass.id == FormTeacherAssignment.school_class_id)
+                    .filter(
+                        FormTeacherAssignment.teacher_id == user.id,
+                        FormTeacherAssignment.school_class_id == placement.school_class_id,
+                        FormTeacherAssignment.academic_term_id == placement.academic_term_id,
+                        FormTeacherAssignment.is_active.is_(True),
+                        SchoolClass.school_id == target_school.id,
+                    )
+                    .first()
+                )
                 if matching_assignment:
                     is_authorized = True
                     break
@@ -619,7 +781,7 @@ class StudentService:
             raise ValueError(f"Student with ID {student_id} not found.")
 
         # Establish school-level access via TargetSchoolResolver
-        target_school = TargetSchoolResolver.resolve_resource_school(calling_user=user, resource_school_id=student.school_id)
+        target_school = cls._resolve_fresh_resource_school(user=user, resource_school_id=student.school_id)
 
         roles = cls._get_caller_roles(user, student.school_id)
         is_super_admin = AuthorizationService.is_super_admin(user)
@@ -629,6 +791,7 @@ class StudentService:
         if not is_admin and not is_teacher:
             raise PermissionError("User does not have permission to edit this student.")
 
+        candidate_class_ids: List[int] = []
         if is_admin:
             if not AuthorizationService.has_permission_for_school(
                 user=user,
@@ -640,53 +803,130 @@ class StudentService:
             current_placements = (
                 db.session.query(StudentTermPlacement)
                 .join(StudentEnrollment, StudentEnrollment.id == StudentTermPlacement.student_enrollment_id)
+                .join(SchoolClass, SchoolClass.id == StudentTermPlacement.school_class_id)
                 .filter(
                     StudentEnrollment.student_id == student.id,
                     StudentTermPlacement.is_current.is_(True),
+                    SchoolClass.school_id == target_school.id,
                 )
                 .all()
             )
             if not current_placements:
                 raise PermissionError("User does not have permission to edit this student.")
 
-            is_authorized = False
+            authorized_class_ids = set()
             for placement in current_placements:
-                matching_assignment = FormTeacherAssignment.query.filter_by(
-                    teacher_id=user.id,
-                    school_class_id=placement.school_class_id,
-                    academic_term_id=placement.academic_term_id,
-                    is_active=True,
-                ).first()
+                matching_assignment = (
+                    FormTeacherAssignment.query
+                    .join(SchoolClass, SchoolClass.id == FormTeacherAssignment.school_class_id)
+                    .filter(
+                        FormTeacherAssignment.teacher_id == user.id,
+                        FormTeacherAssignment.school_class_id == placement.school_class_id,
+                        FormTeacherAssignment.academic_term_id == placement.academic_term_id,
+                        FormTeacherAssignment.is_active.is_(True),
+                        SchoolClass.school_id == target_school.id,
+                    )
+                    .first()
+                )
                 if matching_assignment:
-                    is_authorized = True
-                    break
+                    authorized_class_ids.add(placement.school_class_id)
 
-            if not is_authorized:
+            if not authorized_class_ids:
                 raise PermissionError("User does not have permission to edit this student.")
+            candidate_class_ids = sorted(authorized_class_ids)
 
-        if not student.is_active:
-            raise ValueError(f"Cannot update profile for inactive student with ID {student.id}.")
+        try:
+            # Canonical lock order compatible with FormTeacherService & StudentPlacementService:
+            # School (FOR SHARE) -> SchoolClass (id ASC, FOR UPDATE) -> Student (FOR UPDATE) ->
+            # StudentTermPlacement (id ASC, FOR UPDATE) -> FormTeacherAssignment (id ASC, FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
 
-        if surname is not _UNSET:
-            student.surname = cls._normalize_and_validate_name(surname, "Surname", 100)
+            if is_teacher and not is_admin:
+                for cls_id in candidate_class_ids:
+                    cls._lock_school_class(cls_id, locked_school.id)
 
-        if first_name is not _UNSET:
-            student.first_name = cls._normalize_and_validate_name(first_name, "First name", 100)
+            student = (
+                db.session.query(Student)
+                .filter(Student.id == student_id, Student.school_id == locked_school.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not student:
+                raise ValueError(f"Student with ID {student_id} not found.")
 
-        if other_name is not _UNSET:
-            student.other_name = cls._normalize_optional_name(other_name, "Other name", 100)
+            if not student.is_active:
+                raise ValueError(f"Cannot update profile for inactive student with ID {student.id}.")
 
-        if gender is not _UNSET:
-            student.gender = cls._normalize_and_validate_gender(gender)
+            # Revalidate caller role, active FormTeacherAssignment & current StudentTermPlacement under lock
+            if is_teacher and not is_admin:
+                refreshed_caller = cls._revalidate_form_teacher_caller(
+                    user_id=user.id,
+                    school_id=locked_school.id,
+                    error_message="User does not have permission to edit this student.",
+                )
 
-        if date_of_birth is not _UNSET:
-            student.date_of_birth = cls._parse_date_of_birth(date_of_birth)
+                locked_placements = (
+                    db.session.query(StudentTermPlacement)
+                    .join(StudentEnrollment, StudentEnrollment.id == StudentTermPlacement.student_enrollment_id)
+                    .filter(
+                        StudentEnrollment.student_id == student.id,
+                        StudentTermPlacement.is_current.is_(True),
+                        StudentTermPlacement.school_class_id.in_(candidate_class_ids),
+                    )
+                    .order_by(StudentTermPlacement.id.asc())
+                    .populate_existing()
+                    .with_for_update()
+                    .all()
+                )
+                revalidated_authorized = False
+                for pl in locked_placements:
+                    active_ft = (
+                        db.session.query(FormTeacherAssignment)
+                        .filter(
+                            FormTeacherAssignment.teacher_id == refreshed_caller.id,
+                            FormTeacherAssignment.school_class_id == pl.school_class_id,
+                            FormTeacherAssignment.academic_term_id == pl.academic_term_id,
+                            FormTeacherAssignment.is_active.is_(True),
+                        )
+                        .order_by(FormTeacherAssignment.id.asc())
+                        .populate_existing()
+                        .with_for_update()
+                        .first()
+                    )
+                    if active_ft is not None:
+                        revalidated_authorized = True
+                        break
 
-        if passport_photo_key is not _UNSET:
-            student.passport_photo_key = cls._normalize_optional_passport_photo_key(passport_photo_key)
+                if not revalidated_authorized:
+                    raise PermissionError(
+                        "Form teacher assignment or current student placement is no longer valid for editing this student."
+                    )
 
-        db.session.commit()
-        return student
+            if surname is not _UNSET:
+                student.surname = cls._normalize_and_validate_name(surname, "Surname", 100)
+
+            if first_name is not _UNSET:
+                student.first_name = cls._normalize_and_validate_name(first_name, "First name", 100)
+
+            if other_name is not _UNSET:
+                student.other_name = cls._normalize_optional_name(other_name, "Other name", 100)
+
+            if gender is not _UNSET:
+                student.gender = cls._normalize_and_validate_gender(gender)
+
+            if date_of_birth is not _UNSET:
+                student.date_of_birth = cls._parse_date_of_birth(date_of_birth)
+
+            if passport_photo_key is not _UNSET:
+                student.passport_photo_key = cls._normalize_optional_passport_photo_key(passport_photo_key)
+
+            db.session.commit()
+            return student
+        except Exception:
+            db.session.rollback()
+            raise
 
     MAX_BULK_STUDENTS: int = 100
 
@@ -708,21 +948,16 @@ class StudentService:
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(student_id, "student ID")
 
-        student = (
-            db.session.query(Student)
-            .filter(Student.id == student_id)
-            .with_for_update()
-            .first()
-        )
-        if not student:
+        pre_student = db.session.get(Student, student_id)
+        if not pre_student:
             raise ValueError(f"Student with ID {student_id} not found.")
 
-        target_school = TargetSchoolResolver.resolve_resource_school(
-            calling_user=user,
-            resource_school_id=student.school_id,
+        target_school = cls._resolve_fresh_resource_school(
+            user=user,
+            resource_school_id=pre_student.school_id,
         )
 
-        roles = cls._get_caller_roles(user, student.school_id)
+        roles = cls._get_caller_roles(user, target_school.id)
         is_super_admin = AuthorizationService.is_super_admin(user)
         is_admin = is_super_admin or bool(roles & cls.ADMIN_ROLES)
         if not is_admin:
@@ -735,9 +970,25 @@ class StudentService:
         ):
             raise PermissionError("User does not have permission to deactivate students for this school.")
 
-        student.is_active = False
-        db.session.commit()
-        return student
+        try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            student = (
+                db.session.query(Student)
+                .filter(Student.id == student_id, Student.school_id == locked_school.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not student:
+                raise ValueError(f"Student with ID {student_id} not found.")
+
+            student.is_active = False
+            db.session.commit()
+            return student
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def reactivate_student(
@@ -757,21 +1008,16 @@ class StudentService:
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
         cls._validate_id(student_id, "student ID")
 
-        student = (
-            db.session.query(Student)
-            .filter(Student.id == student_id)
-            .with_for_update()
-            .first()
-        )
-        if not student:
+        pre_student = db.session.get(Student, student_id)
+        if not pre_student:
             raise ValueError(f"Student with ID {student_id} not found.")
 
-        target_school = TargetSchoolResolver.resolve_resource_school(
-            calling_user=user,
-            resource_school_id=student.school_id,
+        target_school = cls._resolve_fresh_resource_school(
+            user=user,
+            resource_school_id=pre_student.school_id,
         )
 
-        roles = cls._get_caller_roles(user, student.school_id)
+        roles = cls._get_caller_roles(user, target_school.id)
         is_super_admin = AuthorizationService.is_super_admin(user)
         is_admin = is_super_admin or bool(roles & cls.ADMIN_ROLES)
         if not is_admin:
@@ -784,9 +1030,25 @@ class StudentService:
         ):
             raise PermissionError("User does not have permission to reactivate students for this school.")
 
-        student.is_active = True
-        db.session.commit()
-        return student
+        try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            student = (
+                db.session.query(Student)
+                .filter(Student.id == student_id, Student.school_id == locked_school.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not student:
+                raise ValueError(f"Student with ID {student_id} not found.")
+
+            student.is_active = True
+            db.session.commit()
+            return student
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def bulk_deactivate_students(
@@ -822,10 +1084,7 @@ class StudentService:
                 raise ValueError(f"Duplicate student ID {s_id} found in student_ids.")
             seen_ids.add(s_id)
 
-        target_school = TargetSchoolResolver.resolve_target_school(
-            calling_user=user,
-            explicit_school_id=school_id,
-        )
+        target_school = cls._resolve_fresh_target_school(user=user, school_id=school_id)
 
         roles = cls._get_caller_roles(user, target_school.id)
         is_super_admin = AuthorizationService.is_super_admin(user)
@@ -841,26 +1100,34 @@ class StudentService:
             raise PermissionError("User does not have permission to deactivate students for this school.")
 
         sorted_ids = sorted(student_ids)
-        locked_students = (
-            db.session.query(Student)
-            .filter(Student.id.in_(sorted_ids))
-            .with_for_update()
-            .all()
-        )
-        locked_by_id = {s.id: s for s in locked_students}
+        try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            locked_students = (
+                db.session.query(Student)
+                .filter(Student.id.in_(sorted_ids))
+                .order_by(Student.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+            locked_by_id = {s.id: s for s in locked_students}
 
-        for s_id in student_ids:
-            if s_id not in locked_by_id:
-                raise ValueError(f"Student with ID {s_id} not found.")
-            st = locked_by_id[s_id]
-            if st.school_id != target_school.id:
-                raise ValueError(f"Student with ID {s_id} does not belong to the authorized school.")
+            for s_id in student_ids:
+                if s_id not in locked_by_id:
+                    raise ValueError(f"Student with ID {s_id} not found.")
+                st = locked_by_id[s_id]
+                if st.school_id != locked_school.id:
+                    raise ValueError(f"Student with ID {s_id} does not belong to the authorized school.")
 
-        for s_id in student_ids:
-            locked_by_id[s_id].is_active = False
+            for s_id in student_ids:
+                locked_by_id[s_id].is_active = False
 
-        db.session.commit()
-        return [locked_by_id[s_id] for s_id in student_ids]
+            db.session.commit()
+            return [locked_by_id[s_id] for s_id in student_ids]
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def bulk_reactivate_students(
@@ -896,10 +1163,7 @@ class StudentService:
                 raise ValueError(f"Duplicate student ID {s_id} found in student_ids.")
             seen_ids.add(s_id)
 
-        target_school = TargetSchoolResolver.resolve_target_school(
-            calling_user=user,
-            explicit_school_id=school_id,
-        )
+        target_school = cls._resolve_fresh_target_school(user=user, school_id=school_id)
 
         roles = cls._get_caller_roles(user, target_school.id)
         is_super_admin = AuthorizationService.is_super_admin(user)
@@ -915,24 +1179,32 @@ class StudentService:
             raise PermissionError("User does not have permission to reactivate students for this school.")
 
         sorted_ids = sorted(student_ids)
-        locked_students = (
-            db.session.query(Student)
-            .filter(Student.id.in_(sorted_ids))
-            .with_for_update()
-            .all()
-        )
-        locked_by_id = {s.id: s for s in locked_students}
+        try:
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            locked_students = (
+                db.session.query(Student)
+                .filter(Student.id.in_(sorted_ids))
+                .order_by(Student.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
+            )
+            locked_by_id = {s.id: s for s in locked_students}
 
-        for s_id in student_ids:
-            if s_id not in locked_by_id:
-                raise ValueError(f"Student with ID {s_id} not found.")
-            st = locked_by_id[s_id]
-            if st.school_id != target_school.id:
-                raise ValueError(f"Student with ID {s_id} does not belong to the authorized school.")
+            for s_id in student_ids:
+                if s_id not in locked_by_id:
+                    raise ValueError(f"Student with ID {s_id} not found.")
+                st = locked_by_id[s_id]
+                if st.school_id != locked_school.id:
+                    raise ValueError(f"Student with ID {s_id} does not belong to the authorized school.")
 
-        for s_id in student_ids:
-            locked_by_id[s_id].is_active = True
+            for s_id in student_ids:
+                locked_by_id[s_id].is_active = True
 
-        db.session.commit()
-        return [locked_by_id[s_id] for s_id in student_ids]
+            db.session.commit()
+            return [locked_by_id[s_id] for s_id in student_ids]
+        except Exception:
+            db.session.rollback()
+            raise
 

@@ -1,6 +1,6 @@
 from datetime import date, datetime
-from typing import Any, List, Optional, Union
-from sqlalchemy import func
+from typing import Any, List, Optional, Tuple, Union
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
@@ -9,16 +9,29 @@ from app.models.academic_term import AcademicTerm
 from app.models.class_subject_offering import ClassSubjectOffering
 from app.models.form_teacher_assignment import FormTeacherAssignment
 from app.models.result_computation_run import ResultComputationRun
+from app.models.school import School
+from app.models.score_entry_suspension import ScoreEntrySuspension
 from app.models.student_term_placement import StudentTermPlacement
 from app.models.subject_teacher_assignment import SubjectTeacherAssignment
-from app.models.score_entry_suspension import ScoreEntrySuspension
 from app.models.user import User
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 
 
 class AcademicTermService:
     PERMISSION_NAME: str = "manage_academic_sessions"
+
+    @classmethod
+    def _validate_id(cls, value: Any, name: str) -> int:
+        if (
+            value is None
+            or isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+        ):
+            raise ValueError(f"Valid {name} is required.")
+        return value
 
     @classmethod
     def _parse_date(cls, value: Union[date, str], field_name: str) -> date:
@@ -58,19 +71,74 @@ class AcademicTermService:
         return term_number
 
     @classmethod
-    def _lock_session(cls, session_id: int) -> AcademicSession:
+    def _enforce_school_access(cls, user: User, school: School) -> None:
+        """
+        Enforces platform SUPER_ADMIN strict school ownership and active-school
+        restrictions for school-bound callers against an authoritative School instance.
+        """
+        if AuthorizationService.is_super_admin(user):
+            if school.owner_id != user.id:
+                raise PermissionError("Access denied: You do not own this school.")
+            return
+
+        if user.school_id is None:
+            raise PermissionError("User is not associated with any school.")
+        if user.school_id != school.id:
+            raise PermissionError("Cannot access or operate on another school.")
+        if not school.is_active:
+            raise PermissionError("School is deactivated. Contact platform administration.")
+
+    @classmethod
+    def _require_permission(
+        cls,
+        calling_user: Union[User, int],
+        school_id: int,
+        is_resource: bool = False,
+    ) -> Tuple[User, School]:
+        user = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(school_id, "school ID")
+
+        if is_resource:
+            target_school = TargetSchoolResolver.resolve_resource_school(
+                calling_user=user,
+                resource_school_id=school_id,
+            )
+        else:
+            target_school = TargetSchoolResolver.resolve_target_school(
+                calling_user=user,
+                explicit_school_id=school_id,
+            )
+
+        # Refresh School from DB so concurrent deactivation/ownership updates are observed.
+        fresh_school = (
+            db.session.query(School)
+            .filter(School.id == target_school.id)
+            .populate_existing()
+            .first()
+        )
+        if not fresh_school:
+            raise ValueError(f"School with ID {school_id} not found.")
+        cls._enforce_school_access(user=user, school=fresh_school)
+
+        if not AuthorizationService.has_permission_for_school(
+            user=user,
+            permission_name=cls.PERMISSION_NAME,
+            school_id=fresh_school.id,
+        ):
+            raise PermissionError("User does not have permission to manage academic sessions for this school.")
+
+        return user, fresh_school
+
+    @classmethod
+    def _lock_session(cls, session_id: int, school_id: Optional[int] = None) -> AcademicSession:
         """
         Validates session_id and acquires an exclusive row-level lock on the AcademicSession.
+        When school_id is supplied, verifies that the refreshed AcademicSession still belongs
+        to that authoritative school.
 
         Does not commit or rollback inside this helper.
         """
-        if (
-            session_id is None
-            or isinstance(session_id, bool)
-            or not isinstance(session_id, int)
-            or session_id <= 0
-        ):
-            raise ValueError("Valid academic session ID is required.")
+        cls._validate_id(session_id, "academic session ID")
 
         session = (
             db.session.query(AcademicSession)
@@ -82,26 +150,38 @@ class AcademicTermService:
         if not session:
             raise ValueError(f"Academic session with ID {session_id} not found.")
 
+        if school_id is not None:
+            cls._validate_id(school_id, "school ID")
+            if session.school_id != school_id:
+                raise ValueError("Academic session does not belong to the authorized school.")
+
         return session
 
     @classmethod
-    def _require_permission(cls, calling_user: Union[User, int], school_id: int) -> None:
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-        if (
-            school_id is None
-            or isinstance(school_id, bool)
-            or not isinstance(school_id, int)
-            or school_id <= 0
-        ):
-            raise ValueError("Valid school ID is required.")
-        user = TargetSchoolResolver.resolve_calling_user(calling_user)
-        if not AuthorizationService.has_permission_for_school(
-            user=user,
-            permission_name=cls.PERMISSION_NAME,
-            school_id=school_id,
-        ):
-            raise PermissionError("User does not have permission to manage academic sessions for this school.")
+    def _lock_term_in_session(cls, term_id: int, session_id: int) -> AcademicTerm:
+        """
+        Acquires an exclusive row-level lock (FOR UPDATE) on an AcademicTerm within the
+        already-locked AcademicSession, rejecting if missing or moved to another session.
+        """
+        term = (
+            db.session.query(AcademicTerm)
+            .filter(
+                AcademicTerm.id == term_id,
+                AcademicTerm.academic_session_id == session_id,
+            )
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not term:
+            moved_term = db.session.query(AcademicTerm.id).filter(AcademicTerm.id == term_id).first()
+            if moved_term is not None:
+                raise ValueError(
+                    f"Academic term with ID {term_id} no longer belongs to the authorized academic session."
+                )
+            raise ValueError(f"Academic term with ID {term_id} not found.")
+
+        return term
 
     @classmethod
     def create_term(
@@ -115,8 +195,9 @@ class AcademicTermService:
     ) -> AcademicTerm:
         """
         Creates a new academic term for an academic session:
-        - Accepts calling_user explicitly and locks the parent academic session FOR UPDATE
+        - Accepts calling_user explicitly and locks School (FOR SHARE) then AcademicSession (FOR UPDATE)
         - Enforces manage_academic_sessions permission scoped to the session's school
+        - Revalidates school access and session ownership after acquiring locks
         - Normalizes and validates the term name (max 20 characters)
         - Validates that term_number is an integer from 1 through 3
         - Prevents duplicate term numbers within the same academic session under session lock
@@ -126,67 +207,69 @@ class AcademicTermService:
         - Defaults is_active to False
         - Commits once and returns the created AcademicTerm
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            academic_session_id is None
-            or isinstance(academic_session_id, bool)
-            or not isinstance(academic_session_id, int)
-            or academic_session_id <= 0
-        ):
-            raise ValueError("Valid academic session ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(academic_session_id, "academic session ID")
 
         pre_session = db.session.get(AcademicSession, academic_session_id)
         if not pre_session:
             raise ValueError(f"Academic session with ID {academic_session_id} not found.")
 
         # 1. Authorize calling user before acquiring row locks
-        cls._require_permission(calling_user, pre_session.school_id)
-
-        # 2. Acquire parent AcademicSession FOR UPDATE after authorization
-        session = cls._lock_session(academic_session_id)
-
-        normalized_name = cls._normalize_name(name)
-        valid_term_number = cls._validate_term_number(term_number)
-
-        existing_number = AcademicTerm.query.filter(
-            AcademicTerm.academic_session_id == session.id,
-            AcademicTerm.term_number == valid_term_number,
-        ).first()
-        if existing_number:
-            raise ValueError(f"Term number {valid_term_number} already exists for this academic session.")
-
-        existing_name = AcademicTerm.query.filter(
-            AcademicTerm.academic_session_id == session.id,
-            func.lower(AcademicTerm.name) == normalized_name.lower(),
-        ).first()
-        if existing_name:
-            raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
-
-        parsed_start_date = cls._parse_date(start_date, "start_date")
-        parsed_end_date = cls._parse_date(end_date, "end_date")
-
-        if parsed_start_date > parsed_end_date:
-            raise ValueError("Start date cannot be after end date.")
-
-        if parsed_start_date < session.start_date or parsed_end_date > session.end_date:
-            raise ValueError(
-                f"Term dates must fall within the parent academic session's date range ({session.start_date} to {session.end_date})."
-            )
-
-        term = AcademicTerm(
-            academic_session_id=session.id,
-            name=normalized_name,
-            term_number=valid_term_number,
-            start_date=parsed_start_date,
-            end_date=parsed_end_date,
-            is_active=False,
+        user, authorized_school = cls._require_permission(
+            caller,
+            pre_session.school_id,
+            is_resource=True,
         )
-        db.session.add(term)
-        db.session.commit()
 
-        return term
+        try:
+            # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            session = cls._lock_session(pre_session.id, school_id=locked_school.id)
+
+            normalized_name = cls._normalize_name(name)
+            valid_term_number = cls._validate_term_number(term_number)
+
+            existing_number = AcademicTerm.query.filter(
+                AcademicTerm.academic_session_id == session.id,
+                AcademicTerm.term_number == valid_term_number,
+            ).first()
+            if existing_number:
+                raise ValueError(f"Term number {valid_term_number} already exists for this academic session.")
+
+            existing_name = AcademicTerm.query.filter(
+                AcademicTerm.academic_session_id == session.id,
+                func.lower(AcademicTerm.name) == normalized_name.lower(),
+            ).first()
+            if existing_name:
+                raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
+
+            parsed_start_date = cls._parse_date(start_date, "start_date")
+            parsed_end_date = cls._parse_date(end_date, "end_date")
+
+            if parsed_start_date > parsed_end_date:
+                raise ValueError("Start date cannot be after end date.")
+
+            if parsed_start_date < session.start_date or parsed_end_date > session.end_date:
+                raise ValueError(
+                    f"Term dates must fall within the parent academic session's date range ({session.start_date} to {session.end_date})."
+                )
+
+            term = AcademicTerm(
+                academic_session_id=session.id,
+                name=normalized_name,
+                term_number=valid_term_number,
+                start_date=parsed_start_date,
+                end_date=parsed_end_date,
+                is_active=False,
+            )
+            db.session.add(term)
+            db.session.commit()
+
+            return term
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def list_terms(
@@ -198,25 +281,17 @@ class AcademicTermService:
         Lists all academic terms belonging to an academic session:
         - Accepts calling_user and academic_session_id
         - Verifies the session exists
-        - Enforces manage_academic_sessions for the session's school
+        - Enforces manage_academic_sessions and school access policy for the session's school
         - Returns all terms belonging to that session ordered by term_number ascending
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            academic_session_id is None
-            or isinstance(academic_session_id, bool)
-            or not isinstance(academic_session_id, int)
-            or academic_session_id <= 0
-        ):
-            raise ValueError("Valid academic session ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(academic_session_id, "academic session ID")
 
         session = db.session.get(AcademicSession, academic_session_id)
         if not session:
             raise ValueError(f"Academic session with ID {academic_session_id} not found.")
 
-        cls._require_permission(calling_user, session.school_id)
+        cls._require_permission(caller, session.school_id, is_resource=True)
 
         return (
             AcademicTerm.query.filter_by(academic_session_id=session.id)
@@ -233,30 +308,22 @@ class AcademicTermService:
         """
         Retrieves a single academic term by ID:
         - Accepts calling_user and term_id
-        - Verifies the term exists
-        - Enforces manage_academic_sessions for the term's session school
+        - Verifies the term and parent session exist
+        - Enforces manage_academic_sessions and school access policy for the term's session school
         - Returns the AcademicTerm
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            term_id is None
-            or isinstance(term_id, bool)
-            or not isinstance(term_id, int)
-            or term_id <= 0
-        ):
-            raise ValueError("Valid term ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(term_id, "term ID")
 
         term = db.session.get(AcademicTerm, term_id)
         if not term:
             raise ValueError(f"Academic term with ID {term_id} not found.")
 
-        session = term.academic_session or db.session.get(AcademicSession, term.academic_session_id)
+        session = db.session.get(AcademicSession, term.academic_session_id)
         if not session:
             raise ValueError(f"Parent academic session with ID {term.academic_session_id} not found.")
 
-        cls._require_permission(calling_user, session.school_id)
+        cls._require_permission(caller, session.school_id, is_resource=True)
 
         return term
 
@@ -275,23 +342,15 @@ class AcademicTermService:
         Updates allowed fields of an academic term:
         - Accepts calling_user, term_id, and allowed fields (name, term_number, start_date, end_date)
         - Disallows modifications to id, academic_session_id, is_active, created_at
-        - Acquires AcademicSession FOR UPDATE before duplicate checks and mutation
-        - Re-fetches the current term state under the locked session context
+        - Acquires School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+        - Revalidates school ownership/activity, session ownership, and term parent session under locks
         - Reuses the same validation logic as creation
         - Prevents duplicate term number/name within the same session
         - Ensures dates remain within parent session's date range
         - Commits and returns the updated AcademicTerm
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            term_id is None
-            or isinstance(term_id, bool)
-            or not isinstance(term_id, int)
-            or term_id <= 0
-        ):
-            raise ValueError("Valid term ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(term_id, "term ID")
 
         if kwargs:
             disallowed = ", ".join(sorted(kwargs.keys()))
@@ -309,68 +368,67 @@ class AcademicTermService:
             raise ValueError(f"Parent academic session with ID {pre_term.academic_session_id} not found.")
 
         # 1. Authorize calling user before acquiring row locks
-        cls._require_permission(calling_user, pre_session.school_id)
+        user, authorized_school = cls._require_permission(
+            caller,
+            pre_session.school_id,
+            is_resource=True,
+        )
 
-        # 2. Acquire parent AcademicSession FOR UPDATE first
-        session = cls._lock_session(pre_session.id)
+        try:
+            # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
-        # 3. Acquire AcademicTerm FOR UPDATE second
-        term = (
-            db.session.query(AcademicTerm)
-            .filter(
-                AcademicTerm.id == term_id,
-                AcademicTerm.academic_session_id == session.id,
+            # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
+            term = cls._lock_term_in_session(term_id=term_id, session_id=session.id)
+
+            if name is not None:
+                normalized_name = cls._normalize_name(name)
+                existing_name = AcademicTerm.query.filter(
+                    AcademicTerm.academic_session_id == session.id,
+                    AcademicTerm.id != term.id,
+                    func.lower(AcademicTerm.name) == normalized_name.lower(),
+                ).first()
+                if existing_name:
+                    raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
+                term.name = normalized_name
+
+            if term_number is not None:
+                valid_term_number = cls._validate_term_number(term_number)
+                existing_number = AcademicTerm.query.filter(
+                    AcademicTerm.academic_session_id == session.id,
+                    AcademicTerm.id != term.id,
+                    AcademicTerm.term_number == valid_term_number,
+                ).first()
+                if existing_number:
+                    raise ValueError(f"Term number {valid_term_number} already exists for this academic session.")
+                term.term_number = valid_term_number
+
+            effective_start_date = (
+                cls._parse_date(start_date, "start_date") if start_date is not None else term.start_date
             )
-            .populate_existing()
-            .with_for_update()
-            .first()
-        )
-        if not term:
-            raise ValueError(f"Academic term with ID {term_id} not found.")
+            effective_end_date = (
+                cls._parse_date(end_date, "end_date") if end_date is not None else term.end_date
+            )
 
-        if name is not None:
-            normalized_name = cls._normalize_name(name)
-            existing_name = AcademicTerm.query.filter(
-                AcademicTerm.academic_session_id == session.id,
-                AcademicTerm.id != term.id,
-                func.lower(AcademicTerm.name) == normalized_name.lower(),
-            ).first()
-            if existing_name:
-                raise ValueError(f"An academic term named '{normalized_name}' already exists for this academic session.")
-            term.name = normalized_name
+            if start_date is not None or end_date is not None:
+                if effective_start_date > effective_end_date:
+                    raise ValueError("Start date cannot be after end date.")
+                if effective_start_date < session.start_date or effective_end_date > session.end_date:
+                    raise ValueError(
+                        f"Term dates must fall within the parent academic session's date range ({session.start_date} to {session.end_date})."
+                    )
+                if start_date is not None:
+                    term.start_date = effective_start_date
+                if end_date is not None:
+                    term.end_date = effective_end_date
 
-        if term_number is not None:
-            valid_term_number = cls._validate_term_number(term_number)
-            existing_number = AcademicTerm.query.filter(
-                AcademicTerm.academic_session_id == session.id,
-                AcademicTerm.id != term.id,
-                AcademicTerm.term_number == valid_term_number,
-            ).first()
-            if existing_number:
-                raise ValueError(f"Term number {valid_term_number} already exists for this academic session.")
-            term.term_number = valid_term_number
-
-        effective_start_date = (
-            cls._parse_date(start_date, "start_date") if start_date is not None else term.start_date
-        )
-        effective_end_date = (
-            cls._parse_date(end_date, "end_date") if end_date is not None else term.end_date
-        )
-
-        if start_date is not None or end_date is not None:
-            if effective_start_date > effective_end_date:
-                raise ValueError("Start date cannot be after end date.")
-            if effective_start_date < session.start_date or effective_end_date > session.end_date:
-                raise ValueError(
-                    f"Term dates must fall within the parent academic session's date range ({session.start_date} to {session.end_date})."
-                )
-            if start_date is not None:
-                term.start_date = effective_start_date
-            if end_date is not None:
-                term.end_date = effective_end_date
-
-        db.session.commit()
-        return term
+            db.session.commit()
+            return term
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def activate_term(
@@ -381,23 +439,15 @@ class AcademicTermService:
         """
         Activates an academic term for an academic session:
         - Accepts calling_user and term_id
-        - Locks parent AcademicSession FOR UPDATE before reading/modifying active terms
-        - Re-fetches current term state under the locked session context
+        - Locks School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (id ASC, FOR UPDATE)
+        - Revalidates school ownership/activity, session ownership, and term parent session under locks
         - Enforces manage_academic_sessions for the term's school
         - Deactivates any other active term in the same academic session
         - Activates the requested term
         - Performs the operation transactionally, commits once, and returns the term
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            term_id is None
-            or isinstance(term_id, bool)
-            or not isinstance(term_id, int)
-            or term_id <= 0
-        ):
-            raise ValueError("Valid term ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(term_id, "term ID")
 
         pre_term = db.session.get(AcademicTerm, term_id)
         if not pre_term:
@@ -408,43 +458,56 @@ class AcademicTermService:
             raise ValueError(f"Parent academic session with ID {pre_term.academic_session_id} not found.")
 
         # 1. Authorize calling user before acquiring row locks
-        cls._require_permission(calling_user, pre_session.school_id)
-
-        # 2. Acquire parent AcademicSession FOR UPDATE first
-        session = cls._lock_session(pre_session.id)
-
-        # 3. Acquire AcademicTerm FOR UPDATE second
-        term = (
-            db.session.query(AcademicTerm)
-            .filter(
-                AcademicTerm.id == term_id,
-                AcademicTerm.academic_session_id == session.id,
-            )
-            .populate_existing()
-            .with_for_update()
-            .first()
+        user, authorized_school = cls._require_permission(
+            caller,
+            pre_session.school_id,
+            is_resource=True,
         )
-        if not term:
-            raise ValueError(f"Academic term with ID {term_id} not found.")
 
-        # Deactivate any other active term in the same academic session
-        currently_active_terms = (
-            AcademicTerm.query.filter(
-                AcademicTerm.academic_session_id == session.id,
-                AcademicTerm.is_active.is_(True),
-                AcademicTerm.id != term.id,
+        try:
+            # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            session = cls._lock_session(pre_session.id, school_id=locked_school.id)
+
+            # 3. Acquire AcademicTerm row locks in deterministic ascending ID order
+            locked_terms = (
+                db.session.query(AcademicTerm)
+                .filter(
+                    AcademicTerm.academic_session_id == session.id,
+                    or_(
+                        AcademicTerm.id == term_id,
+                        AcademicTerm.is_active.is_(True),
+                    ),
+                )
+                .order_by(AcademicTerm.id.asc())
+                .populate_existing()
+                .with_for_update()
+                .all()
             )
-            .all()
-        )
-        for active_term in currently_active_terms:
-            active_term.is_active = False
+            term = next((t for t in locked_terms if t.id == term_id), None)
+            if not term:
+                moved_term = db.session.query(AcademicTerm.id).filter(AcademicTerm.id == term_id).first()
+                if moved_term is not None:
+                    raise ValueError(
+                        f"Academic term with ID {term_id} no longer belongs to the authorized academic session."
+                    )
+                raise ValueError(f"Academic term with ID {term_id} not found.")
 
-        db.session.flush()
+            # Deactivate any other active term in the same academic session
+            for active_term in locked_terms:
+                if active_term.id != term.id and active_term.is_active:
+                    active_term.is_active = False
 
-        term.is_active = True
-        db.session.commit()
+            db.session.flush()
 
-        return term
+            term.is_active = True
+            db.session.commit()
+
+            return term
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def deactivate_term(
@@ -455,22 +518,14 @@ class AcademicTermService:
         """
         Deactivates an academic term:
         - Accepts calling_user and term_id
-        - Locks parent AcademicSession FOR UPDATE then AcademicTerm FOR UPDATE (canonical lock hierarchy)
-        - Re-fetches current term state under the locked session context
+        - Locks School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+        - Revalidates school ownership/activity, session ownership, and term parent session under locks
         - Enforces manage_academic_sessions
         - Deactivates the term
         - Commits and returns it
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            term_id is None
-            or isinstance(term_id, bool)
-            or not isinstance(term_id, int)
-            or term_id <= 0
-        ):
-            raise ValueError("Valid term ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(term_id, "term ID")
 
         pre_term = db.session.get(AcademicTerm, term_id)
         if not pre_term:
@@ -481,29 +536,28 @@ class AcademicTermService:
             raise ValueError(f"Parent academic session with ID {pre_term.academic_session_id} not found.")
 
         # 1. Authorize calling user before acquiring row locks
-        cls._require_permission(calling_user, pre_session.school_id)
-
-        # 2. Acquire parent AcademicSession FOR UPDATE first
-        session = cls._lock_session(pre_session.id)
-
-        # 3. Acquire AcademicTerm FOR UPDATE second
-        term = (
-            db.session.query(AcademicTerm)
-            .filter(
-                AcademicTerm.id == term_id,
-                AcademicTerm.academic_session_id == session.id,
-            )
-            .populate_existing()
-            .with_for_update()
-            .first()
+        user, authorized_school = cls._require_permission(
+            caller,
+            pre_session.school_id,
+            is_resource=True,
         )
-        if not term:
-            raise ValueError(f"Academic term with ID {term_id} not found.")
 
-        term.is_active = False
-        db.session.commit()
+        try:
+            # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
-        return term
+            # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
+            term = cls._lock_term_in_session(term_id=term_id, session_id=session.id)
+
+            term.is_active = False
+            db.session.commit()
+
+            return term
+        except Exception:
+            db.session.rollback()
+            raise
 
     @classmethod
     def delete_term(
@@ -514,7 +568,8 @@ class AcademicTermService:
         """
         Deletes an academic term if no dependent records exist:
         - Accepts calling_user and term_id
-        - Locks parent AcademicSession FOR UPDATE then AcademicTerm FOR UPDATE (canonical lock hierarchy)
+        - Locks School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+        - Revalidates school ownership/activity, session ownership, and term parent session under locks
         - Enforces manage_academic_sessions
         - Does NOT cascade-delete academic history
         - Checks for dependent records: StudentTermPlacement, SubjectTeacherAssignment, FormTeacherAssignment, ClassSubjectOffering, ResultComputationRun, ScoreEntrySuspension
@@ -523,16 +578,8 @@ class AcademicTermService:
         - Handles concurrent FK insertions with IntegrityError rollback and business-level ValueError
         - Returns True on successful deletion
         """
-        if not calling_user:
-            raise ValueError("Calling user is required.")
-
-        if (
-            term_id is None
-            or isinstance(term_id, bool)
-            or not isinstance(term_id, int)
-            or term_id <= 0
-        ):
-            raise ValueError("Valid term ID is required.")
+        caller = TargetSchoolResolver.resolve_calling_user(calling_user)
+        cls._validate_id(term_id, "term ID")
 
         pre_term = db.session.get(AcademicTerm, term_id)
         if not pre_term:
@@ -543,74 +590,73 @@ class AcademicTermService:
             raise ValueError(f"Parent academic session with ID {pre_term.academic_session_id} not found.")
 
         # 1. Authorize calling user before acquiring row locks
-        cls._require_permission(calling_user, pre_session.school_id)
-
-        # 2. Acquire parent AcademicSession FOR UPDATE first
-        session = cls._lock_session(pre_session.id)
-
-        # 3. Acquire AcademicTerm FOR UPDATE second
-        term = (
-            db.session.query(AcademicTerm)
-            .filter(
-                AcademicTerm.id == term_id,
-                AcademicTerm.academic_session_id == session.id,
-            )
-            .populate_existing()
-            .with_for_update()
-            .first()
+        user, authorized_school = cls._require_permission(
+            caller,
+            pre_session.school_id,
+            is_resource=True,
         )
-        if not term:
-            raise ValueError(f"Academic term with ID {term_id} not found.")
 
-        dependencies = []
-        has_placements = (
-            db.session.query(StudentTermPlacement.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_placements:
-            dependencies.append("student term placements")
-
-        has_subject_assignments = (
-            db.session.query(SubjectTeacherAssignment.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_subject_assignments:
-            dependencies.append("subject teacher assignments")
-
-        has_form_assignments = (
-            db.session.query(FormTeacherAssignment.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_form_assignments:
-            dependencies.append("form teacher assignments")
-
-        has_offerings = (
-            db.session.query(ClassSubjectOffering.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_offerings:
-            dependencies.append("class subject offerings")
-
-        has_runs = (
-            db.session.query(ResultComputationRun.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_runs:
-            dependencies.append("result computation runs")
-
-        has_score_entry_suspensions = (
-            db.session.query(ScoreEntrySuspension.id).filter_by(academic_term_id=term.id).first() is not None
-        )
-        if has_score_entry_suspensions:
-            dependencies.append("score entry suspensions")
-
-        if dependencies:
-            raise ValueError(
-                f"Cannot delete academic term with ID {term.id}: dependent {', '.join(dependencies)} exist."
-            )
-
-        db.session.delete(term)
         try:
-            db.session.commit()
-        except IntegrityError:
-            db.session.rollback()
-            raise ValueError(
-                f"Cannot delete academic term with ID {term.id}: dependent records exist."
-            )
+            # 2. Canonical lock order: School (FOR SHARE) -> AcademicSession (FOR UPDATE) -> AcademicTerm (FOR UPDATE)
+            locked_school = ScoreEntryControlLockService.lock_school_shared(authorized_school.id)
+            cls._enforce_school_access(user=user, school=locked_school)
+            session = cls._lock_session(pre_session.id, school_id=locked_school.id)
 
-        return True
+            # 3. Acquire AcademicTerm FOR UPDATE after verifying AcademicSession ownership
+            term = cls._lock_term_in_session(term_id=term_id, session_id=session.id)
+
+            dependencies = []
+            has_placements = (
+                db.session.query(StudentTermPlacement.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_placements:
+                dependencies.append("student term placements")
+
+            has_subject_assignments = (
+                db.session.query(SubjectTeacherAssignment.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_subject_assignments:
+                dependencies.append("subject teacher assignments")
+
+            has_form_assignments = (
+                db.session.query(FormTeacherAssignment.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_form_assignments:
+                dependencies.append("form teacher assignments")
+
+            has_offerings = (
+                db.session.query(ClassSubjectOffering.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_offerings:
+                dependencies.append("class subject offerings")
+
+            has_runs = (
+                db.session.query(ResultComputationRun.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_runs:
+                dependencies.append("result computation runs")
+
+            has_score_entry_suspensions = (
+                db.session.query(ScoreEntrySuspension.id).filter_by(academic_term_id=term.id).first() is not None
+            )
+            if has_score_entry_suspensions:
+                dependencies.append("score entry suspensions")
+
+            if dependencies:
+                raise ValueError(
+                    f"Cannot delete academic term with ID {term.id}: dependent {', '.join(dependencies)} exist."
+                )
+
+            db.session.delete(term)
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                raise ValueError(
+                    f"Cannot delete academic term with ID {term.id}: dependent records exist."
+                )
+
+            return True
+        except Exception:
+            db.session.rollback()
+            raise

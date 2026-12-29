@@ -3,6 +3,7 @@ from flask import Blueprint, g, jsonify, request
 from app.models.school import School
 from app.services.academic.school_service import SchoolService
 from app.services.auth import auth_required
+from app.services.auth.school_access_code_service import ConflictError
 
 school_bp = Blueprint("school", __name__)
 
@@ -30,6 +31,8 @@ def list_schools():
         return jsonify([serialize_school(s) for s in schools]), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -45,6 +48,8 @@ def get_school(school_id: int):
         return jsonify(serialize_school(school)), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -60,6 +65,8 @@ def deactivate_school(school_id: int):
         return jsonify(serialize_school(school)), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -75,6 +82,8 @@ def reactivate_school(school_id: int):
         return jsonify(serialize_school(school)), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -109,6 +118,8 @@ def delete_school(school_id: int):
         }), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

@@ -8,7 +8,12 @@ from sqlalchemy.exc import IntegrityError
 
 from app import create_app
 from app.extensions import db
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema, copy_reference_rbac_tables
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+    copy_reference_rbac_tables,
+)
 
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
@@ -56,31 +61,13 @@ class TestSubjectConcurrencyAndAuth(unittest.TestCase):
                 db.session.commit()
                 cls._created_perm_in_test = True
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Subject Concurrency School A",
-            email="subject_conc_a@test.com",
-            phone="08071111111",
-            address="1 Subject Way A",
-        )
-        cls.school_b = School(
-            name="Subject Concurrency School B",
-            email="subject_conc_b@test.com",
-            phone="08072222222",
-            address="2 Subject Way B",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
         cls.created_user_ids = []
         cls.created_session_ids = []
         cls.created_class_ids = []
         cls.created_term_ids = []
         cls.created_subject_ids = []
 
-        # 3. Create test users
-        # SUPER_ADMIN
+        # 2. Create SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="Subject Super Admin",
             email="superadmin_subject@test.com",
@@ -91,12 +78,27 @@ class TestSubjectConcurrencyAndAuth(unittest.TestCase):
         )
         db.session.add(cls.user_super_admin)
         db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
-        db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Subject Concurrency School A",
+            email="subject_conc_a@test.com",
+            phone="08071111111",
+            address="1 Subject Way A",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Subject Concurrency School B",
+            email="subject_conc_b@test.com",
+            phone="08072222222",
+            address="2 Subject Way B",
+        )
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 3. Create school-bound test users
         # PRINCIPAL for School A
         cls.user_principal_a = User(
             full_name="Subject Principal School A",

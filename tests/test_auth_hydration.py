@@ -13,7 +13,11 @@ from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.auth.auth_service import AuthService
 from app.services.auth.authorization_service import AuthorizationService
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 
 
 class TestAuthHydration(unittest.TestCase):
@@ -33,27 +37,9 @@ class TestAuthHydration(unittest.TestCase):
         if not all([cls.role_super_admin, cls.role_principal, cls.role_ict_admin, cls.role_teacher]):
             raise RuntimeError("Required system roles are missing from the test database.")
 
-        # 2. Create isolated test schools
-        cls.school_1 = School(
-            name="Hydration Test School 1",
-            email="school1_hydration@test.com",
-            phone="08011111111",
-            address="1 Hydration Way",
-        )
-        cls.school_2 = School(
-            name="Hydration Test School 2",
-            email="school2_hydration@test.com",
-            phone="08022222222",
-            address="2 Hydration Way",
-        )
-        db.session.add_all([cls.school_1, cls.school_2])
-        db.session.flush()
-
         cls.created_user_ids = []
-        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
 
-        # 3. Create test users
-        # A. SUPER_ADMIN user (platform level, school_id=None)
+        # 2. Create platform SUPER_ADMIN owner first
         cls.user_super_admin = User(
             full_name="Super Admin User",
             email="superadmin_hydration@test.com",
@@ -66,6 +52,26 @@ class TestAuthHydration(unittest.TestCase):
         db.session.flush()
         cls.created_user_ids.append(cls.user_super_admin.id)
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        # 3. Create isolated test schools with valid single-use access codes
+        cls.school_1 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Hydration Test School 1",
+            email="school1_hydration@test.com",
+            phone="08011111111",
+            address="1 Hydration Way",
+        )
+        cls.school_2 = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Hydration Test School 2",
+            email="school2_hydration@test.com",
+            phone="08022222222",
+            address="2 Hydration Way",
+        )
+
+        cls.created_school_ids = [cls.school_1.id, cls.school_2.id]
+
+        # 4. Create school-bound test users
 
         # B. PRINCIPAL user (school 1)
         cls.user_principal = User(

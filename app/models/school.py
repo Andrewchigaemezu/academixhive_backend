@@ -13,18 +13,23 @@ class School(db.Model):
     is_active = db.Column(db.Boolean, default=True, nullable=False)
     owner_id = db.Column(
         db.Integer,
-        db.ForeignKey("users.id", ondelete="RESTRICT"),
-        nullable=True,
+        db.ForeignKey("users.id", name="fk_schools_owner_id", ondelete="RESTRICT"),
+        nullable=False,
         index=True,
     )
     access_code_id = db.Column(
         db.Integer,
-        db.ForeignKey("school_access_codes.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
+        nullable=False,
     )
 
     __table_args__ = (
+        db.UniqueConstraint("access_code_id", name="uq_schools_access_code_id"),
+        db.ForeignKeyConstraint(
+            ["access_code_id", "owner_id"],
+            ["school_access_codes.id", "school_access_codes.issuer_id"],
+            name="fk_schools_access_code_owner_match",
+            ondelete="RESTRICT",
+        ),
         db.Index(
             "uq_schools_email_ci",
             text("lower(TRIM(BOTH FROM email))"),
@@ -32,8 +37,17 @@ class School(db.Model):
         ),
     )
 
-    owner = db.relationship("User", foreign_keys=[owner_id], backref=db.backref("owned_schools", lazy="dynamic"))
-    access_code = db.relationship("SchoolAccessCode", foreign_keys=[access_code_id], backref=db.backref("schools", lazy="dynamic"))
+    owner = db.relationship(
+        "User",
+        foreign_keys=[owner_id],
+        backref=db.backref("owned_schools", lazy="dynamic"),
+    )
+    access_code = db.relationship(
+        "SchoolAccessCode",
+        foreign_keys=[access_code_id],
+        primaryjoin="School.access_code_id == SchoolAccessCode.id",
+        backref=db.backref("school", uselist=False, passive_deletes="all"),
+    )
     users = db.relationship("User", back_populates="school", foreign_keys="User.school_id")
     verification_codes = db.relationship("VerificationCode", back_populates="school")
     user_roles = db.relationship("UserRole", back_populates="school")
@@ -41,4 +55,3 @@ class School(db.Model):
     school_classes = db.relationship("SchoolClass", back_populates="school")
     students = db.relationship("Student", back_populates="school")
     subjects = db.relationship("Subject", back_populates="school")
-

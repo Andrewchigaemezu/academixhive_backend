@@ -1,4 +1,5 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+import hashlib
 import json
 import re
 import unittest
@@ -12,12 +13,21 @@ from app.integrations.ses import EmailConfigurationError, EmailDeliveryError
 from app.models.result_grading_band import ResultGradingBand
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.school_result_configuration import SchoolResultConfiguration
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.models.verification_code import VerificationCode, VerificationPurpose
 from app.services.auth.auth_service import AuthService
+from app.services.auth.school_access_code_service import (
+    ConflictError,
+    SchoolAccessCodeService,
+)
 from app.services.auth.school_registration_service import SchoolRegistrationService
 from app.services.auth.verification_service import VerificationService
 
@@ -52,18 +62,7 @@ class TestSchoolRegistration(unittest.TestCase):
         cls.tracked_application_ids = []
         cls.tracked_verification_ids = []
 
-        # 1. Create a dummy school for non-admin user
-        cls.dummy_school = School(
-            name="School Reg Fixture School",
-            email="fixture_school_reg@test.com",
-            phone="08011223344",
-            address="100 Fixture Lane",
-        )
-        db.session.add(cls.dummy_school)
-        db.session.flush()
-        cls.tracked_school_ids.append(cls.dummy_school.id)
-
-        # 2. Create Super Admin user (global user, school_id=None)
+        # 1. Create Super Admin user first (global user, school_id=None)
         cls.super_admin_user = User(
             full_name="Super Admin Reg Tester",
             email="superadmin_reg_test@test.com",
@@ -75,8 +74,6 @@ class TestSchoolRegistration(unittest.TestCase):
         )
         db.session.add(cls.super_admin_user)
         db.session.flush()
-        cls.dummy_school.owner_id = cls.super_admin_user.id
-        db.session.flush()
         cls.tracked_user_ids.append(cls.super_admin_user.id)
         db.session.add(
             UserRole(
@@ -85,6 +82,29 @@ class TestSchoolRegistration(unittest.TestCase):
                 school_id=None,
             )
         )
+
+        # 2. Create dummy school linked to redeemed fixture access code & Super Admin owner
+        cls.dummy_code = SchoolAccessCode(
+            code_hash=hashlib.sha256(b"SCHOOL_REG_DUMMY_CODE").hexdigest(),
+            code_prefix="ACX-REG0",
+            issuer_id=cls.super_admin_user.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(cls.dummy_code)
+        db.session.flush()
+
+        cls.dummy_school = School(
+            name="School Reg Fixture School",
+            email="fixture_school_reg@test.com",
+            phone="08011223344",
+            address="100 Fixture Lane",
+            owner_id=cls.super_admin_user.id,
+            access_code_id=cls.dummy_code.id,
+        )
+        db.session.add(cls.dummy_school)
+        db.session.flush()
+        cls.tracked_school_ids.append(cls.dummy_school.id)
 
         # 3. Create non-Super-Admin user (Teacher)
         cls.teacher_user = User(
@@ -121,14 +141,23 @@ class TestSchoolRegistration(unittest.TestCase):
         self.created_user_ids = []
         self.created_school_ids = []
         self.created_vcode_ids = []
+        self.created_code_ids = []
 
     def tearDown(self):
         try:
             db.session.rollback()
 
-            if self.created_vcode_ids:
-                db.session.query(VerificationCode).filter(
-                    VerificationCode.id.in_(self.created_vcode_ids)
+            if self.created_app_ids:
+                db.session.query(SchoolAccessCodeRedemption).filter(
+                    SchoolAccessCodeRedemption.application_id.in_(self.created_app_ids)
+                ).delete(synchronize_session=False)
+                db.session.query(SchoolAccessCodeReservation).filter(
+                    SchoolAccessCodeReservation.application_id.in_(self.created_app_ids)
+                ).delete(synchronize_session=False)
+
+            if self.created_school_ids:
+                db.session.query(SchoolAccessCodeRedemption).filter(
+                    SchoolAccessCodeRedemption.school_id.in_(self.created_school_ids)
                 ).delete(synchronize_session=False)
 
             if self.created_app_ids:
@@ -147,9 +176,22 @@ class TestSchoolRegistration(unittest.TestCase):
                     User.id.in_(self.created_user_ids)
                 ).delete(synchronize_session=False)
 
+            if self.created_vcode_ids:
+                db.session.query(VerificationCode).filter(
+                    VerificationCode.id.in_(self.created_vcode_ids)
+                ).delete(synchronize_session=False)
+
             if self.created_school_ids:
                 db.session.query(School).filter(
                     School.id.in_(self.created_school_ids)
+                ).delete(synchronize_session=False)
+
+            if self.created_code_ids:
+                db.session.query(SchoolAccessCodeReservation).filter(
+                    SchoolAccessCodeReservation.access_code_id.in_(self.created_code_ids)
+                ).delete(synchronize_session=False)
+                db.session.query(SchoolAccessCode).filter(
+                    SchoolAccessCode.id.in_(self.created_code_ids)
                 ).delete(synchronize_session=False)
 
             db.session.commit()
@@ -166,6 +208,11 @@ class TestSchoolRegistration(unittest.TestCase):
     def _non_admin_headers(self) -> dict:
         return {"Authorization": f"Bearer {self.teacher_token}"}
 
+    def _create_and_track_access_code(self) -> dict:
+        code_info = SchoolAccessCodeService.generate_access_code(calling_user=self.super_admin_user)
+        self.created_code_ids.append(code_info["id"])
+        return code_info
+
     def _create_and_track_verification_code(self, email: str) -> str:
         code, rec_id = VerificationService.generate_code(
             email=email,
@@ -176,6 +223,15 @@ class TestSchoolRegistration(unittest.TestCase):
         self.created_vcode_ids.append(rec_id)
         return code
 
+    def _create_and_get_verification_token(self, email: str, access_code: str) -> str:
+        otp = self._create_and_track_verification_code(email)
+        res = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=email,
+            access_code=access_code,
+            verification_code=otp,
+        )
+        return res["verification_token"]
+
     def _create_and_track_application(
         self,
         school_name: str = "Precreated Academy",
@@ -184,6 +240,53 @@ class TestSchoolRegistration(unittest.TestCase):
         applicant_email: str = "applicant_precreated@test.com",
         status: str = SchoolRegistrationApplication.STATUS_PENDING,
     ) -> SchoolRegistrationApplication:
+        code_info = self._create_and_track_access_code()
+        raw_vc = self._create_and_track_verification_code(applicant_email.strip().lower())
+        consumed_vc = VerificationService.verify_code_and_get_record(
+            email=applicant_email.strip().lower(),
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            code=raw_vc,
+        )
+        now = datetime.now(timezone.utc)
+
+        extra_app_fields = {}
+        ac = db.session.get(SchoolAccessCode, code_info["id"])
+        if status == SchoolRegistrationApplication.STATUS_APPROVED:
+            seeded_school = School(
+                name=school_name,
+                email=f"seeded_{school_email.strip().lower()}",
+                phone="08022334455",
+                address="45 Academy Blvd",
+                owner_id=self.super_admin_user.id,
+                access_code_id=ac.id,
+            )
+            db.session.add(seeded_school)
+            db.session.flush()
+            seeded_principal = User(
+                school_id=seeded_school.id,
+                full_name=applicant_name,
+                email=f"seeded_{applicant_email.strip().lower()}",
+                password_hash="seeded_pw_hash",
+                is_active=True,
+                must_change_password=True,
+            )
+            db.session.add(seeded_principal)
+            db.session.flush()
+            self.created_school_ids.append(seeded_school.id)
+            self.created_user_ids.append(seeded_principal.id)
+            extra_app_fields = {
+                "created_school_id": seeded_school.id,
+                "created_principal_id": seeded_principal.id,
+                "reviewed_by_user_id": self.super_admin_user.id,
+                "reviewed_at": now,
+            }
+        elif status == SchoolRegistrationApplication.STATUS_REJECTED:
+            extra_app_fields = {
+                "rejection_reason": "Seeded test rejection",
+                "reviewed_by_user_id": self.super_admin_user.id,
+                "reviewed_at": now,
+            }
+
         app = SchoolRegistrationApplication(
             school_name=school_name,
             school_email=school_email.strip().lower(),
@@ -193,9 +296,32 @@ class TestSchoolRegistration(unittest.TestCase):
             applicant_email=applicant_email.strip().lower(),
             applicant_phone="08099887766",
             status=status,
+            access_code_id=code_info["id"],
+            verification_code_id=consumed_vc.id,
+            principal_email_verified=True,
+            principal_email_verified_at=now,
+            **extra_app_fields,
         )
         db.session.add(app)
+        db.session.flush()
+
+        if status == SchoolRegistrationApplication.STATUS_PENDING:
+            ac.status = SchoolAccessCode.STATUS_RESERVED
+            ac.reserved_at = now
+            db.session.add(
+                SchoolAccessCodeReservation(
+                    access_code_id=ac.id,
+                    application_id=app.id,
+                    applicant_email=app.applicant_email,
+                    status=SchoolAccessCodeReservation.STATUS_ACTIVE,
+                )
+            )
+        elif status == SchoolRegistrationApplication.STATUS_APPROVED:
+            ac.status = SchoolAccessCode.STATUS_REDEEMED
+            ac.redeemed_at = now
+
         db.session.commit()
+        app._raw_access_code = code_info["code"]
         self.created_app_ids.append(app.id)
         return app
 
@@ -205,13 +331,14 @@ class TestSchoolRegistration(unittest.TestCase):
 
     @patch("app.services.auth.verification_service.send_email")
     def test_01_send_verification_code_success(self, mock_send):
-        """Valid verification code request succeeds, persists code, and sends email."""
+        """Valid verification code request with active access code succeeds and sends email."""
         mock_send.return_value = True
         applicant_email = "applicant_test01@donec.test"
+        code_info = self._create_and_track_access_code()
 
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={"applicant_email": applicant_email},
+            json={"applicant_email": applicant_email, "access_code": code_info["code"]},
         )
         self.assertEqual(res.status_code, 200)
         data = res.get_json()
@@ -233,11 +360,13 @@ class TestSchoolRegistration(unittest.TestCase):
         self.created_vcode_ids.append(vcode.id)
 
     def test_02_send_verification_code_validation_errors(self):
-        """Validates query parameters, body requirements, and unexpected fields."""
+        """Validates query parameters, body requirements, access_code, and unexpected fields."""
+        code_info = self._create_and_track_access_code()
+
         # Query parameters rejected
         res = self.client.post(
             "/api/school-registrations/send-verification-code?extra=1",
-            json={"applicant_email": "test@donec.test"},
+            json={"applicant_email": "test@donec.test", "access_code": code_info["code"]},
         )
         self.assertEqual(res.status_code, 400)
         self.assertIn("Invalid query parameters", res.get_json()["error"])
@@ -260,15 +389,23 @@ class TestSchoolRegistration(unittest.TestCase):
         # Disallowed extra fields
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={"applicant_email": "test@donec.test", "extra_field": 123},
+            json={"applicant_email": "test@donec.test", "access_code": code_info["code"], "extra_field": 123},
         )
         self.assertEqual(res.status_code, 400)
         self.assertIn("Fields not allowed: extra_field", res.get_json()["error"])
 
+        # Missing access_code
+        res = self.client.post(
+            "/api/school-registrations/send-verification-code",
+            json={"applicant_email": "test@donec.test"},
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("access_code is required", res.get_json()["error"])
+
         # Missing email
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={},
+            json={"access_code": code_info["code"]},
         )
         self.assertEqual(res.status_code, 400)
         self.assertIn("applicant_email is required", res.get_json()["error"])
@@ -276,7 +413,7 @@ class TestSchoolRegistration(unittest.TestCase):
         # Malformed email
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={"applicant_email": "not_an_email"},
+            json={"applicant_email": "not_an_email", "access_code": code_info["code"]},
         )
         self.assertEqual(res.status_code, 400)
         self.assertIn("Valid applicant email is required", res.get_json()["error"])
@@ -286,10 +423,11 @@ class TestSchoolRegistration(unittest.TestCase):
         """EmailConfigurationError returns HTTP 500 without diagnostic leakage."""
         mock_send.side_effect = EmailConfigurationError("SMTP credentials missing")
         applicant_email = "applicant_cfg_err@donec.test"
+        code_info = self._create_and_track_access_code()
 
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={"applicant_email": applicant_email},
+            json={"applicant_email": applicant_email, "access_code": code_info["code"]},
         )
         # Track created verification code for cleanup before assertions
         vcode = VerificationCode.query.filter_by(
@@ -312,10 +450,11 @@ class TestSchoolRegistration(unittest.TestCase):
         """EmailDeliveryError returns HTTP 502 without diagnostic leakage."""
         mock_send.side_effect = EmailDeliveryError("Connection refused by SMTP host")
         applicant_email = "applicant_deliv_err@donec.test"
+        code_info = self._create_and_track_access_code()
 
         res = self.client.post(
             "/api/school-registrations/send-verification-code",
-            json={"applicant_email": applicant_email},
+            json={"applicant_email": applicant_email, "access_code": code_info["code"]},
         )
         # Track created verification code for cleanup before assertions
         vcode = VerificationCode.query.filter_by(
@@ -336,7 +475,8 @@ class TestSchoolRegistration(unittest.TestCase):
     def test_05_submit_application_success(self):
         """Submitting a valid application returns HTTP 201 with strictly public fields."""
         applicant_email = "applicant_sub05@donec.test"
-        code = self._create_and_track_verification_code(applicant_email)
+        code_info = self._create_and_track_access_code()
+        token = self._create_and_get_verification_token(applicant_email, code_info["code"])
 
         payload = {
             "school_name": "Sunrise High School",
@@ -346,7 +486,8 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_name": "Amina Bello",
             "applicant_email": applicant_email,
             "applicant_phone": "08055667788",
-            "verification_code": code,
+            "verification_token": token,
+            "access_code": code_info["code"],
         }
 
         res = self.client.post("/api/school-registrations/apply", json=payload)
@@ -364,10 +505,16 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_email",
             "applicant_phone",
             "status",
+            "principal_email_verified",
+            "principal_email_verified_at",
+            "access_code_id",
+            "access_code_prefix",
             "created_at",
         }
         self.assertEqual(set(data.keys()), expected_public_fields)
         self.assertEqual(data["status"], "PENDING")
+        self.assertTrue(data["principal_email_verified"])
+        self.assertEqual(data["access_code_id"], code_info["id"])
         self.assertEqual(data["school_name"], "Sunrise High School")
         self.created_app_ids.append(data["id"])
 
@@ -391,10 +538,24 @@ class TestSchoolRegistration(unittest.TestCase):
         self.assertEqual(app_in_db.status, SchoolRegistrationApplication.STATUS_PENDING)
 
     def test_06_submit_application_invalid_or_expired_code(self):
-        """Rejects submission when verification code is wrong or expired."""
+        """Rejects wrong/expired OTP at verify-email, raw OTP on apply, and invalid/expired verification tokens."""
         applicant_email = "applicant_bad_code@donec.test"
-        self._create_and_track_verification_code(applicant_email)
+        code_info = self._create_and_track_access_code()
+        raw_otp = self._create_and_track_verification_code(applicant_email)
 
+        # Wrong OTP rejected at /verify-email
+        res_verify_bad = self.client.post(
+            "/api/school-registrations/verify-email",
+            json={
+                "applicant_email": applicant_email,
+                "access_code": code_info["code"],
+                "verification_code": "999999",
+            },
+        )
+        self.assertEqual(res_verify_bad.status_code, 400)
+        self.assertIn("Invalid or expired verification code", res_verify_bad.get_json()["error"])
+
+        # Direct verification_code submission on /apply is strictly rejected
         payload = {
             "school_name": "Alpha School",
             "school_email": "alpha@school.test",
@@ -403,14 +564,13 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_name": "Chidi Okonkwo",
             "applicant_email": applicant_email,
             "applicant_phone": "08055667788",
-            "verification_code": "999999",  # Wrong code
+            "verification_code": raw_otp,
+            "access_code": code_info["code"],
         }
+        res_raw_otp = self.client.post("/api/school-registrations/apply", json=payload)
+        self.assertEqual(res_raw_otp.status_code, 400)
 
-        res = self.client.post("/api/school-registrations/apply", json=payload)
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("Invalid or expired verification code", res.get_json()["error"])
-
-        # Expired code
+        # Expired OTP rejected at /verify-email
         expired_code, rec_id = VerificationService.generate_code(
             email="applicant_expired@donec.test",
             purpose=VerificationPurpose.SCHOOL_REGISTRATION,
@@ -421,11 +581,23 @@ class TestSchoolRegistration(unittest.TestCase):
         db.session.commit()
         self.created_vcode_ids.append(rec_id)
 
-        payload["applicant_email"] = "applicant_expired@donec.test"
-        payload["verification_code"] = expired_code
-        res = self.client.post("/api/school-registrations/apply", json=payload)
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("Invalid or expired verification code", res.get_json()["error"])
+        res_verify_exp = self.client.post(
+            "/api/school-registrations/verify-email",
+            json={
+                "applicant_email": "applicant_expired@donec.test",
+                "access_code": code_info["code"],
+                "verification_code": expired_code,
+            },
+        )
+        self.assertEqual(res_verify_exp.status_code, 400)
+        self.assertIn("Invalid or expired verification code", res_verify_exp.get_json()["error"])
+
+        # Invalid verification_token rejected on /apply
+        payload.pop("verification_code")
+        payload["verification_token"] = "tampered.invalid.token"
+        res_bad_tok = self.client.post("/api/school-registrations/apply", json=payload)
+        self.assertEqual(res_bad_tok.status_code, 400)
+        self.assertIn("Invalid verification token", res_bad_tok.get_json()["error"])
 
     def test_07_submit_application_duplicate_rejection(self):
         """Rejects submission if school email is pending/registered or user email exists."""
@@ -437,7 +609,8 @@ class TestSchoolRegistration(unittest.TestCase):
             applicant_email="app1@unique.test",
         )
 
-        code1 = self._create_and_track_verification_code("app2@unique.test")
+        code_info = self._create_and_track_access_code()
+        tok1 = self._create_and_get_verification_token("app2@unique.test", code_info["code"])
         payload = {
             "school_name": "Unique School Duplicate",
             "school_email": " UNIQUE_PENDING@school.test ",  # Case-insensitive
@@ -446,34 +619,37 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_name": "Applicant Two",
             "applicant_email": "app2@unique.test",
             "applicant_phone": "08055667788",
-            "verification_code": code1,
+            "verification_token": tok1,
+            "access_code": code_info["code"],
         }
         res = self.client.post("/api/school-registrations/apply", json=payload)
-        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.status_code, 409)
         self.assertIn("already exists", res.get_json()["error"])
 
         # 2. Existing registered School email
-        code2 = self._create_and_track_verification_code("app3@unique.test")
+        tok2 = self._create_and_get_verification_token("app3@unique.test", code_info["code"])
         payload["school_email"] = self.dummy_school.email.upper()
         payload["applicant_email"] = "app3@unique.test"
-        payload["verification_code"] = code2
+        payload["verification_token"] = tok2
         res = self.client.post("/api/school-registrations/apply", json=payload)
-        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.status_code, 409)
         self.assertIn("already registered", res.get_json()["error"])
 
         # 3. Existing User email
-        code3 = self._create_and_track_verification_code(self.teacher_user.email)
+        tok3 = self._create_and_get_verification_token(self.teacher_user.email, code_info["code"])
         payload["school_email"] = "new_school_diff@unique.test"
         payload["applicant_email"] = self.teacher_user.email
-        payload["verification_code"] = code3
+        payload["verification_token"] = tok3
         res = self.client.post("/api/school-registrations/apply", json=payload)
-        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.status_code, 409)
         self.assertIn("already registered", res.get_json()["error"])
 
     def test_08_verification_code_consumed_atomically_single_use(self):
-        """Ensures verification code is consumed on submission and cannot be reused."""
+        """Ensures verification record/token and access code cannot be reused after submission."""
         applicant_email = "single_use@donec.test"
-        code = self._create_and_track_verification_code(applicant_email)
+        code_info = self._create_and_track_access_code()
+        code_info_2 = self._create_and_track_access_code()
+        token = self._create_and_get_verification_token(applicant_email, code_info["code"])
 
         payload = {
             "school_name": "First Application",
@@ -483,7 +659,8 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_name": "Applicant Single",
             "applicant_email": applicant_email,
             "applicant_phone": "08055667788",
-            "verification_code": code,
+            "verification_token": token,
+            "access_code": code_info["code"],
         }
 
         # First use succeeds
@@ -498,11 +675,11 @@ class TestSchoolRegistration(unittest.TestCase):
         ).first()
         self.assertIsNotNone(vcode.used_at)
 
-        # Second use with different school email fails
+        # Second use fails because token is bound to code_info and verification record is already linked
         payload["school_email"] = "second_app@school.test"
+        payload["access_code"] = code_info_2["code"]
         res2 = self.client.post("/api/school-registrations/apply", json=payload)
         self.assertEqual(res2.status_code, 400)
-        self.assertIn("Invalid or expired verification code", res2.get_json()["error"])
 
     # =========================================================================
     # 2. Super Admin Listing and Inspection
@@ -771,7 +948,10 @@ class TestSchoolRegistration(unittest.TestCase):
         self.assertTrue(mock_send.called)
         call_kwargs = mock_send.call_args[1]
         self.assertEqual(call_kwargs["to_email"], "grace@academy.test")
+        self.assertIsInstance(call_kwargs["text_body"], str)
+        self.assertIsInstance(call_kwargs["html_body"], str)
         self.assertIn("Temporary Password", call_kwargs["text_body"])
+        self.assertIn("AcademixHive Administration Team", call_kwargs["text_body"])
 
     def test_15_approve_application_transaction_ordering(self):
         """Verifies primary commit occurs strictly before email delivery attempt."""
@@ -998,23 +1178,25 @@ class TestSchoolRegistration(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
 
     def test_21_rejected_application_allows_new_registration(self):
-        """After rejection, a new application may register the same school email."""
+        """After rejection, a new application may reuse the released access code and school email."""
         school_email = "reusable_after_reject@school.test"
         app = self._create_and_track_application(
             school_name="First School Attempt",
             school_email=school_email,
         )
 
-        # Reject first application
+        # Reject first application -> releases the single-use access code back to ACTIVE
         self.client.post(
             f"/api/admin/school-registrations/{app.id}/reject",
             json={"rejection_reason": "Initial rejection"},
             headers=self._admin_headers(),
         )
 
-        # Submit new application with same school email
+        # Submit new application with same school email and released access code
         applicant_email = "new_applicant@school.test"
-        code = self._create_and_track_verification_code(applicant_email)
+        verification_token = self._create_and_get_verification_token(
+            applicant_email, app._raw_access_code
+        )
 
         payload = {
             "school_name": "Second School Attempt",
@@ -1024,7 +1206,8 @@ class TestSchoolRegistration(unittest.TestCase):
             "applicant_name": "New Applicant",
             "applicant_email": applicant_email,
             "applicant_phone": "08055667788",
-            "verification_code": code,
+            "verification_token": verification_token,
+            "access_code": app._raw_access_code,
         }
         res = self.client.post("/api/school-registrations/apply", json=payload)
         self.assertEqual(res.status_code, 201)
@@ -1082,7 +1265,10 @@ class TestSchoolRegistration(unittest.TestCase):
         self.assertTrue(mock_send.called)
         call_kwargs = mock_send.call_args[1]
         self.assertEqual(call_kwargs["to_email"], "resend_tester@academy.test")
+        self.assertIsInstance(call_kwargs["text_body"], str)
+        self.assertIsInstance(call_kwargs["html_body"], str)
         self.assertIn("Temporary Password", call_kwargs["text_body"])
+        self.assertIn("AcademixHive Administration Team", call_kwargs["text_body"])
 
     def test_23_resend_credentials_rejected_if_activated(self):
         """Rejects resend if Principal has already changed their password."""
@@ -1244,6 +1430,140 @@ class TestSchoolRegistration(unittest.TestCase):
             headers=auth_headers,
         )
         self.assertEqual(restored_res.status_code, 200)
+
+    @patch("app.services.auth.verification_service.send_email", return_value=True)
+    def test_26_route_contract_token_only_resend_conflict_and_safe_email_errors(self, _mock_vc_send):
+        """
+        Verifies route-level contract guarantees:
+        - /apply and /register reject 'verification_code' with HTTP 400 as a disallowed field.
+        - /validate-access-code, /send-verification-code, and /verify-email accept intended fields.
+        - /register accepts canonical 'verification_token'.
+        - /resend-credentials maps ConflictError to HTTP 409.
+        - /approve and /resend-credentials never leak internal SMTP details in email_error.
+        """
+        # 1 & 2. Both /apply and /register reject verification_code at the route boundary (HTTP 400)
+        code_info = self._create_and_track_access_code()
+        applicant_email = "route_contract26@donec.test"
+        otp_payload = {
+            "school_name": "Route Reject OTP Academy",
+            "school_email": "route_reject_otp@academy.test",
+            "school_phone": "08012345678",
+            "school_address": "10 Route Blvd",
+            "applicant_name": "Route Tester",
+            "applicant_email": applicant_email,
+            "applicant_phone": "08087654321",
+            "verification_code": "123456",
+            "access_code": code_info["code"],
+        }
+        for endpoint in ("/api/school-registrations/apply", "/api/school-registrations/register"):
+            res_disallowed = self.client.post(endpoint, json=otp_payload)
+            self.assertEqual(res_disallowed.status_code, 400)
+            err_msg = res_disallowed.get_json()["error"]
+            self.assertIn("Fields not allowed", err_msg)
+            self.assertIn("verification_code", err_msg)
+
+        # 3. Intended public endpoints work end-to-end and /register accepts verification_token
+        res_val = self.client.post(
+            "/api/school-registrations/validate-access-code",
+            json={"access_code": code_info["code"]},
+        )
+        self.assertEqual(res_val.status_code, 200)
+        self.assertTrue(res_val.get_json()["valid"])
+
+        res_send_vc = self.client.post(
+            "/api/school-registrations/send-verification-code",
+            json={"applicant_email": applicant_email, "access_code": code_info["code"]},
+        )
+        self.assertEqual(res_send_vc.status_code, 200)
+
+        otp = self._create_and_track_verification_code(applicant_email)
+        res_verify = self.client.post(
+            "/api/school-registrations/verify-email",
+            json={
+                "applicant_email": applicant_email,
+                "access_code": code_info["code"],
+                "verification_code": otp,
+            },
+        )
+        self.assertEqual(res_verify.status_code, 200)
+        token = res_verify.get_json()["verification_token"]
+
+        res_register = self.client.post(
+            "/api/school-registrations/register",
+            json={
+                "school_name": "Canonical Register Academy",
+                "school_email": "canonical_register26@academy.test",
+                "school_phone": "08012345679",
+                "school_address": "11 Route Blvd",
+                "applicant_name": "Route Principal",
+                "applicant_email": applicant_email,
+                "applicant_phone": "08087654322",
+                "verification_token": token,
+                "access_code": code_info["code"],
+            },
+        )
+        self.assertEqual(res_register.status_code, 201)
+        reg_data = res_register.get_json()
+        app_id = reg_data["id"]
+        self.created_app_ids.append(app_id)
+        self.assertEqual(reg_data["status"], "PENDING")
+
+        # 4. /resend-credentials translates service ConflictError to HTTP 409
+        with patch.object(
+            SchoolRegistrationService,
+            "resend_credentials",
+            side_effect=ConflictError("Concurrent credential rotation conflict."),
+        ):
+            res_conflict = self.client.post(
+                f"/api/admin/school-registrations/{app_id}/resend-credentials",
+                headers=self._admin_headers(),
+            )
+            self.assertEqual(res_conflict.status_code, 409)
+            self.assertEqual(
+                res_conflict.get_json(),
+                {"error": "Concurrent credential rotation conflict."},
+            )
+
+        # 5. Safe email_error serialization on approval and resend (never leaks internal SMTP secrets)
+        internal_secret_err = EmailDeliveryError(
+            "SMTP 535 failed on smtp.internal.local:587 user=secret_smtp_key"
+        )
+        with patch(
+            "app.services.auth.school_registration_service.send_email",
+            side_effect=internal_secret_err,
+        ):
+            res_app = self.client.post(
+                f"/api/admin/school-registrations/{app_id}/approve",
+                headers=self._admin_headers(),
+            )
+            self.assertEqual(res_app.status_code, 200)
+            app_body = res_app.get_json()
+            self.created_school_ids.append(app_body["school"]["id"])
+            self.created_user_ids.append(app_body["principal"]["id"])
+            self.assertFalse(app_body["email_sent"])
+            self.assertEqual(app_body["email_error"], "Email delivery failed.")
+            app_dump = json.dumps(app_body)
+            self.assertNotIn("smtp.internal.local", app_dump)
+            self.assertNotIn("secret_smtp_key", app_dump)
+
+        with patch(
+            "app.services.auth.school_registration_service.send_email",
+            side_effect=RuntimeError("Traceback internal_db_secret"),
+        ):
+            res_resend_err = self.client.post(
+                f"/api/admin/school-registrations/{app_id}/resend-credentials",
+                headers=self._admin_headers(),
+            )
+            self.assertEqual(res_resend_err.status_code, 200)
+            resend_body = res_resend_err.get_json()
+            self.assertFalse(resend_body["email_sent"])
+            self.assertEqual(
+                resend_body["email_error"],
+                "Email delivery failed due to an unexpected error.",
+            )
+            resend_dump = json.dumps(resend_body)
+            self.assertNotIn("internal_db_secret", resend_dump)
+            self.assertNotIn("Traceback", resend_dump)
 
 
 if __name__ == "__main__":

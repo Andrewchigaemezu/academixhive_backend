@@ -1,6 +1,7 @@
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+import hashlib
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from werkzeug.security import generate_password_hash
 
 from app import create_app
@@ -13,6 +14,7 @@ from app.models.psychomotor_skill import PsychomotorSkill
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.school_class import SchoolClass
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
@@ -55,27 +57,7 @@ class TestStudentPsychomotorEvaluationRoutes(unittest.TestCase):
             db.session.flush()
             cls.created_rp_ids.append(rp_t.id)
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Psychomotor Evaluation School A",
-            email="psy_eval_school_a@test.com",
-            phone="08031111222",
-            address="1 Evaluation Way, Lagos",
-        )
-        cls.school_b = School(
-            name="Psychomotor Evaluation School B",
-            email="psy_eval_school_b@test.com",
-            phone="08032222333",
-            address="2 Evaluation Way, Abuja",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
-        cls.created_user_ids = []
-
-        # 3. Create test users
-        # SUPER_ADMIN
+        # 2. Create SUPER_ADMIN owner and isolated test schools with access codes
         cls.user_super_admin = User(
             full_name="PsyEval Super Admin",
             email="superadmin_psyeval@test.com",
@@ -84,6 +66,52 @@ class TestStudentPsychomotorEvaluationRoutes(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        now = datetime.now(timezone.utc)
+        code_a = SchoolAccessCode(
+            code_prefix="ACX-PEVA",
+            code_hash=hashlib.sha256(b"PSYEVAL_SCHOOL_A_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        code_b = SchoolAccessCode(
+            code_prefix="ACX-PEVB",
+            code_hash=hashlib.sha256(b"PSYEVAL_SCHOOL_B_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([code_a, code_b])
+        db.session.flush()
+
+        cls.school_a = School(
+            name="Psychomotor Evaluation School A",
+            email="psy_eval_school_a@test.com",
+            phone="08031111222",
+            address="1 Evaluation Way, Lagos",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_a.id,
+            is_active=True,
+        )
+        cls.school_b = School(
+            name="Psychomotor Evaluation School B",
+            email="psy_eval_school_b@test.com",
+            phone="08032222333",
+            address="2 Evaluation Way, Abuja",
+            owner_id=cls.user_super_admin.id,
+            access_code_id=code_b.id,
+            is_active=True,
+        )
+        db.session.add_all([cls.school_a, cls.school_b])
+        db.session.flush()
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+        cls.created_user_ids = []
+
+        # 3. Create school-bound test users
         # Form Teacher School A
         cls.user_form_teacher_a = User(
             full_name="PsyEval Form Teacher A",
@@ -131,16 +159,12 @@ class TestStudentPsychomotorEvaluationRoutes(unittest.TestCase):
         )
 
         db.session.add_all([
-            cls.user_super_admin,
             cls.user_form_teacher_a,
             cls.user_other_teacher_a,
             cls.user_principal_a,
             cls.user_ict_admin_a,
             cls.user_teacher_b,
         ])
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
 
         cls.created_user_ids = [

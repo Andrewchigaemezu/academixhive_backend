@@ -1,25 +1,26 @@
 """
 CLI script for creating the single dedicated test school in the canonical
-local PostgreSQL development database ('academix_db') owned by the verified
-platform-level SUPER_ADMIN (User ID: 1).
+local PostgreSQL development database ('academix_db') using the official
+single-use access code -> application submission -> Super Admin approval flow.
 
 Safety & Policy:
     1. Strictly requires ACADEMIXHIVE_ENV=development (no implicit fallback).
     2. Strictly requires PostgreSQL targeting localhost/127.0.0.1/::1 and
        database name 'academix_db', verified before create_app() and re-verified
        at runtime via current_database() and loopback inet_server_addr().
-    3. Verifies Alembic revision head equals 'c5d6e7f8a9b0'.
-    4. Verifies strictly one platform-level SUPER_ADMIN exists with User.id=1,
-       email='elechiandrewchigaemezu@gmail.com', is_active=True,
-       User.school_id=NULL, and one SUPER_ADMIN UserRole with school_id=NULL.
+    3. Verifies Alembic revision head equals 'f8a9b0c1d2e3'.
+    4. Resolves the verified platform-level SUPER_ADMIN (school_id=NULL, active,
+       with global SUPER_ADMIN role) without hardcoding production user IDs or emails.
     5. Fails closed under READ COMMITTED + PostgreSQL pg_advisory_xact_lock.
-    6. Enforces strict non-mutating idempotency without silent ownership transfer.
+    6. Enforces strict non-mutating idempotency without silent ownership transfer
+       and never provisions a School without a redeemed access code.
 """
 
 import ipaddress
 import os
 import sys
 from typing import Any, Dict, Optional, Tuple
+from unittest.mock import patch
 
 from dotenv import load_dotenv
 from flask import current_app
@@ -37,23 +38,28 @@ from app.models.role import Role
 from app.models.school import School
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.models.verification_code import VerificationPurpose
 from app.services.auth.authorization_service import AuthorizationService
+from app.services.auth.school_access_code_service import SchoolAccessCodeService
+from app.services.auth.school_registration_service import SchoolRegistrationService
+from app.services.auth.verification_service import VerificationService
 
 
 EXPECTED_ENV = "development"
 EXPECTED_DB_NAME = "academix_db"
-EXPECTED_ALEMBIC_REVISION = "c5d6e7f8a9b0"
+EXPECTED_ALEMBIC_REVISION = "g9b0c1d2e3f4"
 DEFAULT_POSTGRES_PORT = 5432
 ALLOWED_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 TEST_SCHOOL_LOCK_KEY = 918273646
-
-EXPECTED_SUPER_ADMIN_ID = 1
-EXPECTED_SUPER_ADMIN_EMAIL = "elechiandrewchigaemezu@gmail.com"
 
 TEST_SCHOOL_NAME = "AcademixHive Feature Test School"
 TEST_SCHOOL_EMAIL = "feature-test-school@academixhive.test"
 TEST_SCHOOL_PHONE = "+2348000000001"
 TEST_SCHOOL_ADDRESS = "12 Innovation Drive, Tech Hub, Lagos"
+
+TEST_PRINCIPAL_NAME = "Feature Test School Principal"
+TEST_PRINCIPAL_EMAIL = "feature-test-principal@academixhive.test"
+TEST_PRINCIPAL_PHONE = "+2348000000010"
 
 
 class TestSchoolAbortError(RuntimeError):
@@ -61,13 +67,11 @@ class TestSchoolAbortError(RuntimeError):
 
 
 def is_postgresql_driver(drivername: str) -> bool:
-    """Returns True if the SQLAlchemy drivername represents PostgreSQL."""
     normalized = (drivername or "").strip().lower()
     return normalized in {"postgresql", "postgres"} or normalized.startswith("postgresql+")
 
 
 def verify_environment_setting(raw_env: Optional[str]) -> str:
-    """Requires ACADEMIXHIVE_ENV to be explicitly set to 'development'."""
     if raw_env is None or not str(raw_env).strip():
         raise TestSchoolAbortError(
             "Safety Error: ACADEMIXHIVE_ENV is not set. "
@@ -85,12 +89,6 @@ def verify_environment_setting(raw_env: Optional[str]) -> str:
 
 
 def verify_database_url(db_uri: Optional[str]) -> Dict[str, Any]:
-    """
-    Validates that the configured database URL points to PostgreSQL on a
-    strictly local loopback host with database name 'academix_db', and
-    resolves the effective TCP port (defaulting to 5432 when omitted).
-    Never leaks URLs or credentials in error messages.
-    """
     if not db_uri or not isinstance(db_uri, str) or not db_uri.strip():
         raise TestSchoolAbortError(
             "Safety Error: Database URL is not configured "
@@ -143,7 +141,6 @@ def verify_database_url(db_uri: Optional[str]) -> Dict[str, Any]:
 
 
 def verify_preflight_configuration() -> Dict[str, Any]:
-    """Loads local .env without exposing secrets and validates environment and DB target."""
     load_dotenv(os.path.join(PROJECT_ROOT, ".env"), override=False)
 
     env_name = verify_environment_setting(os.environ.get("ACADEMIXHIVE_ENV"))
@@ -156,7 +153,6 @@ def verify_runtime_configuration(
     flask_app,
     preflight: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Re-verifies effective Flask runtime config and live PostgreSQL server identity."""
     runtime_env = flask_app.config.get("ACADEMIXHIVE_ENV")
     if runtime_env != EXPECTED_ENV:
         raise TestSchoolAbortError(
@@ -236,7 +232,6 @@ def verify_runtime_configuration(
 
 
 def verify_alembic_head() -> str:
-    """Ensures the database schema is at expected Alembic head revision."""
     revisions = [
         row[0]
         for row in db.session.execute(text("SELECT version_num FROM alembic_version")).fetchall()
@@ -258,11 +253,6 @@ def verify_alembic_head() -> str:
 
 
 def acquire_test_school_lock() -> None:
-    """
-    Starts a fresh READ COMMITTED transaction on PostgreSQL and acquires
-    a transaction-scoped advisory lock before performing checks or writes.
-    Fails closed on any non-PostgreSQL dialect.
-    """
     dialect_name = (db.engine.dialect.name or "").strip().lower()
     if dialect_name != "postgresql":
         raise TestSchoolAbortError(
@@ -278,10 +268,6 @@ def acquire_test_school_lock() -> None:
 
 
 def resolve_verified_super_admin() -> User:
-    """
-    Verifies and returns the single expected platform-level SUPER_ADMIN account.
-    Never creates, modifies, or falls back to school-scoped or arbitrary accounts.
-    """
     roles = Role.query.filter_by(name=AuthorizationService.SUPER_ADMIN_ROLE).all()
     if len(roles) == 0:
         raise TestSchoolAbortError(
@@ -323,18 +309,6 @@ def resolve_verified_super_admin() -> User:
             f"Anomaly Error: SUPER_ADMIN UserRole (id={sa_assignment.id}) references a missing user."
         )
 
-    if user.id != EXPECTED_SUPER_ADMIN_ID:
-        raise TestSchoolAbortError(
-            f"Precondition Error: Expected SUPER_ADMIN User ID {EXPECTED_SUPER_ADMIN_ID}, "
-            f"found User ID {user.id}."
-        )
-
-    normalized_email = (user.email or "").strip().lower()
-    if normalized_email != EXPECTED_SUPER_ADMIN_EMAIL:
-        raise TestSchoolAbortError(
-            "Precondition Error: Platform SUPER_ADMIN email does not match expected administrator."
-        )
-
     if not user.is_active:
         raise TestSchoolAbortError(
             f"Precondition Error: SUPER_ADMIN user (id={user.id}) is not active."
@@ -361,8 +335,10 @@ def resolve_verified_super_admin() -> User:
 
 def resolve_or_create_test_school(super_admin: User) -> Tuple[School, str]:
     """
-    Executes strict idempotent lookup or creation for the dedicated test school:
-      - Case A: Neither email nor name matches -> create School owned by super_admin.
+    Executes strict idempotent lookup or provisions the dedicated test school
+    exclusively through the canonical access-code, email-verification, application
+    submission, and Super Admin approval lifecycle:
+      - Case A: Neither email nor name matches -> issue access code, verify email, submit application, approve.
       - Case B: Both email and name match the same School with owner_id == super_admin.id -> return existing (no updates).
       - Case C: Matching School has a different owner_id -> abort.
       - Case D: Email and name match two different School records -> abort.
@@ -398,29 +374,44 @@ def resolve_or_create_test_school(super_admin: User) -> Tuple[School, str]:
     name_match = name_matches[0] if name_matches else None
 
     if email_match is None and name_match is None:
-        # Case A: Clean creation
-        school = School(
-            name=TEST_SCHOOL_NAME,
-            email=target_email,
-            phone=TEST_SCHOOL_PHONE,
-            address=TEST_SCHOOL_ADDRESS,
-            is_active=True,
-            owner_id=super_admin.id,
-            access_code_id=None,
+        generated = SchoolAccessCodeService.generate_access_code(calling_user=super_admin)
+        verification_otp, _ = VerificationService.generate_code(
+            email=TEST_PRINCIPAL_EMAIL,
+            purpose=VerificationPurpose.SCHOOL_REGISTRATION,
+            school_id=None,
+            exact_scope=True,
         )
-        db.session.add(school)
-        db.session.commit()
+        verified_result = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=TEST_PRINCIPAL_EMAIL,
+            access_code=generated["code"],
+            verification_code=verification_otp,
+        )
+        application = SchoolRegistrationService.submit_application({
+            "school_name": TEST_SCHOOL_NAME,
+            "school_email": target_email,
+            "school_phone": TEST_SCHOOL_PHONE,
+            "school_address": TEST_SCHOOL_ADDRESS,
+            "applicant_name": TEST_PRINCIPAL_NAME,
+            "applicant_email": TEST_PRINCIPAL_EMAIL,
+            "applicant_phone": TEST_PRINCIPAL_PHONE,
+            "verification_token": verified_result["verification_token"],
+            "access_code": generated["code"],
+        })
+        with patch("app.services.auth.school_registration_service.send_email", return_value=True):
+            approval_result = SchoolRegistrationService.approve_application(
+                calling_user=super_admin,
+                application_id=application.id,
+            )
+        school = db.session.get(School, approval_result["school"].id)
         return school, "Created new"
 
     if email_match is not None and name_match is not None and email_match.id != name_match.id:
-        # Case D: Email and name point to different records
         raise TestSchoolAbortError(
             f"Conflict Error: Target email matches School ID {email_match.id}, "
             f"while target name matches School ID {name_match.id}. Aborting without changes."
         )
 
     if (email_match is not None) != (name_match is not None):
-        # Case E: Only one identifier matched
         matched = email_match or name_match
         matched_by = "email" if email_match is not None else "name"
         raise TestSchoolAbortError(
@@ -428,26 +419,19 @@ def resolve_or_create_test_school(super_admin: User) -> Tuple[School, str]:
             "Refusing to adopt or overwrite existing record."
         )
 
-    # Same single School matched both email and name
     existing = email_match
     if existing.owner_id != super_admin.id:
-        # Case C: Ownership mismatch
         raise TestSchoolAbortError(
             f"Ownership Error: Matching School ID {existing.id} belongs to owner_id={existing.owner_id}, "
             f"expected owner_id={super_admin.id}. Automatic ownership transfer is forbidden."
         )
 
-    # Case B: Exact match with verified owner — return untouched under held advisory lock
     return existing, "Found existing"
 
 
 def run_create_test_school(
     preflight: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """
-    Runs runtime checks, SUPER_ADMIN verification, and idempotent test school
-    creation within a serialized PostgreSQL transaction.
-    """
     try:
         acquire_test_school_lock()
         verify_runtime_configuration(current_app, preflight=preflight)
@@ -479,7 +463,6 @@ def run_create_test_school(
 
 
 def cleanup_database_resources() -> None:
-    """Safely rolls back, closes, removes sessions, and disposes engine pools."""
     cleanup_errors = []
     for label, fn in (
         ("db.session.rollback()", db.session.rollback),

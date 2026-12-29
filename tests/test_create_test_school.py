@@ -50,6 +50,7 @@ class _FakeSession:
         self.removed = False
         self.fail_on_commit = False
         self.users_by_id = {}
+        self.schools_by_id = {}
         self.execute_queue = []
 
     def add(self, obj):
@@ -73,6 +74,8 @@ class _FakeSession:
         self.removed = True
 
     def get(self, model, pk):
+        if model is cts.School:
+            return self.schools_by_id.get(pk)
         return self.users_by_id.get(pk)
 
     def execute(self, stmt, params=None):
@@ -99,7 +102,7 @@ class _FakeSession:
             return _Res(
                 self.execute_queue.pop(0)
                 if self.execute_queue
-                else [("c5d6e7f8a9b0",)]
+                else [("g9b0c1d2e3f4",)]
             )
         return _Res([])
 
@@ -295,13 +298,13 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
     # 6. Incorrect Alembic revision rejection
     def test_06_incorrect_alembic_revision_rejected(self):
         with patch.object(cts, "db", self.fake_db):
-            for bad_revs in ([], [("b4c5d6e7f8a9",)], [("rev1",), ("rev2",)]):
+            for bad_revs in ([], [("e7f8a9b0c1d2",)], [("rev1",), ("rev2",)]):
                 self.fake_session.execute_queue = [bad_revs]
                 with self.assertRaises(cts.TestSchoolAbortError):
                     cts.verify_alembic_head()
 
-            self.fake_session.execute_queue = [[("c5d6e7f8a9b0",)]]
-            self.assertEqual(cts.verify_alembic_head(), "c5d6e7f8a9b0")
+            self.fake_session.execute_queue = [[("g9b0c1d2e3f4",)]]
+            self.assertEqual(cts.verify_alembic_head(), "g9b0c1d2e3f4")
 
     # 7. Missing SUPER_ADMIN rejection
     def test_07_missing_super_admin_rejected(self):
@@ -335,12 +338,10 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
             with self.assertRaises(cts.TestSchoolAbortError):
                 cts.resolve_verified_super_admin()
 
-    # 10. User.school_id not NULL (and wrong user ID/email/inactive) rejection
-    def test_10_user_school_id_not_null_and_mismatch_rejected(self):
+    # 10. User.school_id not NULL, inactive, missing user, and multi-role anomaly rejection
+    def test_10_user_school_id_not_null_and_anomalies_rejected(self):
         for bad_user in (
             SimpleNamespace(id=1, email="elechiandrewchigaemezu@gmail.com", school_id=3, is_active=True),
-            SimpleNamespace(id=2, email="elechiandrewchigaemezu@gmail.com", school_id=None, is_active=True),
-            SimpleNamespace(id=1, email="other@example.com", school_id=None, is_active=True),
             SimpleNamespace(id=1, email="elechiandrewchigaemezu@gmail.com", school_id=None, is_active=False),
         ):
             self.fake_session.users_by_id[bad_user.id] = bad_user
@@ -353,38 +354,97 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
                 with self.assertRaises(cts.TestSchoolAbortError):
                     cts.resolve_verified_super_admin()
 
-    # 11. Successful creation
+        # Dynamic SUPER_ADMIN resolution accepts valid non-1 ID / different email
+        dynamic_sa = SimpleNamespace(id=7, email="dynamic-sa@example.com", school_id=None, is_active=True)
+        self.fake_session.users_by_id[7] = dynamic_sa
+        ur_dyn = SimpleNamespace(id=10, user_id=7, role_id=1, school_id=None)
+        with (
+            patch.object(cts, "db", self.fake_db),
+            patch.object(cts, "Role", self._build_role_cls([self.valid_sa_role])),
+            patch.object(cts, "UserRole", self._build_ur_cls([ur_dyn])),
+        ):
+            resolved = cts.resolve_verified_super_admin()
+            self.assertEqual(resolved.id, 7)
+
+    # 11. Successful creation via canonical access-code -> verify -> apply -> approve workflow
     def test_11_successful_creation(self):
         FakeSchool = self._build_school_cls(email_matches=[], name_matches=[])
+        created_school = SimpleNamespace(
+            id=10,
+            name="AcademixHive Feature Test School",
+            email="feature-test-school@academixhive.test",
+            phone="+2348000000001",
+            address="12 Innovation Drive, Tech Hub, Lagos",
+            is_active=True,
+            owner_id=1,
+            access_code_id=77,
+        )
+        self.fake_session.schools_by_id[10] = created_school
+
         with (
             patch.object(cts, "db", self.fake_db),
             patch.object(cts, "current_app", self.valid_app),
             patch.object(cts, "Role", self._build_role_cls([self.valid_sa_role])),
             patch.object(cts, "UserRole", self._build_ur_cls([self.valid_assignment])),
             patch.object(cts, "School", FakeSchool),
+            patch.object(
+                cts.SchoolAccessCodeService,
+                "generate_access_code",
+                return_value={"id": 77, "code": "ACX-TEST-0077"},
+            ) as mock_gen_code,
+            patch.object(
+                cts.VerificationService,
+                "generate_code",
+                return_value=("654321", SimpleNamespace(id=55)),
+            ) as mock_gen_otp,
+            patch.object(
+                cts.SchoolRegistrationService,
+                "verify_applicant_email",
+                return_value={"verified": True, "verification_token": "tok-test-55"},
+            ) as mock_verify_otp,
+            patch.object(
+                cts.SchoolRegistrationService,
+                "submit_application",
+                return_value=SimpleNamespace(id=88),
+            ) as mock_submit,
+            patch.object(
+                cts.SchoolRegistrationService,
+                "approve_application",
+                return_value={"school": created_school},
+            ) as mock_approve,
         ):
             res = cts.run_create_test_school()
 
         self.assertEqual(res["action"], "Created new")
-        self.assertTrue(self.fake_session.committed)
-        self.assertEqual(len(self.fake_session.added), 1)
-        created = self.fake_session.added[0]
-        self.assertEqual(created.name, "AcademixHive Feature Test School")
-        self.assertEqual(created.email, "feature-test-school@academixhive.test")
-        self.assertEqual(created.phone, "+2348000000001")
-        self.assertEqual(created.address, "12 Innovation Drive, Tech Hub, Lagos")
-        self.assertIs(created.is_active, True)
-        self.assertEqual(created.owner_id, 1)
-        self.assertIsNone(created.access_code_id)
+        self.assertEqual(res["school_id"], 10)
+        self.assertEqual(res["name"], "AcademixHive Feature Test School")
+        self.assertEqual(res["email"], "feature-test-school@academixhive.test")
+        self.assertEqual(res["phone"], "+2348000000001")
+        self.assertEqual(res["address"], "12 Innovation Drive, Tech Hub, Lagos")
+        self.assertIs(res["is_active"], True)
+        self.assertEqual(res["owner_id"], 1)
+        self.assertEqual(res["access_code_id"], 77)
 
-        # Verify Case 22: advisory lock acquired in fresh READ COMMITTED tx before authoritative checks/writes
+        mock_gen_code.assert_called_once_with(calling_user=self.valid_user)
+        mock_gen_otp.assert_called_once()
+        mock_verify_otp.assert_called_once_with(
+            applicant_email=cts.TEST_PRINCIPAL_EMAIL,
+            access_code="ACX-TEST-0077",
+            verification_code="654321",
+        )
+        submit_payload = mock_submit.call_args[0][0]
+        self.assertEqual(submit_payload["access_code"], "ACX-TEST-0077")
+        self.assertEqual(submit_payload["verification_token"], "tok-test-55")
+        self.assertNotIn("verification_code", submit_payload)
+        mock_approve.assert_called_once_with(calling_user=self.valid_user, application_id=88)
+
+        # Verify advisory lock acquired in fresh READ COMMITTED tx before authoritative checks/writes
         ev = [e[1] if isinstance(e, tuple) else e for e in self.fake_session.events]
         self.assertEqual(ev[0], "rollback")
         self.assertIn("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", ev[1])
         self.assertIn("pg_advisory_xact_lock", ev[2])
         self.assertIn("current_database", ev[3])
         self.assertIn("alembic_version", ev[4])
-        self.assertEqual(ev[5:], ["add", "commit"])
 
     # 12 & 15. Idempotent rerun with correct ownership & no record modification
     def test_12_and_15_idempotent_rerun_does_not_modify_records(self):
@@ -396,7 +456,7 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
             address="12 Innovation Drive, Tech Hub, Lagos",
             is_active=True,
             owner_id=1,
-            access_code_id=None,
+            access_code_id=77,
         )
         FakeSchool = self._build_school_cls(email_matches=[existing], name_matches=[existing])
         with (
@@ -409,6 +469,7 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
             res = cts.run_create_test_school()
             self.assertEqual(res["action"], "Found existing")
             self.assertEqual(res["school_id"], 1)
+            self.assertEqual(res["access_code_id"], 77)
             self.assertFalse(self.fake_session.committed)
             # Advisory lock transaction must NOT commit or roll back inside Case B;
             # only the initial rollback before SET TRANSACTION happens inside run_create_test_school().
@@ -423,10 +484,9 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
             self.assertTrue(self.fake_session.closed)
             self.assertTrue(self.fake_session.removed)
 
-        # Also verify DB commit failure rolls back without leaking raw errors
+        # Also verify service failure rolls back without leaking raw errors
         self.fake_session = _FakeSession()
         self.fake_session.users_by_id[1] = self.valid_user
-        self.fake_session.fail_on_commit = True
         self.fake_db.session = self.fake_session
         FakeSchoolFail = self._build_school_cls(email_matches=[], name_matches=[])
         with (
@@ -435,6 +495,11 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
             patch.object(cts, "Role", self._build_role_cls([self.valid_sa_role])),
             patch.object(cts, "UserRole", self._build_ur_cls([self.valid_assignment])),
             patch.object(cts, "School", FakeSchoolFail),
+            patch.object(
+                cts.SchoolAccessCodeService,
+                "generate_access_code",
+                side_effect=RuntimeError("Simulated commit failure"),
+            ),
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 cts.run_create_test_school()
@@ -594,7 +659,7 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
             res1 = cts.run_create_test_school(preflight=self.preflight)
             self.assertEqual(res1["action"], "Created new")
             self.assertEqual(res1["owner_id"], 1)
-            self.assertIsNone(res1["access_code_id"])
+            self.assertIsNotNone(res1["access_code_id"])
             self.assertEqual(School.query.count(), 1)
 
             # Case B: idempotent rerun under advisory lock returns untouched existing record

@@ -33,6 +33,7 @@ from app.models.user_role import UserRole
 from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.academic.score_entry_suspension_service import ScoreEntrySuspensionService
 from app.services.academic.student_subject_score_service import StudentSubjectScoreService
+from tests.test_schema_isolation_helper import create_test_school
 from app.services.result.result_computation_service import ResultComputationService
 
 
@@ -117,22 +118,34 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             db.session.add(RolePermission(role_id=cls.role_super_admin.id, permission_id=cls.perm_objs[p_key].id))
         db.session.flush()
 
-        # 5. School A (Target School)
-        cls.school_a = School(
+        # 5. Platform SUPER_ADMIN owner + Schools A & B
+        cls.user_super_admin = User(
+            full_name="Global Super Admin",
+            email="super_lock@test.com",
+            phone="08099990001",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Alpha Academy",
             email="alpha@test.com",
             phone="08011111111",
             address="1 Alpha Way",
         )
         # School B (Foreign School for Tenant Isolation)
-        cls.school_b = School(
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Beta College",
             email="beta@test.com",
             phone="08022222222",
             address="2 Beta Avenue",
         )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
 
         # Result configurations & grading bands for School A & B
         for sch in [cls.school_a, cls.school_b]:
@@ -153,14 +166,6 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         db.session.flush()
 
         # Users for School A
-        cls.user_super_admin = User(
-            full_name="Global Super Admin",
-            email="super_lock@test.com",
-            phone="08099990001",
-            school_id=None,
-            password_hash=hashed_password,
-            is_active=True,
-        )
         cls.user_principal_a = User(
             full_name="Principal Alpha",
             email="principal_a@test.com",
@@ -211,7 +216,6 @@ class TestScoreMutationComputationLock(unittest.TestCase):
             is_active=True,
         )
         db.session.add_all([
-            cls.user_super_admin,
             cls.user_principal_a,
             cls.user_teacher_a1,
             cls.user_teacher_a2,
@@ -222,7 +226,6 @@ class TestScoreMutationComputationLock(unittest.TestCase):
         db.session.flush()
 
         # User Roles
-        db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
         db.session.add(UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_a.id))
         db.session.add(UserRole(user_id=cls.user_teacher_a1.id, role_id=cls.role_teacher.id, school_id=cls.school_a.id))
         db.session.add(UserRole(user_id=cls.user_teacher_a2.id, role_id=cls.role_teacher.id, school_id=cls.school_a.id))

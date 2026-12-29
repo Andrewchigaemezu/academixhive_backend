@@ -28,5 +28,9 @@ from app.models.student_psychomotor_evaluation import StudentPsychomotorEvaluati
 from app.models.student_subject_score_audit import StudentSubjectScoreAudit
 from app.models.scratch_card import ScratchCard
 from app.models.school_registration_application import SchoolRegistrationApplication
-from app.models.school_access_code import SchoolAccessCode, SchoolAccessCodeRedemption
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
 

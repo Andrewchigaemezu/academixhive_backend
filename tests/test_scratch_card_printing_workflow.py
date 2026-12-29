@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import re
 import unittest
 from datetime import date
@@ -59,24 +63,35 @@ class TestScratchCardPrintingWorkflow(unittest.TestCase):
                 db.session.flush()
                 cls.created_rp_ids.append(new_rp.id)
 
-        # 3. Create isolated test schools
-        cls.school_a = School(
+        # 3. Create platform SUPER_ADMIN owner and isolated test schools
+        cls.user_super_admin = User(
+            full_name="Print Super Admin",
+            email="superadmin_print@test.com",
+            phone="08079999004",
+            school_id=None,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Print Workflow School A",
             email="print_a@test.com",
             phone="08070000001",
             address="1 Print Way A",
         )
-        cls.school_b = School(
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
             name="Print Workflow School B",
             email="print_b@test.com",
             phone="08070000002",
             address="2 Print Way B",
         )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
         cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
 
-        # 4. Create test users
+        # 4. Create school-bound test users
         cls.user_principal_a = User(
             full_name="Print Principal A",
             email="principal_print_a@test.com",
@@ -101,14 +116,6 @@ class TestScratchCardPrintingWorkflow(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
-        cls.user_super_admin = User(
-            full_name="Print Super Admin",
-            email="superadmin_print@test.com",
-            phone="08079999004",
-            school_id=None,
-            password_hash=hashed_password,
-            is_active=True,
-        )
         cls.user_principal_b = User(
             full_name="Print Principal B",
             email="principal_print_b@test.com",
@@ -121,12 +128,8 @@ class TestScratchCardPrintingWorkflow(unittest.TestCase):
             cls.user_principal_a,
             cls.user_teacher_a,
             cls.user_ict_admin_a,
-            cls.user_super_admin,
             cls.user_principal_b,
         ])
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
         cls.created_user_ids = [
             cls.user_principal_a.id,

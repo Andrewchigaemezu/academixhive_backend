@@ -1,4 +1,8 @@
-from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
+from tests.test_schema_isolation_helper import (
+    create_test_school,
+    setup_isolated_schema,
+    teardown_isolated_schema,
+)
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -69,25 +73,7 @@ class TestScratchCardRoutes(unittest.TestCase):
                 db.session.flush()
                 cls.created_rp_ids.append(new_rp.id)
 
-        # 2. Create isolated test schools
-        cls.school_a = School(
-            name="Scratch Card Route School A",
-            email="sc_route_school_a@test.com",
-            phone="08031110001",
-            address="1 School Road A, Lagos",
-        )
-        cls.school_b = School(
-            name="Scratch Card Route School B",
-            email="sc_route_school_b@test.com",
-            phone="08031110002",
-            address="2 School Road B, Abuja",
-        )
-        db.session.add_all([cls.school_a, cls.school_b])
-        db.session.flush()
-
-        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
-
-        # 3. Create test users
+        # 2. Create platform SUPER_ADMIN owner and isolated test schools
         cls.user_super_admin = User(
             full_name="SC Route Super Admin",
             email="superadmin_sc_routes@test.com",
@@ -96,6 +82,27 @@ class TestScratchCardRoutes(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
+        db.session.add(cls.user_super_admin)
+        db.session.flush()
+
+        cls.school_a = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Scratch Card Route School A",
+            email="sc_route_school_a@test.com",
+            phone="08031110001",
+            address="1 School Road A, Lagos",
+        )
+        cls.school_b = create_test_school(
+            owner_id=cls.user_super_admin.id,
+            name="Scratch Card Route School B",
+            email="sc_route_school_b@test.com",
+            phone="08031110002",
+            address="2 School Road B, Abuja",
+        )
+
+        cls.created_school_ids = [cls.school_a.id, cls.school_b.id]
+
+        # 3. Create school-bound test users
         cls.user_principal_a = User(
             full_name="SC Route Principal School A",
             email="principal_a_sc_routes@test.com",
@@ -130,15 +137,11 @@ class TestScratchCardRoutes(unittest.TestCase):
         )
 
         db.session.add_all([
-            cls.user_super_admin,
             cls.user_principal_a,
             cls.user_ict_admin_a,
             cls.user_teacher_a,
             cls.user_principal_b,
         ])
-        db.session.flush()
-        cls.school_a.owner_id = cls.user_super_admin.id
-        cls.school_b.owner_id = cls.user_super_admin.id
         db.session.flush()
 
         cls.created_user_ids = [
@@ -1637,7 +1640,11 @@ class TestScratchCardRoutes(unittest.TestCase):
             # Ensure no secondary N+1 SELECT queries per card on the users table
             separate_user_queries = [
                 q for q in executed_queries
-                if "FROM users" in q and "JOIN users" not in q and "scratch_cards" not in q
+                if "FROM users" in q
+                and "JOIN users" not in q
+                and "scratch_cards" not in q
+                and "FOR SHARE" not in q
+                and "FOR UPDATE" not in q
             ]
             self.assertLessEqual(len(separate_user_queries), 1)
         finally:

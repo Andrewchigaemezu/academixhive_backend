@@ -1,8 +1,12 @@
+from datetime import datetime, timezone
+import hashlib
 import logging
 import os
 import secrets
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import psycopg
 from sqlalchemy import event
 from werkzeug.security import generate_password_hash
@@ -13,6 +17,7 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
+from app.models.school_access_code import SchoolAccessCode
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.academic.school_service import SchoolService
@@ -116,13 +121,32 @@ class TestSchoolService(unittest.TestCase):
             UserRole(user_id=cls.user_super_admin_b.id, role_id=cls.role_super_admin.id, school_id=None),
         ])
 
-        # 3. Test schools: Alpha (owned by A), Beta (owned by B), Unowned (owner_id=None)
+        # 3. Access codes & test schools: Alpha (owned by A), Beta (owned by B)
+        now = datetime.now(timezone.utc)
+        cls.code_alpha = SchoolAccessCode(
+            code_prefix="ACX-ALPH",
+            code_hash=hashlib.sha256(b"SCHOOL_SVC_ALPHA_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin_a.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        cls.code_beta = SchoolAccessCode(
+            code_prefix="ACX-BETA",
+            code_hash=hashlib.sha256(b"SCHOOL_SVC_BETA_CODE").hexdigest(),
+            issuer_id=cls.user_super_admin_b.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=now,
+        )
+        db.session.add_all([cls.code_alpha, cls.code_beta])
+        db.session.flush()
+
         cls.school_alpha = School(
             name="SchoolService Alpha Academy",
             email="alpha_svc@test.com",
             phone="08081111111",
             address="1 Alpha Way",
             owner_id=cls.user_super_admin_a.id,
+            access_code_id=cls.code_alpha.id,
             is_active=True,
         )
         cls.school_beta = School(
@@ -131,17 +155,10 @@ class TestSchoolService(unittest.TestCase):
             phone="08082222222",
             address="2 Beta Way",
             owner_id=cls.user_super_admin_b.id,
+            access_code_id=cls.code_beta.id,
             is_active=True,
         )
-        cls.school_unowned = School(
-            name="SchoolService Unowned Legacy School",
-            email="unowned_svc@test.com",
-            phone="08083333333",
-            address="3 Legacy Way",
-            owner_id=None,
-            is_active=True,
-        )
-        db.session.add_all([cls.school_alpha, cls.school_beta, cls.school_unowned])
+        db.session.add_all([cls.school_alpha, cls.school_beta])
         db.session.flush()
 
         # 4. School-bound users (Principals and Teacher)
@@ -288,7 +305,7 @@ class TestSchoolService(unittest.TestCase):
         self.assertIn("User does not have permission", str(ctx.exception))
 
     def test_09_get_school_super_admin_strict_ownership(self):
-        """get_school(): Super Admin A can retrieve owned School Alpha, but is denied from School Beta and unowned School."""
+        """get_school(): Super Admin A can retrieve owned School Alpha, but is denied from School Beta and unowned objects."""
         # 1. Super Admin A retrieves owned school
         school_a = SchoolService.get_school(
             calling_user=self.user_super_admin_a,
@@ -304,15 +321,17 @@ class TestSchoolService(unittest.TestCase):
             )
         self.assertIn("do not own this school", str(ctx.exception))
 
-        # 3. Super Admin A cannot retrieve unowned school
-        with self.assertRaises(PermissionError) as ctx:
-            SchoolService.get_school(
-                calling_user=self.user_super_admin_a,
-                school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        # 3. Super Admin A cannot retrieve an unowned (owner_id=None) School object
+        mock_unowned = SimpleNamespace(id=99991, owner_id=None, is_active=True)
+        with patch.object(db.session, "get", return_value=mock_unowned):
+            with self.assertRaises(PermissionError) as ctx:
+                SchoolService.get_school(
+                    calling_user=self.user_super_admin_a,
+                    school_id=99991,
+                )
+            self.assertIn("do not own this school", str(ctx.exception))
 
-        # 4. Super Admin B retrieves owned School Beta, but denied from Alpha & unowned
+        # 4. Super Admin B retrieves owned School Beta, but denied from Alpha
         school_b = SchoolService.get_school(
             calling_user=self.user_super_admin_b,
             school_id=self.school_beta.id,
@@ -323,13 +342,6 @@ class TestSchoolService(unittest.TestCase):
             SchoolService.get_school(
                 calling_user=self.user_super_admin_b,
                 school_id=self.school_alpha.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
-
-        with self.assertRaises(PermissionError) as ctx:
-            SchoolService.get_school(
-                calling_user=self.user_super_admin_b,
-                school_id=self.school_unowned.id,
             )
         self.assertIn("do not own this school", str(ctx.exception))
 
@@ -353,14 +365,12 @@ class TestSchoolService(unittest.TestCase):
         ids_a = {s.id for s in schools_a}
         self.assertIn(self.school_alpha.id, ids_a)
         self.assertNotIn(self.school_beta.id, ids_a)
-        self.assertNotIn(self.school_unowned.id, ids_a)
 
         # Super Admin B
         schools_b = SchoolService.list_schools(calling_user=self.user_super_admin_b)
         ids_b = {s.id for s in schools_b}
         self.assertIn(self.school_beta.id, ids_b)
         self.assertNotIn(self.school_alpha.id, ids_b)
-        self.assertNotIn(self.school_unowned.id, ids_b)
 
     def test_12_list_schools_non_super_admin_rejected(self):
         """list_schools(): non-SUPER_ADMIN users (Principal, Teacher) are rejected with PermissionError."""
@@ -378,7 +388,6 @@ class TestSchoolService(unittest.TestCase):
         )
         self.assertTrue(any(s.id == self.school_alpha.id for s in results_lower))
         self.assertFalse(any(s.id == self.school_beta.id for s in results_lower))
-        self.assertFalse(any(s.id == self.school_unowned.id for s in results_lower))
 
         # Uppercase search on owned school
         results_upper = SchoolService.list_schools(
@@ -394,12 +403,19 @@ class TestSchoolService(unittest.TestCase):
         )
         self.assertEqual(len(results_beta_by_a), 0)
 
-        # Searching for Unowned with caller A yields empty list
-        results_unowned_by_a = SchoolService.list_schools(
-            calling_user=self.user_super_admin_a,
-            search="Unowned Legacy",
+        # SQL wildcard '%' is escaped and does not match non-wildcard school names
+        self.assertEqual(
+            SchoolService.list_schools(calling_user=self.user_super_admin_a, search="%"),
+            [],
         )
-        self.assertEqual(len(results_unowned_by_a), 0)
+
+        # Non-string search queries raise ValueError
+        for invalid_search in (123, True, ["alpha"], {"q": "alpha"}):
+            with self.assertRaises(ValueError):
+                SchoolService.list_schools(
+                    calling_user=self.user_super_admin_a,
+                    search=invalid_search,
+                )
 
     def test_14_list_schools_empty_and_whitespace_search(self):
         """list_schools(): empty or whitespace search terms return all strictly owned schools."""
@@ -455,20 +471,15 @@ class TestSchoolService(unittest.TestCase):
             )
         self.assertIn("do not own this school", str(ctx.exception))
 
-        # 3. Super Admin A is DENIED from deactivating or reactivating unowned School
-        with self.assertRaises(PermissionError) as ctx:
-            SchoolService.deactivate_school(
-                calling_user=self.user_super_admin_a,
-                school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
-
-        with self.assertRaises(PermissionError) as ctx:
-            SchoolService.reactivate_school(
-                calling_user=self.user_super_admin_a,
-                school_id=self.school_unowned.id,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
+        # 3. Failed deactivate/reactivate commits roll back without mutating is_active
+        with patch.object(db.session, "commit", side_effect=RuntimeError("Simulated deactivate error")):
+            with self.assertRaises(RuntimeError):
+                SchoolService.deactivate_school(
+                    calling_user=self.user_super_admin_a,
+                    school_id=self.school_alpha.id,
+                )
+        db.session.expire_all()
+        self.assertTrue(db.session.get(School, self.school_alpha.id).is_active)
 
         # 4. Non-Super-Admin is DENIED from deactivation/reactivation
         with self.assertRaises(PermissionError) as ctx:
@@ -497,15 +508,6 @@ class TestSchoolService(unittest.TestCase):
                 calling_user=self.user_super_admin_a,
                 school_id=self.school_beta.id,
                 confirmation_name=self.school_beta.name,
-            )
-        self.assertIn("do not own this school", str(ctx.exception))
-
-        # Unowned school deletion denied
-        with self.assertRaises(PermissionError) as ctx:
-            SchoolService.delete_school(
-                calling_user=self.user_super_admin_a,
-                school_id=self.school_unowned.id,
-                confirmation_name=self.school_unowned.name,
             )
         self.assertIn("do not own this school", str(ctx.exception))
 
@@ -538,13 +540,24 @@ class TestSchoolService(unittest.TestCase):
 
     def test_18_delete_school_authorized_owner_success(self):
         """delete_school(): authorized owner can permanently delete school within atomic transaction."""
-        # Create a disposable target school owned by Super Admin A
+        # Create a disposable target school owned by Super Admin A with valid access code
+        del_code = SchoolAccessCode(
+            code_prefix="ACX-DISP",
+            code_hash=hashlib.sha256(b"SCHOOL_SVC_DISP_CODE").hexdigest(),
+            issuer_id=self.user_super_admin_a.id,
+            status=SchoolAccessCode.STATUS_REDEEMED,
+            redeemed_at=datetime.now(timezone.utc),
+        )
+        db.session.add(del_code)
+        db.session.flush()
+
         del_school = School(
             name="SchoolService Disposable Target",
             email="disposable_svc@test.com",
             phone="08084444444",
             address="4 Disposable Way",
             owner_id=self.user_super_admin_a.id,
+            access_code_id=del_code.id,
             is_active=True,
         )
         db.session.add(del_school)
@@ -584,13 +597,11 @@ class TestSchoolService(unittest.TestCase):
         # Control schools remain untouched
         self.assertIsNotNone(db.session.get(School, self.school_alpha.id))
         self.assertIsNotNone(db.session.get(School, self.school_beta.id))
-        self.assertIsNotNone(db.session.get(School, self.school_unowned.id))
 
     def test_19_ownership_invariance_across_operations(self):
         """Verify that throughout list, get, deactivate, reactivate, or failed delete, owner_id is never changed."""
         initial_owner_alpha = self.school_alpha.owner_id
         initial_owner_beta = self.school_beta.owner_id
-        initial_owner_unowned = self.school_unowned.owner_id
 
         # 1. list_schools
         SchoolService.list_schools(calling_user=self.user_super_admin_a)
@@ -615,7 +626,6 @@ class TestSchoolService(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(db.session.get(School, self.school_alpha.id).owner_id, initial_owner_alpha)
         self.assertEqual(db.session.get(School, self.school_beta.id).owner_id, initial_owner_beta)
-        self.assertEqual(db.session.get(School, self.school_unowned.id).owner_id, initial_owner_unowned)
 
 
 if __name__ == "__main__":
