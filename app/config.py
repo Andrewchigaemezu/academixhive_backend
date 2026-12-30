@@ -1,6 +1,8 @@
 import ipaddress
+import math
 import os
 import re
+import unicodedata
 from datetime import timedelta
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -12,6 +14,9 @@ load_dotenv()
 DNS_LABEL_PATTERN = re.compile(
     r"^[a-zA-Z0-9\u0080-\uffff]([a-zA-Z0-9\u0080-\uffff\-]{0,61}[a-zA-Z0-9\u0080-\uffff])?$"
 )
+EMAIL_SYNTAX_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MAX_EMAIL_TIMEOUT_SECONDS = 60.0
+DEFAULT_EMAIL_TIMEOUT_SECONDS = 10.0
 
 
 class ConfigurationError(RuntimeError):
@@ -144,6 +149,151 @@ def parse_verification_int(
     raise ConfigurationError(
         f"{var_name} must be a valid integer or integer string, received {type(raw_val).__name__}."
     )
+
+
+def parse_timeout_setting(
+    var_name: str,
+    raw_val: Any,
+    default: float = DEFAULT_EMAIL_TIMEOUT_SECONDS,
+    max_value: float = MAX_EMAIL_TIMEOUT_SECONDS,
+) -> float:
+    """
+    Parses and validates a positive, finite network timeout setting (in seconds).
+    Rejects booleans, non-numeric strings, non-positive values, NaN/Inf, and values
+    exceeding `max_value` with ConfigurationError.
+    """
+    if raw_val is None:
+        return float(default)
+
+    if isinstance(raw_val, bool):
+        raise ConfigurationError(
+            f"{var_name} must be a positive finite number, received boolean {raw_val!r}."
+        )
+
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if not cleaned:
+            return float(default)
+        raw_val = cleaned
+
+    try:
+        val = float(raw_val)
+    except (ValueError, TypeError):
+        raise ConfigurationError(
+            f"{var_name} must be a positive, finite number."
+        ) from None
+
+    if val <= 0 or not math.isfinite(val):
+        raise ConfigurationError(
+            f"{var_name} must be a positive, finite number."
+        )
+
+    if val > max_value:
+        raise ConfigurationError(
+            f"{var_name} cannot exceed {max_value:.1f} seconds."
+        )
+
+    return val
+
+
+def has_crlf_or_control_chars(value: str) -> bool:
+    """Returns True if value contains CR/LF, ASCII/Unicode control chars, or line separators."""
+    return (
+        "\r" in value
+        or "\n" in value
+        or any(
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch in ("\u2028", "\u2029")
+            or unicodedata.category(ch) == "Cc"
+            for ch in value
+        )
+    )
+
+
+def is_valid_email_syntax(address: Any) -> bool:
+    """
+    Validates basic email format cleanly while rejecting CR/LF, control characters,
+    and header delimiter characters anywhere in the input string.
+    """
+    if not address or not isinstance(address, str):
+        return False
+    if has_crlf_or_control_chars(address):
+        return False
+    clean_addr = address.strip()
+    if not clean_addr or len(clean_addr) > 255:
+        return False
+    if any(ch in clean_addr for ch in ("<", ">", ",", ";", "\\", '"')):
+        return False
+    if not EMAIL_SYNTAX_REGEX.match(clean_addr):
+        return False
+    local_part, domain = clean_addr.rsplit("@", 1)
+    if (
+        not local_part
+        or not domain
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+        or domain.startswith(".")
+        or domain.endswith(".")
+        or ".." in domain
+    ):
+        return False
+    return True
+
+
+def validate_sender_display_name(
+    name: Any,
+    var_name: str = "RESEND_FROM_NAME",
+    max_length: int = 255,
+) -> Optional[str]:
+    """
+    Validates an optional email sender display name:
+    - Returns None when unset or plain whitespace.
+    - Rejects non-string values.
+    - Rejects CR/LF characters anywhere in the string to prevent header injection.
+    - Rejects ASCII/Unicode control characters, line/paragraph separators, and bidi overrides.
+    - Rejects angle brackets ('<' and '>') and empty quote pairs.
+    - Preserves legitimate display names including accents, punctuation, and intentional quotes.
+    """
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise ConfigurationError(f"{var_name} must be a string.")
+    if "\r" in name or "\n" in name:
+        raise ConfigurationError(
+            f"{var_name} must not contain CR/LF characters."
+        )
+    if has_crlf_or_control_chars(name) or any(
+        ("\u202a" <= ch <= "\u202e") or ("\u2066" <= ch <= "\u2069")
+        for ch in name
+    ):
+        raise ConfigurationError(
+            f"{var_name} contains unsafe control characters."
+        )
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    if "<" in cleaned or ">" in cleaned:
+        raise ConfigurationError(
+            f"{var_name} must not contain angle brackets ('<' or '>')."
+        )
+    if len(cleaned) > max_length:
+        raise ConfigurationError(
+            f"{var_name} cannot exceed {max_length} characters."
+        )
+    if cleaned.startswith('"') and cleaned.endswith('"') and len(cleaned) >= 2:
+        if not cleaned[1:-1].strip():
+            raise ConfigurationError(f"{var_name} must not be empty quotes.")
+    return cleaned
+
+
+def is_resend_sandbox_sender(address: str) -> bool:
+    """Returns True if `address` uses Resend's sandbox testing domain (e.g., onboarding@resend.dev)."""
+    if not isinstance(address, str) or "@" not in address:
+        return False
+    domain = address.strip().rsplit("@", 1)[1].lower()
+    return domain == "resend.dev" or domain.endswith(".resend.dev")
 
 
 def _parse_int_setting(
@@ -465,11 +615,66 @@ def validate_production_config(config: Any) -> None:
         except ConfigurationError as ce:
             errors.append(str(ce))
 
+    # 8. Resend email delivery credentials, verified sender, display name, reply-to, and timeout validation
+    resend_key = _get("RESEND_API_KEY")
+    if not resend_key or not isinstance(resend_key, str) or not resend_key.strip():
+        errors.append("RESEND_API_KEY must be set in production.")
+
+    raw_sender = _get("RESEND_FROM_EMAIL")
+    if raw_sender is None or (isinstance(raw_sender, str) and not has_crlf_or_control_chars(raw_sender) and not raw_sender.strip()):
+        errors.append("RESEND_FROM_EMAIL must be set in production.")
+    elif not is_valid_email_syntax(raw_sender):
+        errors.append("RESEND_FROM_EMAIL must be a valid email address without CR/LF characters.")
+    elif is_resend_sandbox_sender(raw_sender):
+        errors.append(
+            "Resend sandbox sender address (resend.dev, e.g. onboarding@resend.dev) "
+            "is not permitted in production. Configure a verified sending domain."
+        )
+
+    raw_from_name = _get("RESEND_FROM_NAME")
+    if raw_from_name is not None:
+        try:
+            validate_sender_display_name(raw_from_name, "RESEND_FROM_NAME")
+        except ConfigurationError as ce:
+            errors.append(str(ce))
+
+    raw_reply_to = _get("RESEND_REPLY_TO")
+    if raw_reply_to is not None:
+        if not isinstance(raw_reply_to, str) or has_crlf_or_control_chars(raw_reply_to):
+            errors.append("RESEND_REPLY_TO must be a valid email address without CR/LF characters.")
+        elif raw_reply_to.strip() and not is_valid_email_syntax(raw_reply_to):
+            errors.append("RESEND_REPLY_TO must be a valid email address without CR/LF characters.")
+
+    try:
+        parse_timeout_setting("RESEND_TIMEOUT", _get("RESEND_TIMEOUT"))
+    except ConfigurationError as ce:
+        errors.append(str(ce))
+
     if errors:
         raise ConfigurationError(
             "Production configuration validation failed:\n  - "
             + "\n  - ".join(errors)
         )
+
+
+def _build_email_config_attributes() -> dict[str, Any]:
+    """
+    Resolves Resend email settings from the environment.
+    Shared by both Config and _build_config_attributes() to keep email config consistent.
+    """
+    resend_timeout = parse_timeout_setting(
+        "RESEND_TIMEOUT",
+        os.getenv("RESEND_TIMEOUT"),
+        default=DEFAULT_EMAIL_TIMEOUT_SECONDS,
+        max_value=MAX_EMAIL_TIMEOUT_SECONDS,
+    )
+    return {
+        "RESEND_API_KEY": os.getenv("RESEND_API_KEY"),
+        "RESEND_FROM_EMAIL": os.getenv("RESEND_FROM_EMAIL"),
+        "RESEND_FROM_NAME": os.getenv("RESEND_FROM_NAME"),
+        "RESEND_REPLY_TO": os.getenv("RESEND_REPLY_TO"),
+        "RESEND_TIMEOUT": resend_timeout,
+    }
 
 
 def _build_config_attributes(env_override: Optional[str] = None) -> dict[str, Any]:
@@ -480,7 +685,6 @@ def _build_config_attributes(env_override: Optional[str] = None) -> dict[str, An
     current_env = resolve_environment(env_override)
     is_testing = (current_env == "testing")
     is_dev = (current_env == "development")
-    is_prod = (current_env == "production")
 
     flask_secret = os.getenv("FLASK_SECRET_KEY") or os.getenv("SECRET_KEY")
     db_uri = os.getenv("DATABASE_URL") or os.getenv("SQLALCHEMY_DATABASE_URI")
@@ -498,7 +702,7 @@ def _build_config_attributes(env_override: Optional[str] = None) -> dict[str, An
 
     cors_val = resolve_cors_origins_setting(current_env)
 
-    return {
+    attrs: dict[str, Any] = {
         "ACADEMIXHIVE_ENV": current_env,
         "DEBUG": is_dev,
         "TESTING": is_testing,
@@ -512,24 +716,9 @@ def _build_config_attributes(env_override: Optional[str] = None) -> dict[str, An
         "VERIFICATION_CODE_MAX_ATTEMPTS": verification_attempts,
         "SCRATCH_CARD_HMAC_SECRET": os.getenv("SCRATCH_CARD_HMAC_SECRET"),
         "CORS_ORIGINS": cors_val,
-        "SMTP_HOST": os.getenv("SMTP_HOST"),
-        "SMTP_PORT": os.getenv("SMTP_PORT"),
-        "SMTP_USERNAME": os.getenv("SMTP_USERNAME"),
-        "SMTP_PASSWORD": os.getenv("SMTP_PASSWORD"),
-        "SMTP_USE_TLS": os.getenv("SMTP_USE_TLS"),
-        "SMTP_TIMEOUT": os.getenv("SMTP_TIMEOUT"),
-        "EMAIL_PROVIDER": os.getenv("EMAIL_PROVIDER"),
-        "EMAIL_FROM": os.getenv("EMAIL_FROM"),
-        "EMAIL_FROM_NAME": os.getenv("EMAIL_FROM_NAME"),
-        "SENDLIBERTY_API_KEY": os.getenv("SENDLIBERTY_API_KEY"),
-        "SENDLIBERTY_API_URL": os.getenv("SENDLIBERTY_API_URL", "https://sendliberty.com/api/send"),
-        "SENDLIBERTY_FROM_EMAIL": os.getenv("SENDLIBERTY_FROM_EMAIL"),
-        "SENDLIBERTY_FROM_NAME": os.getenv("SENDLIBERTY_FROM_NAME"),
-        "SENDLIBERTY_TIMEOUT": os.getenv("SENDLIBERTY_TIMEOUT", "10"),
-        "RESEND_API_KEY": os.getenv("RESEND_API_KEY"),
-        "RESEND_FROM_EMAIL": os.getenv("RESEND_FROM_EMAIL"),
-        "RESEND_FROM_NAME": os.getenv("RESEND_FROM_NAME"),
     }
+    attrs.update(_build_email_config_attributes())
+    return attrs
 
 
 class Config:
@@ -564,23 +753,15 @@ class Config:
     DEFAULT_CORS_ORIGINS = get_default_cors_origins(ACADEMIXHIVE_ENV)
     CORS_ORIGINS = resolve_cors_origins_setting(ACADEMIXHIVE_ENV)
 
-    SMTP_HOST = os.getenv("SMTP_HOST")
-    SMTP_PORT = os.getenv("SMTP_PORT")
-    SMTP_USERNAME = os.getenv("SMTP_USERNAME")
-    SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
-    SMTP_USE_TLS = os.getenv("SMTP_USE_TLS")
-    SMTP_TIMEOUT = os.getenv("SMTP_TIMEOUT")
-    EMAIL_PROVIDER = os.getenv("EMAIL_PROVIDER")
-    EMAIL_FROM = os.getenv("EMAIL_FROM")
-    EMAIL_FROM_NAME = os.getenv("EMAIL_FROM_NAME")
-    SENDLIBERTY_API_KEY = os.getenv("SENDLIBERTY_API_KEY")
-    SENDLIBERTY_API_URL = os.getenv("SENDLIBERTY_API_URL", "https://sendliberty.com/api/send")
-    SENDLIBERTY_FROM_EMAIL = os.getenv("SENDLIBERTY_FROM_EMAIL")
-    SENDLIBERTY_FROM_NAME = os.getenv("SENDLIBERTY_FROM_NAME")
-    SENDLIBERTY_TIMEOUT = os.getenv("SENDLIBERTY_TIMEOUT", "10")
-    RESEND_API_KEY = os.getenv("RESEND_API_KEY")
-    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL")
-    RESEND_FROM_NAME = os.getenv("RESEND_FROM_NAME")
+    # Resolved using the same helper as get_config_for_env() so Config and
+    # dynamically built configurations stay consistent at startup.
+    _email_defaults = _build_email_config_attributes()
+    RESEND_API_KEY = _email_defaults["RESEND_API_KEY"]
+    RESEND_FROM_EMAIL = _email_defaults["RESEND_FROM_EMAIL"]
+    RESEND_FROM_NAME = _email_defaults["RESEND_FROM_NAME"]
+    RESEND_REPLY_TO = _email_defaults["RESEND_REPLY_TO"]
+    RESEND_TIMEOUT = _email_defaults["RESEND_TIMEOUT"]
+    del _email_defaults
 
 
 def get_config_for_env(env_override: Optional[str] = None) -> type:

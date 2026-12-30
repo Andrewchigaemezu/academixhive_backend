@@ -1,11 +1,35 @@
+from json import JSONDecodeError
+import logging
+from typing import Any, Dict, Set
+
 from flask import Blueprint, g, jsonify, request
+from werkzeug.exceptions import BadRequest
 from app.services.auth.auth_service import AuthService
 from app.services.auth.password_reset_service import PasswordResetService
 from app.services.auth.staff_management_service import StaffManagementService
 from app.services.auth.decorators import auth_required
-from app.integrations.ses import EmailDeliveryError
+from app.integrations.ses import EmailConfigurationError, EmailDeliveryError
 
+logger = logging.getLogger(__name__)
 auth_bp = Blueprint("auth", __name__)
+
+
+def _get_json_dict() -> Dict[str, Any]:
+    if not request.is_json:
+        raise ValueError("Content-Type must be application/json.")
+    try:
+        data = request.get_json(silent=False)
+    except (BadRequest, JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Request body must be a valid JSON object.")
+    if data is None or not isinstance(data, dict):
+        raise ValueError("Request body must be a valid JSON object.")
+    return data
+
+
+def _validate_allowed_fields(data: Dict[str, Any], allowed_fields: Set[str]) -> None:
+    disallowed_keys = [str(k) for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        raise ValueError(f"Fields not allowed: {', '.join(sorted(disallowed_keys))}")
 
 
 @auth_bp.post("/auth/login")
@@ -14,9 +38,11 @@ def login():
     POST /auth/login
     Authenticates user with email and password, returning JWT access token and authoritative user context.
     """
-    data = request.get_json(silent=True)
-    if not data or not isinstance(data, dict):
-        return jsonify({"error": "Invalid email or password"}), 400
+    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"email", "password"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     email = data.get("email")
     password = data.get("password")
@@ -67,14 +93,11 @@ def update_current_user():
     PATCH /api/auth/me
     Updates personal profile fields (full_name, phone) for the currently authenticated user.
     """
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"full_name", "phone"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"full_name", "phone"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     if not data:
         return jsonify({"error": "Request body must contain at least one field to update."}), 400
@@ -118,14 +141,11 @@ def forgot_password():
     POST /api/auth/forgot-password
     Initiates password recovery. Discards plaintext code and returns generic success response.
     """
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"email"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"email"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     email = data.get("email")
     if not email or not isinstance(email, str) or not email.strip():
@@ -133,9 +153,18 @@ def forgot_password():
 
     try:
         PasswordResetService.request_password_reset(email=email)
-    except EmailDeliveryError:
+    except EmailConfigurationError as exc:
+        # Preserve account-enumeration protection publicly, while alerting ops loudly on config errors
+        logger.error(
+            "Forgot-password email dispatch failed due to email configuration error (error_category=%s).",
+            type(exc).__name__,
+        )
+    except EmailDeliveryError as exc:
         # Preserve account-enumeration protection: do not reveal delivery failure or account existence
-        pass
+        logger.warning(
+            "Forgot-password email dispatch failed due to transport delivery error (error_category=%s).",
+            type(exc).__name__,
+        )
 
     return jsonify({
         "message": "If an account is associated with this email, a recovery code has been sent."
@@ -148,14 +177,11 @@ def reset_password():
     POST /api/auth/reset-password
     Resets user password using a verified recovery code.
     """
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"email", "code", "new_password"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"email", "code", "new_password"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     email = data.get("email")
     code = data.get("code")
@@ -190,14 +216,11 @@ def change_password():
     POST /api/auth/change-password
     Changes the authenticated user's password and clears must_change_password.
     """
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"current_password", "new_password"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"current_password", "new_password"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     current_password = data.get("current_password")
     new_password = data.get("new_password")

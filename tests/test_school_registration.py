@@ -1086,17 +1086,24 @@ class TestSchoolRegistration(unittest.TestCase):
                 return original_commit(*args, **kwargs)
             elif commit_count == 2:
                 # 2nd commit: secondary metadata persistence fails
-                raise Exception("Simulated metadata persistence commit failure")
+                raise RuntimeError("postgresql://secret_dsn_user:pw@host/db metadata commit failure")
             return original_commit(*args, **kwargs)
 
         with patch("app.extensions.db.session.commit", side_effect=selective_commit):
             with patch("app.services.auth.school_registration_service.send_email", return_value=True):
-                res = self.client.post(
-                    f"/api/admin/school-registrations/{app.id}/approve",
-                    headers=self._admin_headers(),
-                )
+                with self.assertLogs("app.services.auth.school_registration_service", level="ERROR") as meta_logs:
+                    res = self.client.post(
+                        f"/api/admin/school-registrations/{app.id}/approve",
+                        headers=self._admin_headers(),
+                    )
                 self.assertEqual(res.status_code, 200)
                 data = res.get_json()
+
+        meta_log_text = "\n".join(meta_logs.output)
+        self.assertIn(f"application_id={app.id}", meta_log_text)
+        self.assertIn("error_category=RuntimeError", meta_log_text)
+        self.assertNotIn("secret_dsn_user", meta_log_text)
+        self.assertNotIn("snap_test@academy.test", meta_log_text)
 
         # Approval committed, metadata persistence failed, snapshots returned safely
         self.assertTrue(data["approval_committed"])
@@ -1332,17 +1339,24 @@ class TestSchoolRegistration(unittest.TestCase):
                 return original_commit(*args, **kwargs)
             elif commit_count == 2:
                 # 2nd commit: secondary metadata persistence fails
-                raise Exception("Simulated resend metadata commit failure")
+                raise RuntimeError("postgresql://resend_secret_dsn:pw@host/db metadata commit failure")
             return original_commit(*args, **kwargs)
 
         with patch("app.extensions.db.session.commit", side_effect=selective_commit):
             with patch("app.services.auth.school_registration_service.send_email", return_value=True):
-                res = self.client.post(
-                    f"/api/admin/school-registrations/{app.id}/resend-credentials",
-                    headers=self._admin_headers(),
-                )
+                with self.assertLogs("app.services.auth.school_registration_service", level="ERROR") as resend_meta_logs:
+                    res = self.client.post(
+                        f"/api/admin/school-registrations/{app.id}/resend-credentials",
+                        headers=self._admin_headers(),
+                    )
                 self.assertEqual(res.status_code, 200)
                 data = res.get_json()
+
+        resend_meta_text = "\n".join(resend_meta_logs.output)
+        self.assertIn(f"application_id={app.id}", resend_meta_text)
+        self.assertIn("error_category=RuntimeError", resend_meta_text)
+        self.assertNotIn("resend_secret_dsn", resend_meta_text)
+        self.assertNotIn("resend_mf@academy.test", resend_meta_text)
 
         self.assertTrue(data["password_updated"])
         self.assertTrue(data["email_sent"])
@@ -1564,6 +1578,452 @@ class TestSchoolRegistration(unittest.TestCase):
             resend_dump = json.dumps(resend_body)
             self.assertNotIn("internal_db_secret", resend_dump)
             self.assertNotIn("Traceback", resend_dump)
+
+    def test_27_shared_email_control_char_and_token_payload_hardening(self):
+        """
+        Verify shared email validation, control-character checks in required strings & phones
+        (without breaking international names/formatting or multiline rejection notes), and
+        strict non-boolean positive-int enforcement in _parse_verification_token().
+        """
+        # 1. Shared email normalization rejects edge CR/LF, control chars, consecutive dots, delimiters
+        for bad_email in (
+            "school@test.com\r\n",
+            "\nschool@test.com",
+            "school@test.com\x00",
+            "a..b@school.test",
+            "admin<evil>@school.test",
+            "a@b.com,c@d.com",
+            f"{'a' * 247}@test.com",
+        ):
+            with self.assertRaises(ValueError):
+                SchoolRegistrationService._normalize_email(bad_email, "School email")
+
+        self.assertEqual(
+            SchoolRegistrationService._normalize_email("  Üñîçødé@School.Test ", "School email"),
+            "üñîçødé@school.test",
+        )
+        exact_255_email = f"{'a' * 246}@test.com"
+        self.assertEqual(len(exact_255_email), 255)
+        self.assertEqual(
+            SchoolRegistrationService._normalize_email(exact_255_email, "School email"),
+            exact_255_email,
+        )
+
+        # 2. Control characters rejected in required single-line strings and phones; valid formatting preserved
+        for bad_str in (
+            "Academy\r\nBcc: evil@test.com",
+            "Academy\x00",
+            "Academy\tTest",
+            "Academy\u2028Line",
+        ):
+            with self.assertRaises(ValueError):
+                SchoolRegistrationService._validate_required_string(bad_str, "School name", 255)
+            with self.assertRaises(ValueError):
+                SchoolRegistrationService._validate_phone(bad_str, "School phone")
+
+        self.assertEqual(
+            SchoolRegistrationService._validate_required_string("  École St. Jude's (North) ", "School name", 255),
+            "École St. Jude's (North)",
+        )
+        self.assertEqual(
+            SchoolRegistrationService._validate_phone(" +234 (0) 803-111-2222 ", "School phone"),
+            "+234 (0) 803-111-2222",
+        )
+        # Rejection reason permits multiline text while blocking NUL/tab/control bytes
+        self.assertEqual(
+            SchoolRegistrationService._validate_required_string(
+                "Line 1: Incomplete docs\nLine 2: Reapply", "Rejection reason", 5000, allow_newlines=True
+            ),
+            "Line 1: Incomplete docs\nLine 2: Reapply",
+        )
+        for bad_multiline in ("Line 1\x00injected", "Line 1\tinjected", "Line 1\x07bell"):
+            with self.assertRaises(ValueError):
+                SchoolRegistrationService._validate_required_string(
+                    bad_multiline, "Rejection reason", 5000, allow_newlines=True
+                )
+
+        # 3. Verification token payload strictly rejects booleans, non-positive IDs, and non-integers
+        serializer = SchoolRegistrationService._get_token_serializer()
+        for bad_payload in (
+            {"purpose": "school_registration_email_verified", "vc_id": True, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": False, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": 0, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": -3, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": "42", "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": 4.5, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": None, "email": "a@b.com", "access_code_id": 1},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "a@b.com", "access_code_id": True},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "a@b.com", "access_code_id": 0},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "a@b.com", "access_code_id": -9},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "a@b.com", "access_code_id": "7"},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "a@b.com", "access_code_id": 7.5},
+            {"purpose": "school_registration_email_verified", "vc_id": 1, "email": "   ", "access_code_id": 1},
+            {"purpose": "wrong_purpose", "vc_id": 1, "email": "a@b.com", "access_code_id": 1},
+        ):
+            forged_token = serializer.dumps(bad_payload)
+            with self.assertRaises(ValueError) as ctx_tok:
+                SchoolRegistrationService._parse_verification_token(forged_token)
+            self.assertIn("Invalid verification token payload", str(ctx_tok.exception))
+
+        # Tampered signature and expired token rejected cleanly
+        valid_token = SchoolRegistrationService._create_verification_token(42, "valid@school.test", 7)
+        with self.assertRaises(ValueError) as ctx_bad_sig:
+            SchoolRegistrationService._parse_verification_token(valid_token + "tamper")
+        self.assertIn("Invalid verification token", str(ctx_bad_sig.exception))
+
+        with patch.object(SchoolRegistrationService, "VERIFICATION_TOKEN_MAX_AGE_SECONDS", -1):
+            with self.assertRaises(ValueError) as ctx_exp:
+                SchoolRegistrationService._parse_verification_token(valid_token)
+            self.assertIn("expired", str(ctx_exp.exception).lower())
+
+        parsed_ok = SchoolRegistrationService._parse_verification_token(valid_token)
+        self.assertEqual(parsed_ok["vc_id"], 42)
+        self.assertEqual(parsed_ok["access_code_id"], 7)
+
+    @patch("app.services.auth.verification_service.send_email", return_value=True)
+    def test_28_retry_resend_after_failed_approval_email_and_secret_free_logs(self, _mock_vc_send):
+        """
+        Verify approval email failure preserves provisioning & records error metadata,
+        and subsequent retry via resend_credentials() succeeds, clears credential_email_error,
+        and emits zero plaintext passwords/OTPs/tokens in logs.
+        """
+        code_info = self._create_and_track_access_code()
+        applicant_email = "retry_principal28@school.test"
+        SchoolRegistrationService.send_applicant_verification_code(
+            applicant_email=applicant_email,
+            access_code=code_info["code"],
+        )
+        otp = self._create_and_track_verification_code(applicant_email)
+        verify_res = SchoolRegistrationService.verify_applicant_email(
+            applicant_email=applicant_email,
+            access_code=code_info["code"],
+            verification_code=otp,
+        )
+        token = verify_res["verification_token"]
+
+        app_obj = SchoolRegistrationService.submit_application({
+            "school_name": "Retry Credential Academy",
+            "school_email": "retry_school28@school.test",
+            "school_phone": "+234-803-555-2828",
+            "school_address": "28 Retry Crescent",
+            "applicant_name": "Dr. Ngozi Retry",
+            "applicant_email": applicant_email,
+            "applicant_phone": "+234-803-555-2829",
+            "verification_token": token,
+            "access_code": code_info["code"],
+        })
+        self.created_app_ids.append(app_obj.id)
+
+        # 1. Approval commits school/principal, then send_email fails
+        with patch(
+            "app.services.auth.school_registration_service.send_email",
+            side_effect=EmailDeliveryError("Email delivery timed out."),
+        ):
+            with self.assertLogs("app.services.auth.school_registration_service", level="WARNING") as app_logs:
+                res_app = SchoolRegistrationService.approve_application(self.super_admin_user, app_obj.id)
+
+        self.assertTrue(res_app["approval_committed"])
+        self.assertFalse(res_app["email_sent"])
+        self.assertTrue(res_app["metadata_persisted"])
+        self.created_school_ids.append(res_app["school"].id)
+        self.created_user_ids.append(res_app["principal"].id)
+        db.session.expire_all()
+        app_after_fail = db.session.get(SchoolRegistrationApplication, app_obj.id)
+        self.assertFalse(app_after_fail.credential_email_sent)
+        self.assertEqual(app_after_fail.credential_email_error, "Email delivery failed at transport level.")
+        self.assertIsNone(app_after_fail.credential_email_sent_at)
+
+        app_log_text = " ".join(app_logs.output)
+        self.assertNotIn(otp, app_log_text)
+        self.assertNotIn(token, app_log_text)
+
+        # 2. Authorized resend retry succeeds cleanly & updates metadata without logging temporary password
+        sent_payloads = []
+
+        def capture_send(**kwargs):
+            sent_payloads.append(kwargs)
+            return True
+
+        with patch("app.services.auth.school_registration_service.send_email", side_effect=capture_send):
+            res_retry = SchoolRegistrationService.resend_credentials(self.super_admin_user, app_obj.id)
+
+        self.assertTrue(res_retry["password_updated"])
+        self.assertTrue(res_retry["email_sent"])
+        self.assertTrue(res_retry["metadata_persisted"])
+        self.assertIsNone(res_retry["email_error"])
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(sent_payloads[0]["to_email"], applicant_email)
+        self.assertIn("Temporary Password:", sent_payloads[0]["text_body"])
+
+        db.session.expire_all()
+        app_after_retry = db.session.get(SchoolRegistrationApplication, app_obj.id)
+        self.assertTrue(app_after_retry.credential_email_sent)
+        self.assertIsNone(app_after_retry.credential_email_error)
+        self.assertIsNotNone(app_after_retry.credential_email_sent_at)
+
+    @patch("app.services.auth.verification_service.send_email", return_value=True)
+    def test_29_route_json_content_type_query_and_email_hardening(self, _mock_vc_send):
+        """
+        Verify standardized JSON validation (malformed, invalid UTF-8, wrong Content-Type,
+        empty bodies, arrays, scalars), query parameter enforcement (unexpected, repeated,
+        ASCII positive ints), and raw service-layer email/control-character rejection on
+        send-verification-code and verify-email.
+        """
+        code_info = self._create_and_track_access_code()
+        app_pending = self._create_and_track_application(
+            school_name="Route Hardening School",
+            school_email="route_hardening29@school.test",
+        )
+        headers_sa = self._admin_headers()
+
+        # 1. JSON-object-required endpoints reject bad Content-Type, malformed JSON, invalid UTF-8,
+        # empty body, arrays, and scalars with 400
+        json_required_urls = [
+            "/api/school-registrations/validate-access-code",
+            "/api/school-registrations/send-verification-code",
+            "/api/school-registrations/verify-email",
+            "/api/school-registrations/apply",
+            "/api/school-registrations/register",
+            f"/api/admin/school-registrations/{app_pending.id}/reject",
+        ]
+        for url in json_required_urls:
+            is_admin = "/admin/" in url
+            req_headers = headers_sa if is_admin else {}
+
+            res_ct = self.client.post(
+                url,
+                data=json.dumps({"access_code": code_info["code"]}),
+                content_type="text/plain",
+                headers=req_headers,
+            )
+            self.assertEqual(res_ct.status_code, 400, f"{url} text/plain")
+            self.assertEqual(res_ct.get_json()["error"], "Content-Type must be application/json.")
+
+            for bad_raw in [b"{bad json", b"\xff\xfe\xfd", b"", b"   ", b"[]", b"[1, 2]", b"123", b'"scalar"', b"true", b"null"]:
+                res_bad = self.client.post(
+                    url,
+                    data=bad_raw,
+                    content_type="application/json",
+                    headers=req_headers,
+                )
+                self.assertEqual(res_bad.status_code, 400, f"{url} raw={bad_raw!r}")
+                self.assertEqual(res_bad.get_json()["error"], "Request body must be a valid JSON object.")
+
+        # 2. Optional-empty-body admin endpoints allow empty / {} with application/json,
+        # and reject non-empty wrong Content-Type, malformed JSON, invalid UTF-8, arrays, and scalars
+        empty_body_endpoints = [
+            ("GET", "/api/admin/school-registrations"),
+            ("GET", f"/api/admin/school-registrations/{app_pending.id}"),
+            ("POST", f"/api/admin/school-registrations/{app_pending.id}/approve"),
+            ("POST", f"/api/admin/school-registrations/{app_pending.id}/resend-credentials"),
+        ]
+        for method, url in empty_body_endpoints:
+            # Valid empty GET / list & detail with omitted body
+            if method == "GET":
+                res_empty = self.client.get(url, headers=headers_sa)
+                self.assertEqual(res_empty.status_code, 200, f"{method} {url} empty")
+
+                res_empty_obj = self.client.get(url, data="{}", content_type="application/json", headers=headers_sa)
+                self.assertEqual(res_empty_obj.status_code, 200, f"{method} {url} {{}}")
+
+            # Reject non-empty body with wrong Content-Type
+            res_nonjson = self.client.open(
+                url,
+                method=method,
+                data="{}",
+                content_type="text/plain",
+                headers=headers_sa,
+            )
+            self.assertEqual(res_nonjson.status_code, 400, f"{method} {url} text/plain {{}}")
+            self.assertEqual(res_nonjson.get_json()["error"], "Content-Type must be application/json.")
+
+            # Reject malformed, invalid UTF-8, arrays, scalars, and disallowed fields
+            for bad_raw in [b"{bad", b"\xff\xfe", b"[]", b"123", b'"text"', b"false", b"null", b'{"extra": 1}']:
+                res_bad = self.client.open(
+                    url,
+                    method=method,
+                    data=bad_raw,
+                    content_type="application/json",
+                    headers=headers_sa,
+                )
+                self.assertEqual(res_bad.status_code, 400, f"{method} {url} raw={bad_raw!r}")
+
+        # 3. Query parameter enforcement across all non-list endpoints and list_applications edge cases
+        no_query_endpoints = [
+            ("POST", "/api/school-registrations/validate-access-code", {"access_code": code_info["code"]}, {}),
+            ("POST", "/api/school-registrations/send-verification-code", {"applicant_email": "q@school.test", "access_code": code_info["code"]}, {}),
+            ("POST", "/api/school-registrations/verify-email", {"applicant_email": "q@school.test", "access_code": code_info["code"], "verification_code": "123456"}, {}),
+            ("POST", "/api/school-registrations/apply", {}, {}),
+            ("POST", "/api/school-registrations/register", {}, {}),
+            ("GET", f"/api/admin/school-registrations/{app_pending.id}", None, headers_sa),
+            ("POST", f"/api/admin/school-registrations/{app_pending.id}/approve", {}, headers_sa),
+            ("POST", f"/api/admin/school-registrations/{app_pending.id}/reject", {"rejection_reason": "x"}, headers_sa),
+            ("POST", f"/api/admin/school-registrations/{app_pending.id}/resend-credentials", {}, headers_sa),
+        ]
+        for method, url, payload, hdrs in no_query_endpoints:
+            res_q = self.client.open(f"{url}?unexpected=1", method=method, json=payload, headers=hdrs)
+            self.assertEqual(res_q.status_code, 400, f"{method} {url}?unexpected=1")
+            self.assertIn("Invalid query parameters", res_q.get_json()["error"])
+
+        for bad_list_qs in [
+            "status=PENDING&status=APPROVED",
+            "per_page=5&per_page=10",
+            "page=%2B1",
+            "page=1_0",
+            "=1",
+        ]:
+            res_list_bad = self.client.get(
+                f"/api/admin/school-registrations?{bad_list_qs}",
+                headers=headers_sa,
+            )
+            self.assertEqual(res_list_bad.status_code, 400, f"list ?{bad_list_qs}")
+
+        res_list_ok = self.client.get(
+            "/api/admin/school-registrations?status=PENDING&page=1&per_page=5",
+            headers=headers_sa,
+        )
+        self.assertEqual(res_list_ok.status_code, 200)
+
+        # 4. Email validation in send-verification-code & verify-email rejects trailing/leading CR/LF & control chars
+        bad_emails = [
+            "   ",
+            "bad-email",
+            "route_email29@school.test\r\n",
+            "\nroute_email29@school.test",
+            "\x1froute_email29@school.test",
+            "route\x00email29@school.test",
+        ]
+        for bad_email in bad_emails:
+            res_send_bad = self.client.post(
+                "/api/school-registrations/send-verification-code",
+                json={"applicant_email": bad_email, "access_code": code_info["code"]},
+            )
+            self.assertEqual(res_send_bad.status_code, 400, f"send bad_email={bad_email!r}")
+
+            res_ver_bad = self.client.post(
+                "/api/school-registrations/verify-email",
+                json={
+                    "applicant_email": bad_email,
+                    "access_code": code_info["code"],
+                    "verification_code": "123456",
+                },
+            )
+            self.assertEqual(res_ver_bad.status_code, 400, f"verify bad_email={bad_email!r}")
+
+        # Verify trailing newline did NOT create any verification code row
+        leaked_vcode = VerificationCode.query.filter_by(
+            email="route_email29@school.test",
+            purpose="school_registration",
+        ).first()
+        self.assertIsNone(leaked_vcode)
+
+    def test_30_route_exception_safety_and_lifecycle_parity(self):
+        """
+        Verify send-verification-code hides EmailConfigurationError/EmailDeliveryError
+        secrets in HTTP responses and route logs, unexpected errors stay sanitized through
+        centralized Flask error handling, and /register matches /apply lifecycle behavior.
+        """
+        code_info = self._create_and_track_access_code()
+        target_email = "route_safety30@school.test"
+
+        # 1. Unexpected unhandled exception does not leak internal traceback/details in standard mode
+        with patch(
+            "app.services.auth.school_registration_service.SchoolRegistrationService.send_applicant_verification_code",
+            side_effect=RuntimeError("sensitive_db_dsn_secret"),
+        ):
+            orig_propagate = self.app.config.get("PROPAGATE_EXCEPTIONS")
+            orig_expose = self.app.config.get("EXPOSE_ERROR_DETAILS")
+            self.app.config["PROPAGATE_EXCEPTIONS"] = False
+            self.app.config["EXPOSE_ERROR_DETAILS"] = False
+            try:
+                res_unhandled = self.client.post(
+                    "/api/school-registrations/send-verification-code",
+                    json={"applicant_email": target_email, "access_code": code_info["code"]},
+                )
+            finally:
+                self.app.config["PROPAGATE_EXCEPTIONS"] = orig_propagate
+                self.app.config["EXPOSE_ERROR_DETAILS"] = orig_expose
+
+        self.assertEqual(res_unhandled.status_code, 500)
+        unhandled_json = res_unhandled.get_json()
+        self.assertEqual(unhandled_json, {"error": "Internal server error."})
+        self.assertNotIn("sensitive_db_dsn_secret", json.dumps(unhandled_json))
+
+        # 2. EmailConfigurationError & EmailDeliveryError keep logs free of secrets/recipient email
+        with patch(
+            "app.services.auth.verification_service.send_email",
+            side_effect=EmailConfigurationError("resend_key=re_secret_abc"),
+        ):
+            with self.assertLogs("app.routes.school_registration_routes", level="ERROR") as cfg_logs:
+                res_cfg = self.client.post(
+                    "/api/school-registrations/send-verification-code",
+                    json={"applicant_email": target_email, "access_code": code_info["code"]},
+                )
+        vcode_cfg = VerificationCode.query.filter_by(email=target_email, purpose="school_registration").first()
+        if vcode_cfg:
+            self.created_vcode_ids.append(vcode_cfg.id)
+        self.assertEqual(res_cfg.status_code, 500)
+        self.assertEqual(res_cfg.get_json(), {"error": "Email service is currently unavailable. Please try again later."})
+        cfg_log_blob = "\n".join(cfg_logs.output)
+        self.assertNotIn(target_email, cfg_log_blob)
+        self.assertNotIn("re_secret_abc", cfg_log_blob)
+
+        with patch(
+            "app.services.auth.verification_service.send_email",
+            side_effect=EmailDeliveryError("provider_payload_secret_xyz"),
+        ):
+            with self.assertLogs("app.routes.school_registration_routes", level="WARNING") as deliv_logs:
+                res_deliv = self.client.post(
+                    "/api/school-registrations/send-verification-code",
+                    json={"applicant_email": target_email, "access_code": code_info["code"]},
+                )
+        for vc in VerificationCode.query.filter_by(email=target_email, purpose="school_registration").all():
+            if vc.id not in self.created_vcode_ids:
+                self.created_vcode_ids.append(vc.id)
+        self.assertEqual(res_deliv.status_code, 502)
+        self.assertEqual(res_deliv.get_json(), {"error": "Failed to deliver verification email. Please try again later."})
+        deliv_log_blob = "\n".join(deliv_logs.output)
+        self.assertNotIn(target_email, deliv_log_blob)
+        self.assertNotIn("provider_payload_secret_xyz", deliv_log_blob)
+
+        # 3. /register follows the exact canonical PENDING + reservation lifecycle as /apply
+        with patch("app.services.auth.verification_service.send_email", return_value=True):
+            res_send_ok = self.client.post(
+                "/api/school-registrations/send-verification-code",
+                json={"applicant_email": f"  {target_email.upper()}  ", "access_code": code_info["code"]},
+            )
+            self.assertEqual(res_send_ok.status_code, 200)
+            otp_code = self._create_and_track_verification_code(target_email)
+            res_ver_ok = self.client.post(
+                "/api/school-registrations/verify-email",
+                json={
+                    "applicant_email": f"  {target_email.upper()}  ",
+                    "access_code": code_info["code"],
+                    "verification_code": otp_code,
+                },
+            )
+            self.assertEqual(res_ver_ok.status_code, 200)
+            tok = res_ver_ok.get_json()["verification_token"]
+
+        res_reg = self.client.post(
+            "/api/school-registrations/register",
+            json={
+                "school_name": "Parity Register School",
+                "school_email": "parity_school30@school.test",
+                "school_phone": "08012343030",
+                "school_address": "30 Parity Close",
+                "applicant_name": "Principal Parity",
+                "applicant_email": target_email,
+                "applicant_phone": "08012343031",
+                "verification_token": tok,
+                "access_code": code_info["code"],
+            },
+        )
+        self.assertEqual(res_reg.status_code, 201)
+        reg_data = res_reg.get_json()
+        self.created_app_ids.append(reg_data["id"])
+        self.assertEqual(reg_data["status"], "PENDING")
+        self.assertIsNone(School.query.filter_by(email="parity_school30@school.test").first())
 
 
 if __name__ == "__main__":

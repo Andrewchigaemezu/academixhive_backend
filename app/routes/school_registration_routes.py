@@ -1,6 +1,5 @@
-import json
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional, Set
 from flask import Blueprint, g, jsonify, request
 
 from app.integrations.ses import EmailConfigurationError, EmailDeliveryError
@@ -23,8 +22,26 @@ school_registration_bp = Blueprint("school_registration", __name__)
 
 def _validate_no_query_params() -> None:
     if request.args:
-        keys = sorted(set(request.args.keys()))
+        keys = sorted({(k if k else "<empty>") for k in request.args.keys()})
         raise ValueError(f"Invalid query parameters: {', '.join(keys)}")
+
+
+def _get_json_dict() -> Dict[str, Any]:
+    if not request.is_json:
+        raise ValueError("Content-Type must be application/json.")
+    try:
+        data = request.get_json(silent=False)
+    except Exception:
+        raise ValueError("Request body must be a valid JSON object.")
+    if data is None or not isinstance(data, dict):
+        raise ValueError("Request body must be a valid JSON object.")
+    return data
+
+
+def _validate_allowed_fields(data: Dict[str, Any], allowed_fields: Set[str]) -> None:
+    disallowed_keys = [str(k) for k in data if k not in allowed_fields]
+    if disallowed_keys:
+        raise ValueError(f"Fields not allowed: {', '.join(sorted(disallowed_keys))}")
 
 
 def _validate_optional_empty_json_body() -> None:
@@ -32,12 +49,15 @@ def _validate_optional_empty_json_body() -> None:
     if not raw_data or not raw_data.strip():
         return
 
+    if not request.is_json:
+        raise ValueError("Content-Type must be application/json.")
+
     try:
-        data = json.loads(raw_data.decode("utf-8"))
+        data = request.get_json(silent=False)
     except Exception:
         raise ValueError("Request body must be a valid JSON object.")
 
-    if not isinstance(data, dict):
+    if data is None or not isinstance(data, dict):
         raise ValueError("Request body must be a valid JSON object.")
 
     if data:
@@ -49,7 +69,7 @@ def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
     if val is None:
         raise ValueError(f"{param_name} query parameter is required.")
     val_str = val.strip()
-    if not val_str:
+    if not val_str or not (val_str.isascii() and val_str.isdigit()):
         raise ValueError(
             f"Invalid value for {param_name} query parameter. Expected a positive integer."
         )
@@ -70,15 +90,6 @@ def _handle_application_submission():
     /school-registrations/register. Always creates a PENDING application
     with an atomic access-code reservation and never provisions directly.
     """
-    try:
-        _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
     allowed_fields = {
         "school_name",
         "school_email",
@@ -90,11 +101,11 @@ def _handle_application_submission():
         "verification_token",
         "access_code",
     }
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
 
     try:
+        _validate_no_query_params()
+        data = _get_json_dict()
+        _validate_allowed_fields(data, allowed_fields)
         application = SchoolRegistrationService.submit_application(data)
         return jsonify(
             SchoolRegistrationService.serialize_application(application, is_admin=False)
@@ -119,19 +130,8 @@ def validate_access_code():
     """
     try:
         _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"access_code"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
-
-    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"access_code"})
         result = SchoolAccessCodeService.validate_public_access_code(data.get("access_code"))
         return jsonify(result), 200
     except ConflictError as e:
@@ -148,31 +148,17 @@ def send_verification_code():
     """
     try:
         _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"applicant_email", "access_code"})
 
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+        if "access_code" not in data:
+            return jsonify({"error": "access_code is required."}), 400
 
-    allowed_fields = {"applicant_email", "access_code"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
+        if "applicant_email" not in data:
+            return jsonify({"error": "applicant_email is required."}), 400
 
-    if "access_code" not in data:
-        return jsonify({"error": "access_code is required."}), 400
-
-    if "applicant_email" not in data:
-        return jsonify({"error": "applicant_email is required."}), 400
-
-    applicant_email = data.get("applicant_email")
-    if not applicant_email or not isinstance(applicant_email, str) or not applicant_email.strip():
-        return jsonify({"error": "applicant_email is required."}), 400
-
-    try:
         SchoolRegistrationService.send_applicant_verification_code(
-            applicant_email=applicant_email.strip(),
+            applicant_email=data.get("applicant_email"),
             access_code=data.get("access_code"),
         )
         return jsonify({
@@ -184,7 +170,9 @@ def send_verification_code():
             "error": "Email service is currently unavailable. Please try again later."
         }), 500
     except EmailDeliveryError:
-        logger.warning("Failed to dispatch verification code email to %s", applicant_email)
+        logger.warning(
+            "Failed to dispatch school registration verification code email (purpose=school_registration)."
+        )
         return jsonify({
             "error": "Failed to deliver verification email. Please try again later."
         }), 502
@@ -203,19 +191,8 @@ def verify_applicant_email():
     """
     try:
         _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
-
-    allowed_fields = {"applicant_email", "access_code", "verification_code"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
-
-    try:
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"applicant_email", "access_code", "verification_code"})
         result = SchoolRegistrationService.verify_applicant_email(
             applicant_email=data.get("applicant_email"),
             access_code=data.get("access_code"),
@@ -257,7 +234,7 @@ def register_school():
 @auth_required
 def list_applications():
     allowed_params = {"status", "page", "per_page"}
-    disallowed = [p for p in request.args if p not in allowed_params]
+    disallowed = [p if p else "<empty>" for p in request.args if p not in allowed_params]
     if disallowed:
         return jsonify(
             {"error": f"Invalid query parameters: {', '.join(sorted(set(disallowed)))}"}
@@ -394,24 +371,13 @@ def approve_application(application_id: int):
 def reject_application(application_id: int):
     try:
         _validate_no_query_params()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+        data = _get_json_dict()
+        _validate_allowed_fields(data, {"rejection_reason"})
 
-    data = request.get_json(silent=True)
-    if data is None or not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a valid JSON object."}), 400
+        if "rejection_reason" not in data:
+            return jsonify({"error": "rejection_reason is required."}), 400
 
-    allowed_fields = {"rejection_reason"}
-    disallowed_keys = [k for k in data if k not in allowed_fields]
-    if disallowed_keys:
-        return jsonify({"error": f"Fields not allowed: {', '.join(sorted(disallowed_keys))}"}), 400
-
-    if "rejection_reason" not in data:
-        return jsonify({"error": "rejection_reason is required."}), 400
-
-    rejection_reason = data.get("rejection_reason")
-
-    try:
+        rejection_reason = data.get("rejection_reason")
         application = SchoolRegistrationService.reject_application(
             calling_user=g.current_user,
             application_id=application_id,

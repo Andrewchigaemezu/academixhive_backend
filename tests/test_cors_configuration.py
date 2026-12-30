@@ -48,6 +48,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ExplicitProdCorsConfig)
@@ -181,6 +183,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = True
             EXPOSE_ERROR_DETAILS = True
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ProdConfigWithInitialDebug)
@@ -339,6 +343,8 @@ class TestCORSConfiguration(unittest.TestCase):
             DEBUG = False
             TESTING = False
             EXPOSE_ERROR_DETAILS = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://donec-frontend-xi.vercel.app"
 
         validate_production_config(GoodProdConfig)
@@ -352,6 +358,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ProdWithFlag)
@@ -691,6 +699,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://app.academixhive.example"
 
         prod_app = create_app(ValidProdConfig)
@@ -772,6 +782,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = custom_override
 
         app = create_app(CustomOverrideProdConfig)
@@ -1064,6 +1076,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = "https://donec-frontend-xi.vercel.app"
 
         prod_app = create_app(ValidProdConfig)
@@ -1099,6 +1113,8 @@ class TestCORSConfiguration(unittest.TestCase):
             SQLALCHEMY_DATABASE_URI = "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy"
             DEBUG = False
             TESTING = False
+            RESEND_API_KEY = "re_prod_test_key_1234567890"
+            RESEND_FROM_EMAIL = "noreply@mail.academixhive.example"
             CORS_ORIGINS = " https://donec-frontend-xi.vercel.app , https://portal.donec.edu.ng "
 
         prod_app = create_app(MultiOriginProdConfig)
@@ -1182,6 +1198,247 @@ class TestCORSConfiguration(unittest.TestCase):
 
         test_app = create_app(TestingSubclass)
         self.assertEqual(test_app.config["ACADEMIXHIVE_ENV"], "testing")
+
+    def test_44_dev_and_testing_startup_without_email_credentials(self):
+        """Development and testing environments initialize cleanly without live email credentials."""
+        import os
+        from unittest.mock import patch
+        from app.config import get_config_for_env
+
+        clean_env = {
+            "DATABASE_URL": "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy",
+            "FLASK_SECRET_KEY": "x" * 32,
+            "JWT_SECRET_KEY": "y" * 32,
+            "SCRATCH_CARD_HMAC_SECRET": "z" * 32,
+        }
+        for target_env in ("development", "testing"):
+            env_vars = dict(clean_env, ACADEMIXHIVE_ENV=target_env)
+            with patch.dict(os.environ, env_vars, clear=True):
+                cfg = get_config_for_env(target_env)
+                app = create_app(cfg)
+                self.assertEqual(app.config["ACADEMIXHIVE_ENV"], target_env)
+                self.assertIsNone(app.config["RESEND_API_KEY"])
+                self.assertEqual(app.config["RESEND_TIMEOUT"], 10.0)
+
+    def test_45_production_email_config_validation_and_sandbox_rejection(self):
+        """Production validation enforces explicit provider, API key, verified non-sandbox sender, timeout, and reply-to."""
+        from app.config import Config, ConfigurationError, validate_production_config
+
+        def make_prod_cfg(**overrides):
+            base = {
+                "ACADEMIXHIVE_ENV": "production",
+                "SECRET_KEY": "x" * 32,
+                "JWT_SECRET_KEY": "y" * 32,
+                "SCRATCH_CARD_HMAC_SECRET": "z" * 32,
+                "SQLALCHEMY_DATABASE_URI": "postgresql+psycopg://dummy:dummy@localhost:5432/donec_dummy",
+                "DEBUG": False,
+                "TESTING": False,
+                "EXPOSE_ERROR_DETAILS": False,
+                "CORS_ORIGINS": "https://app.academixhive.example",
+                "RESEND_API_KEY": "re_live_secret_must_never_leak_12345",
+                "RESEND_FROM_EMAIL": "noreply@mail.academixhive.example",
+                "RESEND_FROM_NAME": "AcademixHive",
+                "RESEND_REPLY_TO": "support@academixhive.example",
+                "RESEND_TIMEOUT": 10,
+            }
+            base.update(overrides)
+            return base
+
+        # Valid config passes
+        validate_production_config(make_prod_cfg())
+
+        # Missing API key fails without echoing secrets
+        with self.assertRaises(ConfigurationError) as ctx_key:
+            validate_production_config(make_prod_cfg(RESEND_API_KEY=""))
+        self.assertIn("RESEND_API_KEY must be set in production", str(ctx_key.exception))
+
+        # Resend sandbox domain rejected (onboarding@resend.dev and *.resend.dev)
+        for sandbox_addr in ("onboarding@resend.dev", "alerts@sub.resend.dev"):
+            with self.assertRaises(ConfigurationError) as ctx_sb:
+                validate_production_config(make_prod_cfg(RESEND_FROM_EMAIL=sandbox_addr))
+            self.assertIn("sandbox sender address", str(ctx_sb.exception))
+
+        # Invalid sender or reply-to rejected
+        with self.assertRaises(ConfigurationError) as ctx_from:
+            validate_production_config(make_prod_cfg(RESEND_FROM_EMAIL="invalid-sender"))
+        self.assertIn("valid email address", str(ctx_from.exception))
+
+        with self.assertRaises(ConfigurationError) as ctx_rt:
+            validate_production_config(make_prod_cfg(RESEND_REPLY_TO="bad-reply-to"))
+        self.assertIn("RESEND_REPLY_TO must be a valid email address", str(ctx_rt.exception))
+
+        # Invalid RESEND_TIMEOUT rejected and secret never appears in error text
+        secret = "re_live_secret_must_never_leak_12345"
+        with self.assertRaises(ConfigurationError) as ctx_to:
+            validate_production_config(make_prod_cfg(RESEND_TIMEOUT="999", RESEND_API_KEY=secret))
+        self.assertIn("RESEND_TIMEOUT cannot exceed 60.0 seconds", str(ctx_to.exception))
+        self.assertNotIn(secret, str(ctx_to.exception))
+
+    def test_46_resend_timeout_validation_and_dynamic_env_reads(self):
+        """parse_timeout_setting and get_config_for_env validate RESEND_TIMEOUT dynamically without stale Config."""
+        import os
+        from unittest.mock import patch
+        from app.config import ConfigurationError, get_config_for_env, parse_timeout_setting
+
+        self.assertEqual(parse_timeout_setting("RESEND_TIMEOUT", None), 10.0)
+        self.assertEqual(parse_timeout_setting("RESEND_TIMEOUT", "15.5"), 15.5)
+
+        for bad in (True, False, 0, -5, "abc", 61, float("inf"), float("nan")):
+            with self.assertRaises(ConfigurationError):
+                parse_timeout_setting("RESEND_TIMEOUT", bad)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ACADEMIXHIVE_ENV": "testing",
+                "RESEND_API_KEY": "re_dynamic_fresh_key",
+                "RESEND_TIMEOUT": "12",
+                "RESEND_REPLY_TO": "help@academixhive.example",
+            },
+            clear=False,
+        ):
+            cfg = get_config_for_env("testing")
+            self.assertEqual(cfg.RESEND_API_KEY, "re_dynamic_fresh_key")
+            self.assertEqual(cfg.RESEND_TIMEOUT, 12.0)
+            self.assertEqual(cfg.RESEND_REPLY_TO, "help@academixhive.example")
+
+    def test_47_resend_from_name_and_reply_to_strict_validation(self):
+        """Production validation rejects CR/LF, control chars, and unsafe RESEND_FROM_NAME / RESEND_REPLY_TO while preserving legitimate names."""
+        from app.config import ConfigurationError, validate_production_config
+
+        def make_prod_cfg(**overrides):
+            base = {
+                "ACADEMIXHIVE_ENV": "production",
+                "SECRET_KEY": "x" * 32,
+                "JWT_SECRET_KEY": "y" * 32,
+                "SCRATCH_CARD_HMAC_SECRET": "z" * 32,
+                "SQLALCHEMY_DATABASE_URI": "postgresql+psycopg://dummy:dummy@localhost:5432/test_db",
+                "DEBUG": False,
+                "TESTING": False,
+                "EXPOSE_ERROR_DETAILS": False,
+                "CORS_ORIGINS": "https://app.academixhive.example",
+                "RESEND_API_KEY": "re_live_key_valid_1234567890",
+                "RESEND_FROM_EMAIL": "noreply@mail.academixhive.example",
+                "RESEND_FROM_NAME": "AcademixHive",
+                "RESEND_REPLY_TO": "support@academixhive.example",
+                "RESEND_TIMEOUT": 10,
+            }
+            base.update(overrides)
+            return base
+
+        # Legitimate display names preserved
+        for valid_name in (
+            None,
+            "",
+            "   ",
+            "AcademixHive",
+            "St. Jude's High School",
+            "King's College (Lagos)",
+            'AcademixHive "Official"',
+            "École Internationale",
+        ):
+            validate_production_config(make_prod_cfg(RESEND_FROM_NAME=valid_name))
+
+        # Unsafe/invalid RESEND_FROM_NAME rejected (including whitespace CR/LF)
+        for bad_name in (
+            "Academix\r\nBcc: evil@test.com",
+            "\r\n",
+            "Academix\x00Hive",
+            "Admin <spoof@evil.com>",
+            '""',
+            123,
+            "A" * 256,
+        ):
+            with self.assertRaises(ConfigurationError):
+                validate_production_config(make_prod_cfg(RESEND_FROM_NAME=bad_name))
+
+        # Legacy EMAIL_FROM / EMAIL_FROM_NAME are ignored (RESEND_FROM_EMAIL required directly)
+        with self.assertRaises(ConfigurationError) as ctx_legacy_ignored:
+            validate_production_config(
+                make_prod_cfg(
+                    RESEND_FROM_EMAIL=None,
+                    EMAIL_FROM="legacy@mail.academixhive.example",
+                )
+            )
+        self.assertIn("RESEND_FROM_EMAIL must be set in production", str(ctx_legacy_ignored.exception))
+
+        # CR/LF and control chars in RESEND_FROM_EMAIL and RESEND_REPLY_TO rejected even on edges
+        for bad_email in (
+            "\r\n",
+            "support@academixhive.example\r\n",
+            "\nsupport@academixhive.example",
+            "support@academixhive.example\x00",
+            "a..b@academixhive.example",
+            "a@b.com,c@d.com",
+            123,
+        ):
+            with self.assertRaises(ConfigurationError):
+                validate_production_config(make_prod_cfg(RESEND_REPLY_TO=bad_email))
+
+        for bad_sender in (
+            "\r\n",
+            "noreply@mail.academixhive.example\r\n",
+            "noreply@mail.academixhive.example\x00",
+        ):
+            with self.assertRaises(ConfigurationError):
+                validate_production_config(make_prod_cfg(RESEND_FROM_EMAIL=bad_sender))
+
+    def test_48_config_and_get_config_for_env_consistent_email_resolution_and_factory_validation(self):
+        """Config, get_config_for_env(), and create_app() resolve identical Resend config for production validation."""
+        import os
+        import runpy
+        from unittest.mock import patch
+        from app.config import validate_production_config
+
+        prod_env = {
+            "ACADEMIXHIVE_ENV": "production",
+            "FLASK_SECRET_KEY": "x" * 32,
+            "JWT_SECRET_KEY": "y" * 32,
+            "SCRATCH_CARD_HMAC_SECRET": "z" * 32,
+            "DATABASE_URL": "postgresql+psycopg://dummy:dummy@localhost:5432/test_db",
+            "CORS_ORIGINS": "https://app.academixhive.example",
+            "RESEND_API_KEY": "re_factory_live_key_123456",
+            "RESEND_FROM_EMAIL": "noreply@mail.academixhive.example",
+            "RESEND_FROM_NAME": "AcademixHive Portal",
+            "RESEND_REPLY_TO": "help@academixhive.example",
+            "RESEND_TIMEOUT": "15",
+        }
+        with patch.dict(os.environ, prod_env, clear=True):
+            fresh_ns = runpy.run_path(
+                os.path.join(os.path.dirname(os.path.dirname(__file__)), "app", "config.py")
+            )
+            fresh_base_cfg = fresh_ns["Config"]
+            fresh_dyn_cfg = fresh_ns["get_config_for_env"]()
+
+            for key in (
+                "RESEND_API_KEY",
+                "RESEND_FROM_EMAIL",
+                "RESEND_FROM_NAME",
+                "RESEND_REPLY_TO",
+                "RESEND_TIMEOUT",
+            ):
+                self.assertEqual(getattr(fresh_base_cfg, key), getattr(fresh_dyn_cfg, key))
+            self.assertFalse(hasattr(fresh_base_cfg, "EMAIL_FROM"))
+            self.assertFalse(hasattr(fresh_base_cfg, "EMAIL_FROM_NAME"))
+            self.assertFalse(hasattr(fresh_dyn_cfg, "EMAIL_FROM"))
+            self.assertFalse(hasattr(fresh_dyn_cfg, "EMAIL_FROM_NAME"))
+
+            with patch("app.validate_production_config", wraps=validate_production_config) as spy_val:
+                prod_app = create_app()
+                spy_val.assert_called_once()
+                passed_cfg = spy_val.call_args[0][0]
+                self.assertEqual(passed_cfg.get("RESEND_API_KEY"), "re_factory_live_key_123456")
+                self.assertEqual(passed_cfg.get("RESEND_FROM_EMAIL"), "noreply@mail.academixhive.example")
+                self.assertEqual(passed_cfg.get("RESEND_FROM_NAME"), "AcademixHive Portal")
+                self.assertEqual(passed_cfg.get("RESEND_REPLY_TO"), "help@academixhive.example")
+                self.assertEqual(passed_cfg.get("RESEND_TIMEOUT"), 15.0)
+                self.assertEqual(prod_app.config["RESEND_TIMEOUT"], 15.0)
+
+            prod_app_base = create_app(fresh_base_cfg)
+            self.assertEqual(prod_app_base.config["RESEND_API_KEY"], "re_factory_live_key_123456")
+            self.assertEqual(prod_app_base.config["RESEND_FROM_NAME"], "AcademixHive Portal")
+            self.assertEqual(prod_app_base.config["RESEND_REPLY_TO"], "help@academixhive.example")
+            self.assertEqual(prod_app_base.config["RESEND_TIMEOUT"], 15.0)
 
 
 if __name__ == "__main__":

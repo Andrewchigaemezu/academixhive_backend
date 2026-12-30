@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import re
 import secrets
 import string
 from datetime import datetime, timezone, timedelta
@@ -10,8 +9,9 @@ import sqlalchemy as sa
 from flask import current_app, has_app_context
 from werkzeug.security import generate_password_hash, check_password_hash
 
+from app.config import has_crlf_or_control_chars, is_valid_email_syntax
 from app.extensions import db
-from app.integrations.ses import send_email, EmailDeliveryError
+from app.integrations.ses import EmailConfigurationError, EmailDeliveryError, send_email
 from app.models.verification_code import VerificationCode, VerificationPurpose
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,6 @@ class VerificationService:
     DEFAULT_EXPIRATION_MINUTES: int = 15
     DEFAULT_CODE_LENGTH: int = 6
     DEFAULT_MAX_ATTEMPTS: int = 5
-    EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
     @classmethod
     def _resolve_expiration_minutes(cls, explicit_minutes: Optional[int] = None) -> int:
@@ -85,29 +84,35 @@ class VerificationService:
 
     @classmethod
     def _normalize_email(cls, email: str) -> str:
-        """Validates and normalizes an email address string."""
-        if not email or not isinstance(email, str):
+        """Validates and normalizes an email address using the shared configuration contract."""
+        if email is None or not isinstance(email, str):
             raise ValueError("Email is required.")
+        if has_crlf_or_control_chars(email):
+            raise ValueError("Email must not contain newline, carriage return, or control characters.")
         normalized = email.strip().lower()
-        if not normalized or not cls.EMAIL_REGEX.match(normalized) or len(normalized) > 255:
+        if not normalized:
+            raise ValueError("Email is required.")
+        if not is_valid_email_syntax(normalized):
             raise ValueError("Valid email address is required.")
         return normalized
 
     @classmethod
     def _normalize_purpose(cls, purpose: Union[str, VerificationPurpose]) -> str:
-        """Normalizes a verification purpose to its canonical string representation."""
+        """Normalizes a verification purpose without echoing invalid caller input."""
         if purpose is None:
             raise ValueError("Verification purpose is required.")
         if isinstance(purpose, VerificationPurpose):
             return purpose.value
         if isinstance(purpose, str):
+            if has_crlf_or_control_chars(purpose):
+                raise ValueError("Invalid verification purpose.")
             cleaned = purpose.strip().lower()
             if not cleaned:
                 raise ValueError("Verification purpose is required.")
             if len(cleaned) > 64:
                 raise ValueError("Verification purpose must not exceed 64 characters.")
             return cleaned
-        raise ValueError(f"Invalid verification purpose: {purpose}")
+        raise ValueError("Invalid verification purpose.")
 
     @classmethod
     def _build_scope_filter(
@@ -172,6 +177,70 @@ class VerificationService:
             byteorder="big",
             signed=True,
         )
+
+    @classmethod
+    def _invalidate_lock_connection(cls, lock_conn: Any) -> None:
+        """
+        Best-effort invalidation of a dedicated lock connection so a session with an
+        uncertain or unreleased PostgreSQL advisory lock never returns to pool use.
+        """
+        try:
+            lock_conn.invalidate()
+        except Exception as inv_exc:
+            logger.error(
+                "Failed to invalidate verification lock connection (error_category=%s).",
+                type(inv_exc).__name__,
+            )
+            try:
+                lock_conn.detach()
+            except Exception as detach_exc:
+                logger.error(
+                    "Failed to detach verification lock connection after invalidation error (error_category=%s).",
+                    type(detach_exc).__name__,
+                )
+
+    @classmethod
+    def _release_verify_advisory_lock(
+        cls,
+        lock_conn: Any,
+        verify_lock_key: Optional[int],
+        lock_acquired: bool,
+        lock_uncertain: bool,
+    ) -> None:
+        """
+        Safely unlocks and closes (or invalidates) the dedicated PostgreSQL verification
+        advisory-lock connection without masking any caller exception.
+        """
+        try:
+            if lock_uncertain:
+                logger.warning(
+                    "Verification advisory lock acquisition ended in uncertain state; invalidating connection."
+                )
+                cls._invalidate_lock_connection(lock_conn)
+            elif lock_acquired:
+                try:
+                    lock_conn.rollback()
+                    unlock_result = lock_conn.execute(
+                        sa.text("SELECT pg_advisory_unlock(:key)"),
+                        {"key": verify_lock_key},
+                    )
+                    if unlock_result.scalar() is not True:
+                        raise RuntimeError("pg_advisory_unlock did not return explicit TRUE.")
+                    lock_conn.commit()
+                except Exception as unlock_exc:
+                    logger.error(
+                        "Failed to cleanly release verification advisory lock (error_category=%s).",
+                        type(unlock_exc).__name__,
+                    )
+                    cls._invalidate_lock_connection(lock_conn)
+        finally:
+            try:
+                lock_conn.close()
+            except Exception as close_exc:
+                logger.error(
+                    "Failed to close verification advisory-lock connection (error_category=%s).",
+                    type(close_exc).__name__,
+                )
 
     @classmethod
     def _persist_failed_attempt(
@@ -277,10 +346,12 @@ class VerificationService:
         if scope_filter is not None:
             filters.append(scope_filter)
 
+        # Deterministic id ASC lock ordering prevents ABBA deadlocks with verify_code_and_get_record().
         unused_codes = (
             VerificationCode.query.filter(*filters)
             .populate_existing()
             .with_for_update()
+            .order_by(VerificationCode.id.asc())
             .all()
         )
 
@@ -451,20 +522,61 @@ class VerificationService:
             )
             return True, record_id
         except Exception as exc:
-            if isinstance(exc, EmailDeliveryError):
-                logger.warning(
-                    "Verification email delivery failed for %s (purpose=%s).",
-                    normalized_email,
+            if isinstance(exc, EmailConfigurationError):
+                logger.error(
+                    "Verification email configuration error (record_id=%s, user_id=%s, purpose=%s, error_category=%s).",
+                    record_id,
+                    user_id,
                     normalized_purpose,
+                    type(exc).__name__,
                 )
+            elif isinstance(exc, EmailDeliveryError):
+                logger.warning(
+                    "Verification email delivery failed (record_id=%s, user_id=%s, purpose=%s, error_category=%s).",
+                    record_id,
+                    user_id,
+                    normalized_purpose,
+                    type(exc).__name__,
+                )
+            now = datetime.now(timezone.utc)
             try:
-                record = db.session.get(VerificationCode, record_id)
-                if record is not None and record.used_at is None:
-                    record.used_at = datetime.now(timezone.utc)
+                record = (
+                    db.session.query(VerificationCode)
+                    .filter(VerificationCode.id == record_id, VerificationCode.used_at.is_(None))
+                    .populate_existing()
+                    .first()
+                )
+                if record is not None:
+                    record.used_at = now
                     db.session.commit()
-            except Exception:
+            except Exception as session_cleanup_exc:
                 db.session.rollback()
-                logger.exception("Failed to invalidate verification code %s after delivery failure.", record_id)
+                logger.warning(
+                    "Session cleanup failed for undelivered verification code; attempting out-of-band invalidation "
+                    "(record_id=%s, purpose=%s, error_category=%s).",
+                    record_id,
+                    normalized_purpose,
+                    type(session_cleanup_exc).__name__,
+                )
+                try:
+                    stmt = (
+                        sa.update(VerificationCode)
+                        .where(
+                            VerificationCode.id == record_id,
+                            VerificationCode.used_at.is_(None),
+                        )
+                        .values(used_at=now)
+                    )
+                    with db.engine.begin() as out_conn:
+                        out_conn.execute(stmt)
+                except Exception as fallback_cleanup_exc:
+                    logger.error(
+                        "Failed to invalidate undelivered verification code via fallback transaction "
+                        "(record_id=%s, purpose=%s, error_category=%s).",
+                        record_id,
+                        normalized_purpose,
+                        type(fallback_cleanup_exc).__name__,
+                    )
             raise
 
     @classmethod
@@ -526,6 +638,8 @@ class VerificationService:
         bind = db.session.get_bind()
         use_pg_lock = bind is not None and bind.dialect.name == "postgresql"
         lock_conn = None
+        lock_acquired = False
+        lock_uncertain = False
         verify_lock_key = None
 
         try:
@@ -535,16 +649,22 @@ class VerificationService:
                     normalized_purpose=normalized_purpose,
                 )
                 lock_conn = db.engine.connect()
+                lock_uncertain = True
                 lock_conn.execute(sa.text("SELECT pg_advisory_lock(:key)"), {"key": verify_lock_key})
+                lock_acquired = True
+                lock_uncertain = False
                 lock_conn.commit()
 
+            # Lock rows deterministically by VerificationCode.id ASC to match invalidate_previous_code()
+            # and prevent ABBA deadlocks, then evaluate candidates newest-first.
             candidate_codes = (
                 VerificationCode.query.filter(*filters)
                 .populate_existing()
                 .with_for_update()
-                .order_by(VerificationCode.created_at.desc(), VerificationCode.id.desc())
+                .order_by(VerificationCode.id.asc())
                 .all()
             )
+            candidate_codes.sort(key=lambda r: (r.created_at, r.id), reverse=True)
 
             if not candidate_codes:
                 return None
@@ -566,17 +686,12 @@ class VerificationService:
             return None
         finally:
             if lock_conn is not None:
-                try:
-                    try:
-                        lock_conn.rollback()
-                    except Exception:
-                        pass
-                    lock_conn.execute(sa.text("SELECT pg_advisory_unlock(:key)"), {"key": verify_lock_key})
-                    lock_conn.commit()
-                except Exception:
-                    logger.exception("Failed to cleanly release verification advisory lock.")
-                finally:
-                    lock_conn.close()
+                cls._release_verify_advisory_lock(
+                    lock_conn=lock_conn,
+                    verify_lock_key=verify_lock_key,
+                    lock_acquired=lock_acquired,
+                    lock_uncertain=lock_uncertain,
+                )
 
     @classmethod
     def verify_code(

@@ -1,56 +1,57 @@
 """
 AcademixHive Email Integration Module.
 
-Provides a provider-neutral public interface for sending transactional emails
-across the application. Supports Sendliberty's REST API delivery (default) and
-Resend's API delivery, configured via EMAIL_PROVIDER ('sendliberty' or 'resend').
+Provides the public transactional email interface for AcademixHive, standardized
+exclusively on Resend API delivery (`resend==2.50.0`).
+
+Configuration:
+- RESEND_API_KEY (required)
+- RESEND_FROM_EMAIL (required; sandbox domains blocked in production)
+- RESEND_FROM_NAME (optional sender display name)
+- RESEND_REPLY_TO (optional default reply-to address)
+- RESEND_TIMEOUT (optional positive timeout in seconds, max 60.0, default 10.0)
 
 Architectural Design:
-Callers throughout the application interact exclusively with the public `send_email`
-function and associated exceptions (`EmailDeliveryError`, `EmailConfigurationError`).
-The underlying transport (Sendliberty REST API or Resend API) remains encapsulated
-within this module so calling services, routes, and authentication workflows never
-depend on provider-specific details.
+Callers throughout the application interact exclusively with `send_email` and
+associated exceptions (`EmailDeliveryError`, `EmailConfigurationError`).
+The underlying Resend transport remains encapsulated within this module.
 
 Security Guarantees:
-- Never logs API keys, authorization headers, email bodies, subject lines, OTPs, or recipients.
-- Never echoes user-supplied email addresses in validation error messages.
-- Rejects header-injection attempts (CR/LF in addresses, sender name, or subject).
-- Safe timeout handling and no automatic duplicate resends (retries=False).
+- Never logs API keys, authorization headers, email bodies, subject lines, OTPs,
+  recipients, or raw provider responses.
+- Never echoes user-supplied email addresses or invalid values in validation errors.
+- Rejects header-injection attempts (CR/LF and control characters) in all environments.
+- Thread-scoped Resend credentials and timeouts without global `resend.api_key` mutation.
 """
 
-import json
 import logging
-import math
 import os
-import re
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Union
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from flask import current_app, has_app_context
+import requests
 import resend
 import resend.exceptions
-import urllib3
-import urllib3.exceptions
 
-from app.config import Config
+from app.config import (
+    ConfigurationError,
+    DEFAULT_EMAIL_TIMEOUT_SECONDS,
+    has_crlf_or_control_chars,
+    is_resend_sandbox_sender,
+    is_valid_email_syntax,
+    parse_timeout_setting,
+    resolve_environment,
+    validate_sender_display_name,
+)
 
 logger = logging.getLogger(__name__)
 
-# Module-level lock for thread-safe Resend SDK credential application and dispatch
+# Module-level lock protecting one-time HTTP client installation only (never held across I/O)
 _sdk_lock = threading.Lock()
-
-# Standard project email validation regex (compatible with verification_service and staff_provisioning_service)
-EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-# Shared HTTP connection pool for REST API integrations with retries disabled
-# to prevent duplicate transactional email dispatches.
-_http_pool = urllib3.PoolManager(
-    timeout=urllib3.Timeout(connect=5.0, read=10.0),
-    retries=False,
-)
+# Thread-local credential/timeout context so concurrent Resend calls never cross-contaminate
+_resend_ctx = threading.local()
 
 
 class EmailDeliveryError(Exception):
@@ -71,21 +72,105 @@ class EmailConfigurationError(EmailDeliveryError, ValueError):
 
 
 @dataclass(frozen=True)
-class SendlibertyConfig:
-    """Encapsulates validated Sendliberty configuration values."""
-    api_key: str
-    from_email: str
-    from_name: Optional[str]
-    api_url: str = "https://sendliberty.com/api/send"
-    timeout: float = 10.0
-
-
-@dataclass(frozen=True)
 class ResendConfig:
     """Encapsulates validated Resend configuration values."""
     api_key: str
     from_email: str
     from_name: Optional[str]
+    reply_to: Optional[str] = None
+    timeout: float = DEFAULT_EMAIL_TIMEOUT_SECONDS
+
+
+class _ThreadScopedResendClient(resend.RequestsClient):
+    """
+    Resend SDK HTTPClient overriding authorization credentials and timeout per
+    calling thread without holding a global lock during network I/O.
+    """
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        json: Optional[Union[Dict[str, object], List[object]]] = None,
+        files: Optional[Dict[str, Any]] = None,
+        data: Optional[Dict[str, str]] = None,
+    ) -> Tuple[bytes, int, Mapping[str, str]]:
+        thread_api_key = getattr(_resend_ctx, "api_key", None)
+        thread_timeout = getattr(_resend_ctx, "timeout", None)
+        effective_headers = {
+            k: v
+            for k, v in (dict(headers) if headers is not None else {}).items()
+            if not (isinstance(k, str) and k.lower() == "authorization")
+        }
+        if thread_api_key:
+            effective_headers["Authorization"] = f"Bearer {thread_api_key}"
+        elif headers is not None:
+            for k, v in dict(headers).items():
+                if isinstance(k, str) and k.lower() == "authorization":
+                    effective_headers[k] = v
+        effective_timeout = (
+            thread_timeout if thread_timeout is not None else self._timeout
+        )
+        _resend_ctx.last_transport_exception = None
+        # resend.RequestsClient only stores `self._timeout` and delegates to
+        # stateless `requests.request(...)`, so per-call instances need no teardown.
+        try:
+            return resend.RequestsClient(timeout=effective_timeout).request(
+                method=method,
+                url=url,
+                headers=effective_headers,
+                json=json,
+                files=files,
+                data=data,
+            )
+        except RuntimeError as exc:
+            # RequestsClient wraps requests.RequestException into RuntimeError(...) from e;
+            # resend.Request then wraps that into ResendError without __cause__, so preserve it here.
+            if isinstance(exc.__cause__, (requests.exceptions.RequestException, TimeoutError)):
+                _resend_ctx.last_transport_exception = exc.__cause__
+            raise
+        except (requests.exceptions.RequestException, TimeoutError) as exc:
+            _resend_ctx.last_transport_exception = exc
+            raise
+
+
+_thread_scoped_resend_client = _ThreadScopedResendClient(
+    timeout=DEFAULT_EMAIL_TIMEOUT_SECONDS
+)
+
+
+def _ensure_thread_scoped_resend_client() -> None:
+    """
+    Ensures the Resend SDK uses `_thread_scoped_resend_client` so thread-local
+    API keys and timeouts cannot be silently bypassed.
+
+    Installs `_thread_scoped_resend_client` when `resend.default_http_client` is
+    unset or is the default `resend.RequestsClient`. Raises `EmailConfigurationError`
+    if an unsupported preconfigured client would bypass thread-scoped credentials
+    or timeout handling.
+    """
+    with _sdk_lock:
+        current_client = resend.default_http_client
+        if isinstance(current_client, _ThreadScopedResendClient):
+            return
+        if current_client is None or type(current_client) is resend.RequestsClient:
+            resend.default_http_client = _thread_scoped_resend_client
+            return
+        logger.error(
+            "Unsupported Resend HTTP client configured: %s",
+            type(current_client).__name__,
+        )
+        raise EmailConfigurationError("Unsupported Resend HTTP client configuration.")
+
+
+def _is_unset_config_value(val: Any) -> bool:
+    """Returns True only for None or plain blank whitespace (never hides CR/LF or non-strings)."""
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return not has_crlf_or_control_chars(val) and val.strip() == ""
+    return False
 
 
 def _get_config_value(key: str, default: Any = None) -> Any:
@@ -93,47 +178,49 @@ def _get_config_value(key: str, default: Any = None) -> Any:
     Retrieves configuration values with the following precedence:
     1. Flask application config (current_app.config) if inside an active application context
     2. Environment variable (os.environ)
-    3. Project Config class attributes (app.config.Config)
-    4. Fallback default
-    Empty strings or whitespace-only strings are treated as unset.
+    3. Fallback default
+    Plain whitespace-only strings are treated as unset, while non-strings and strings
+    containing CR/LF or control characters are returned so callers reject them cleanly.
     """
     if has_app_context():
         try:
             val = current_app.config.get(key)
-            if val is not None and str(val).strip() != "":
+            if not _is_unset_config_value(val):
                 return val
         except Exception:
             pass
 
     env_val = os.getenv(key)
-    if env_val is not None and str(env_val).strip() != "":
+    if not _is_unset_config_value(env_val):
         return env_val
-
-    attr_val = getattr(Config, key, None)
-    if attr_val is not None and str(attr_val).strip() != "":
-        return attr_val
 
     return default
 
 
 def _validate_email_address(address: Any, field_name: str) -> str:
     """
-    Validates an email address against structural and security constraints:
-    - Rejects None, non-string, or empty/whitespace values.
-    - Rejects CR and LF characters to prevent header injection.
-    - Validates format via EMAIL_REGEX (preserving valid internationalized addresses).
-    - Enforces max length of 255 characters.
-    - Never echoes user-supplied address in the exception message to prevent enumeration or log leaks.
+    Validates an email address against shared structural and security constraints:
+    - Rejects None, non-string types, and empty/whitespace values.
+    - Rejects CR/LF and control characters anywhere in the raw value (all environments).
+    - Reuses `is_valid_email_syntax()` from `app.config`.
+    - Never echoes user-supplied address in the exception message.
     """
-    if not address or not isinstance(address, str) or not address.strip():
+    if address is None:
         raise EmailConfigurationError(f"{field_name} is required.")
+    if not isinstance(address, str):
+        raise EmailConfigurationError(f"A valid {field_name.lower()} is required.")
+    if has_crlf_or_control_chars(address):
+        raise EmailConfigurationError(
+            f"{field_name} must not contain newline or carriage return characters."
+            if ("\r" in address or "\n" in address)
+            else f"{field_name} must not contain control characters."
+        )
 
     clean_addr = address.strip()
+    if not clean_addr:
+        raise EmailConfigurationError(f"{field_name} is required.")
 
-    if "\r" in clean_addr or "\n" in clean_addr:
-        raise EmailConfigurationError(f"{field_name} must not contain newline or carriage return characters.")
-
-    if not EMAIL_REGEX.match(clean_addr) or len(clean_addr) > 255:
+    if not is_valid_email_syntax(clean_addr):
         raise EmailConfigurationError(f"A valid {field_name.lower()} is required.")
 
     return clean_addr
@@ -143,243 +230,131 @@ def _validate_subject(subject: Any) -> str:
     """
     Validates an email subject:
     - Rejects None, non-string, or whitespace-only strings.
-    - Rejects CR and LF characters to prevent header injection.
+    - Rejects CR/LF and control characters anywhere in the raw subject.
     """
-    if not subject or not isinstance(subject, str) or not subject.strip():
+    if subject is None or not isinstance(subject, str):
         raise EmailConfigurationError("Email subject is required.")
+    if has_crlf_or_control_chars(subject):
+        raise EmailConfigurationError(
+            "Email subject must not contain newline or carriage return characters."
+            if ("\r" in subject or "\n" in subject)
+            else "Email subject must not contain control characters."
+        )
     clean_subj = subject.strip()
-    if "\r" in clean_subj or "\n" in clean_subj:
-        raise EmailConfigurationError("Email subject must not contain newline or carriage return characters.")
+    if not clean_subj:
+        raise EmailConfigurationError("Email subject is required.")
     return clean_subj
 
 
 def _validate_sender_name(name: Any) -> Optional[str]:
     """
-    Validates a sender display name:
-    - Rejects CR and LF characters to prevent header injection.
-    - Returns None if unset or whitespace-only.
+    Validates a sender display name using the shared `validate_sender_display_name()`
+    helper in `app.config`, translating ConfigurationError to EmailConfigurationError.
     """
-    if name is None:
-        return None
-    clean_name = str(name).strip()
-    if not clean_name:
-        return None
-    if "\r" in clean_name or "\n" in clean_name:
-        raise EmailConfigurationError("Sender display name must not contain newline or carriage return characters.")
-    return clean_name
-
-
-def _validate_sendliberty_url(url: Any) -> str:
-    """
-    Validates the Sendliberty endpoint destination URL:
-    - Rejects control characters, whitespace, and newline characters to prevent injection.
-    - Catches malformed URLs, non-integer or out-of-range ports, and syntax errors during parsing.
-    - Rejects embedded user credentials (user:pass@host).
-    - Requires https scheme (http is permitted only when development or testing is explicitly established).
-    - An unset or unknown environment strictly defaults to production-safe HTTPS validation.
-    - Rejects unexpected/non-standard ports in production.
-    - Restricts host to sendliberty.com (or subdomains), localhost, 127.0.0.1, or testserver.
-    - Defaults to 'https://sendliberty.com/api/send' when unset.
-    """
-    if not url or not isinstance(url, str) or not url.strip():
-        return "https://sendliberty.com/api/send"
-    clean_url = url.strip()
-    if any(ord(c) < 32 or ord(c) == 127 for c in clean_url):
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must not contain control characters or newline characters.")
-
     try:
-        parsed = urlparse(clean_url)
-        port = parsed.port
-        scheme = (parsed.scheme or "").lower()
-        netloc = (parsed.netloc or "").lower()
-        host = (parsed.hostname or "").lower()
-    except ValueError:
-        raise EmailConfigurationError("SENDLIBERTY_API_URL contains a malformed port or URL structure.") from None
-
-    if not scheme or not netloc or not host:
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must be a valid URL with scheme and host.")
-
-    if parsed.username or parsed.password:
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must not contain embedded user credentials.")
-
-    # Determine whether development or testing is explicitly established via ACADEMIXHIVE_ENV
-    # (with Flask standard FLASK_ENV / ENV fallback).
-    # An unset, empty, or unknown environment strictly defaults to production-safe HTTPS validation.
-    env_var = None
-    for key in ("ACADEMIXHIVE_ENV", "FLASK_ENV", "ENV"):
-        candidate = os.getenv(key)
-        if candidate is not None and str(candidate).strip() != "":
-            env_var = candidate
-            break
-    clean_env_var = str(env_var).strip().lower() if env_var is not None else None
-
-    # Check explicit app configuration if running inside an active app context
-    app_env = None
-    is_testing_app = False
-    if has_app_context():
-        try:
-            app_env_raw = current_app.config.get("ACADEMIXHIVE_ENV")
-            if app_env_raw is not None and str(app_env_raw).strip() != "":
-                app_env = str(app_env_raw).strip().lower()
-            is_testing_app = bool(current_app.config.get("TESTING"))
-        except Exception:
-            pass
-
-    # Explicit production setting always takes precedence
-    if clean_env_var in ("production", "prod") or app_env in ("production", "prod"):
-        is_non_prod = False
-    elif clean_env_var in ("development", "dev", "testing", "test"):
-        # Explicitly established development/testing via environment variable
-        is_non_prod = True
-    elif is_testing_app:
-        # Explicitly established via Flask testing flag
-        is_non_prod = True
-    else:
-        # Unset, empty, or unknown environment (e.g. 'staging', 'custom', or missing ACADEMIXHIVE_ENV)
-        # Strictly defaults to production-safe HTTPS validation.
-        is_non_prod = False
-
-    if scheme not in ("https", "http"):
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must use https (or http in local testing).")
-
-    if scheme == "http" and not is_non_prod:
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must use https scheme in production.")
-
-    if not is_non_prod and port not in (None, 443):
-        raise EmailConfigurationError("SENDLIBERTY_API_URL must not specify non-standard ports in production.")
-
-    allowed_hosts = {"sendliberty.com", "www.sendliberty.com"}
-    if is_non_prod:
-        allowed_hosts.update({"localhost", "127.0.0.1", "testserver"})
-
-    if host not in allowed_hosts and not host.endswith(".sendliberty.com"):
-        raise EmailConfigurationError(
-            f"SENDLIBERTY_API_URL host '{host}' is not a trusted Sendliberty API host."
-        )
-
-    return clean_url
+        return validate_sender_display_name(name, var_name="Sender display name (RESEND_FROM_NAME)")
+    except ConfigurationError as ce:
+        msg = str(ce)
+        if "CR/LF" in msg:
+            raise EmailConfigurationError(
+                "Sender display name must not contain newline or carriage return characters."
+            ) from None
+        raise EmailConfigurationError(msg) from None
 
 
-def _validate_timeout(raw_timeout: Any) -> float:
+def _validate_timeout(raw_timeout: Any, var_name: str = "RESEND_TIMEOUT") -> float:
     """
     Validates the request timeout:
     - Accepts positive, finite floats/integers.
     - Enforces a sensible maximum (60.0 seconds) to prevent hung requests.
     - Defaults to 10.0 seconds if unset.
     """
-    if raw_timeout is None:
-        return 10.0
     try:
-        val = float(raw_timeout)
-    except (ValueError, TypeError):
-        raise EmailConfigurationError("SENDLIBERTY_TIMEOUT must be a positive, finite number.")
-
-    if val <= 0 or not math.isfinite(val):
-        raise EmailConfigurationError("SENDLIBERTY_TIMEOUT must be a positive, finite number.")
-    if val > 60.0:
-        raise EmailConfigurationError("SENDLIBERTY_TIMEOUT cannot exceed 60.0 seconds.")
-    return val
+        return parse_timeout_setting(
+            var_name,
+            raw_timeout,
+            default=DEFAULT_EMAIL_TIMEOUT_SECONDS,
+        )
+    except ConfigurationError as ce:
+        raise EmailConfigurationError(str(ce)) from None
 
 
-def _resolve_email_provider() -> str:
+def _is_production_runtime() -> bool:
     """
-    Resolves the active email provider based on configuration:
-    1. If EMAIL_PROVIDER is explicitly set, validates and normalizes it ('sendliberty' or 'resend').
-       Unsupported values raise EmailConfigurationError.
-    2. If EMAIL_PROVIDER is unset:
-       - If SENDLIBERTY_API_KEY is present, selects 'sendliberty'.
-       - Else if RESEND_API_KEY is present, selects 'resend'.
-       - Defaults to 'sendliberty'.
+    Determines whether the runtime environment is production:
+    1. When a Flask application context exists, normalized
+       `current_app.config["ACADEMIXHIVE_ENV"]` is authoritative.
+       If unset/blank in app config while `TESTING is True`, returns False.
+    2. Outside an app context (or if unset on app config), uses
+       `resolve_environment()` (`ACADEMIXHIVE_ENV` only; conflicting
+       `FLASK_ENV` / `ENV` cannot override the resolved environment).
     """
-    raw_provider = _get_config_value("EMAIL_PROVIDER")
-    if raw_provider is not None and str(raw_provider).strip() != "":
-        clean = str(raw_provider).strip().lower()
-        if clean not in ("sendliberty", "resend"):
-            raise EmailConfigurationError(
-                f"Unsupported EMAIL_PROVIDER '{clean}'. Supported providers are: 'sendliberty', 'resend'."
-            )
-        return clean
+    if has_app_context():
+        try:
+            raw_app_env = current_app.config.get("ACADEMIXHIVE_ENV")
+            if raw_app_env is not None and str(raw_app_env).strip() != "":
+                try:
+                    return resolve_environment(str(raw_app_env)) == "production"
+                except ConfigurationError as ce:
+                    raise EmailConfigurationError(str(ce)) from None
+            if current_app.config.get("TESTING") is True:
+                return False
+        except EmailConfigurationError:
+            raise
+        except Exception:
+            pass
 
-    # Fallback to key-based auto-detection if EMAIL_PROVIDER is not set
-    if _get_config_value("SENDLIBERTY_API_KEY"):
-        return "sendliberty"
-    if _get_config_value("RESEND_API_KEY"):
-        return "resend"
-
-    return "sendliberty"
-
-
-def _load_sendliberty_config() -> SendlibertyConfig:
-    """
-    Loads, sanitizes, and strictly validates all required Sendliberty settings from
-    application configuration or environment variables.
-    Precedence for sender settings:
-    - SENDLIBERTY_FROM_EMAIL takes precedence over legacy EMAIL_FROM.
-    - SENDLIBERTY_FROM_NAME takes precedence over legacy EMAIL_FROM_NAME.
-    An empty new setting does not shadow a valid legacy setting.
-    """
-    api_key = _get_config_value("SENDLIBERTY_API_KEY")
-    if not api_key or not str(api_key).strip():
-        raise EmailConfigurationError("SENDLIBERTY_API_KEY configuration is required.")
-    api_key = str(api_key).strip()
-
-    # Sender email: SENDLIBERTY_FROM_EMAIL fallback to legacy EMAIL_FROM
-    raw_from_email = _get_config_value("SENDLIBERTY_FROM_EMAIL") or _get_config_value("EMAIL_FROM")
-    from_email = _validate_email_address(raw_from_email, "Sender email (SENDLIBERTY_FROM_EMAIL or EMAIL_FROM)")
-
-    # Sender name: SENDLIBERTY_FROM_NAME fallback to legacy EMAIL_FROM_NAME
-    raw_from_name = _get_config_value("SENDLIBERTY_FROM_NAME") or _get_config_value("EMAIL_FROM_NAME")
-    from_name = _validate_sender_name(raw_from_name)
-
-    raw_url = _get_config_value("SENDLIBERTY_API_URL", "https://sendliberty.com/api/send")
-    api_url = _validate_sendliberty_url(raw_url)
-
-    raw_timeout = _get_config_value("SENDLIBERTY_TIMEOUT", 10.0)
-    timeout = _validate_timeout(raw_timeout)
-
-    return SendlibertyConfig(
-        api_key=api_key,
-        from_email=from_email,
-        from_name=from_name,
-        api_url=api_url,
-        timeout=timeout,
-    )
+    try:
+        return resolve_environment() == "production"
+    except ConfigurationError as ce:
+        raise EmailConfigurationError(str(ce)) from None
 
 
 def _load_resend_config() -> ResendConfig:
     """
     Loads, sanitizes, and strictly validates all required Resend settings from
-    application configuration or environment variables.
-    Precedence for sender settings:
-    - RESEND_FROM_EMAIL takes precedence over legacy EMAIL_FROM.
-    - RESEND_FROM_NAME takes precedence over legacy EMAIL_FROM_NAME.
-    An empty new setting does not shadow a valid legacy setting.
+    application configuration or environment variables using RESEND_* settings.
     """
-    api_key = _get_config_value("RESEND_API_KEY")
-    if not api_key or not str(api_key).strip():
+    raw_api_key = _get_config_value("RESEND_API_KEY")
+    if raw_api_key is None:
         raise EmailConfigurationError("RESEND_API_KEY configuration is required.")
-    api_key = str(api_key).strip()
+    if not isinstance(raw_api_key, str) or has_crlf_or_control_chars(raw_api_key) or not raw_api_key.strip():
+        raise EmailConfigurationError("RESEND_API_KEY configuration is required.")
+    api_key = raw_api_key.strip()
 
-    # Sender email: RESEND_FROM_EMAIL fallback to legacy EMAIL_FROM
-    raw_from_email = _get_config_value("RESEND_FROM_EMAIL") or _get_config_value("EMAIL_FROM")
-    from_email = _validate_email_address(raw_from_email, "Sender email (RESEND_FROM_EMAIL or EMAIL_FROM)")
+    raw_from_email = _get_config_value("RESEND_FROM_EMAIL")
+    from_email = _validate_email_address(raw_from_email, "Sender email (RESEND_FROM_EMAIL)")
+    if _is_production_runtime() and is_resend_sandbox_sender(from_email):
+        raise EmailConfigurationError(
+            "Resend sandbox sender address is not permitted in production. Configure a verified sending domain."
+        )
 
-    # Sender name: RESEND_FROM_NAME fallback to legacy EMAIL_FROM_NAME
-    raw_from_name = _get_config_value("RESEND_FROM_NAME") or _get_config_value("EMAIL_FROM_NAME")
+    raw_from_name = _get_config_value("RESEND_FROM_NAME")
     from_name = _validate_sender_name(raw_from_name)
+
+    raw_reply_to = _get_config_value("RESEND_REPLY_TO")
+    reply_to = (
+        _validate_email_address(raw_reply_to, "Reply-to email (RESEND_REPLY_TO)")
+        if raw_reply_to is not None
+        else None
+    )
+
+    raw_timeout = _get_config_value("RESEND_TIMEOUT", DEFAULT_EMAIL_TIMEOUT_SECONDS)
+    timeout = _validate_timeout(raw_timeout, "RESEND_TIMEOUT")
 
     return ResendConfig(
         api_key=api_key,
         from_email=from_email,
         from_name=from_name,
+        reply_to=reply_to,
+        timeout=timeout,
     )
 
 
-def _format_sender(config: Union[SendlibertyConfig, ResendConfig]) -> str:
+def _format_sender(config: ResendConfig) -> str:
     """
     Formats the sender address with a quoted display name if configured
-    (e.g. '"AcademixHive" <sender@example.com>'), adhering to Sendliberty's
-    documented Basic Send contract and RFC 5322 quoted-string syntax.
+    (e.g. '"AcademixHive" <sender@example.com>'), adhering to RFC 5322 quoted-string syntax.
     Preserves the bare email address format when display name is omitted.
     """
     if config.from_name:
@@ -411,142 +386,24 @@ def _extract_resend_message_id(resp: Any) -> Optional[str]:
     return None
 
 
-def _send_via_sendliberty(
-    to_email: str,
-    subject: str,
-    text_body: str,
-    html_body: Optional[str],
-    config: SendlibertyConfig,
-    http_client: Optional[Any] = None,
-) -> bool:
-    """
-    Internal transport handler executing transactional email dispatch via Sendliberty REST API:
-    1. Prepares parameters (from, to, subject, text, optional html).
-    2. Builds headers (Authorization: Bearer <SENDLIBERTY_API_KEY>, Content-Type, Accept).
-    3. Dispatches via HTTP POST using urllib3 PoolManager with retries disabled.
-    4. Validates that the provider accepted the email (HTTP 200/201 and message identifier / success confirmation).
-    5. Translates HTTP and network failures into EmailDeliveryError without leaking credentials or sensitive data.
-    """
-    logger.info("Dispatching email via Sendliberty provider.")
-
-    payload: Dict[str, Any] = {
-        "from": _format_sender(config),
-        "to": to_email,
-        "subject": subject,
-        "text": text_body,
-    }
-    if html_body:
-        payload["html"] = html_body
-
-    headers = {
-        "Authorization": f"Bearer {config.api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "AcademixHive-Academic-Portal/1.0",
-    }
-
-    client = http_client if http_client is not None else _http_pool
-    encoded_body = json.dumps(payload).encode("utf-8")
-
+def _parse_resend_status_code(error: Any) -> Optional[int]:
+    raw_code = getattr(error, "code", None)
+    if raw_code is None or isinstance(raw_code, bool):
+        return None
     try:
-        response = client.request(
-            "POST",
-            config.api_url,
-            body=encoded_body,
-            headers=headers,
-            timeout=config.timeout,
-            retries=False,
-        )
-    except (urllib3.exceptions.TimeoutError, TimeoutError):
-        logger.error("Sendliberty request timed out after %.1f seconds.", config.timeout)
-        raise EmailDeliveryError("Email delivery timed out.") from None
-    except (urllib3.exceptions.HTTPError, OSError) as e:
-        logger.error("Sendliberty network/transport error: %s", type(e).__name__)
-        raise EmailDeliveryError("Email delivery failed at transport level.") from None
-    except Exception as e:
-        logger.error("Unexpected error during Sendliberty dispatch: %s", type(e).__name__)
-        raise EmailDeliveryError("Email delivery failed.") from None
+        return int(str(raw_code).strip())
+    except (ValueError, TypeError):
+        return None
 
-    status = getattr(response, "status", None)
-    if status is None and hasattr(response, "status_code"):
-        status = response.status_code
 
-    if status == 401:
-        logger.error("Sendliberty authentication failed: API key rejected (HTTP 401).")
-        raise EmailDeliveryError("Email delivery failed: authentication rejected.")
-
-    if status == 403:
-        logger.error("Sendliberty authorization failed: sender not authorized or forbidden (HTTP 403).")
-        raise EmailDeliveryError("Email delivery failed: sender authorization rejected.")
-
-    if status == 429:
-        retry_after = None
-        if hasattr(response, "headers") and response.headers:
-            retry_after = response.headers.get("Retry-After")
-        logger.error("Sendliberty rate limit exceeded (HTTP 429). Retry-After: %s", retry_after)
-        raise EmailDeliveryError("Email delivery rate limit exceeded.")
-
-    if status and 400 <= status < 500:
-        logger.error("Sendliberty client error: HTTP %d", status)
-        raise EmailDeliveryError("Email delivery failed.")
-
-    if status and status >= 500:
-        logger.error("Sendliberty service/upstream error: HTTP %d", status)
-        raise EmailDeliveryError("Email delivery failed.")
-
-    if not (status and 200 <= status < 300):
-        logger.error("Sendliberty returned unexpected HTTP status: %s", status)
-        raise EmailDeliveryError("Email delivery failed: unexpected provider status.")
-
-    raw_data = getattr(response, "data", b"")
-    if isinstance(raw_data, (bytes, bytearray)):
-        raw_text = raw_data.decode("utf-8", errors="replace")
-    else:
-        raw_text = str(raw_data)
-
-    if not raw_text.strip():
-        logger.error("Sendliberty returned an empty response body.")
-        raise EmailDeliveryError("Email delivery failed: provider returned an empty response.")
-
-    try:
-        data = json.loads(raw_text)
-    except Exception:
-        logger.error("Sendliberty response was not valid JSON.")
-        raise EmailDeliveryError("Email delivery failed: provider response was malformed.")
-
-    if not isinstance(data, dict):
-        logger.error("Sendliberty returned non-dictionary JSON response: %s", type(data).__name__)
-        raise EmailDeliveryError("Email delivery failed: unexpected response format.")
-
-    if (
-        data.get("success") is False
-        or data.get("error")
-        or data.get("errors")
-        or data.get("status") in ("error", "failed")
-    ):
-        err_field = data.get("error") or data.get("errors")
-        logger.error(
-            "Sendliberty reported failure in response body: %s",
-            type(err_field).__name__ if err_field else "success=False",
-        )
-        raise EmailDeliveryError("Email delivery failed.")
-
-    # A 2xx status with a valid JSON dictionary from Sendliberty indicates acceptance.
-    # While some responses include an 'id', 'messageId', or 'batchId',
-    # Sendliberty documentation does not require a message ID in the response.
-    msg_id = (
-        data.get("id")
-        or data.get("messageId")
-        or data.get("message_id")
-        or data.get("batchId")
-    )
-
-    if msg_id and isinstance(msg_id, str) and msg_id.strip():
-        logger.info("Email accepted for delivery by Sendliberty provider.")
-    else:
-        logger.info("Email accepted for delivery by Sendliberty provider.")
-
-    return True
+def _extract_retry_after(error: Any) -> Optional[str]:
+    headers = getattr(error, "headers", None)
+    if not isinstance(headers, dict):
+        return None
+    for k, v in headers.items():
+        if isinstance(k, str) and k.lower() == "retry-after":
+            return str(v)
+    return None
 
 
 def _send_via_resend(
@@ -555,13 +412,16 @@ def _send_via_resend(
     text_body: str,
     html_body: Optional[str],
     config: ResendConfig,
+    reply_to: Optional[str] = None,
 ) -> bool:
     """
     Internal transport handler executing email dispatch via Resend API:
-    1. Prepares parameters (from, to, subject, text, optional html).
-    2. Synchronizes SDK credential setup and API dispatch with _sdk_lock.
+    1. Prepares parameters (from, to, subject, text, optional html, optional reply_to).
+    2. Sets brief thread-scoped HTTP client & credentials without holding any global
+       lock across network I/O, preventing cross-thread credential/timeout leakage.
     3. Validates that the provider accepted the email and returned a valid message ID.
-    4. Translates SDK failures into EmailDeliveryError without leaking credentials or sensitive data.
+    4. Translates SDK failures (401/403/429/timeout/network/provider) into
+       EmailDeliveryError without leaking credentials or sensitive data.
     """
     logger.info("Dispatching email via Resend provider.")
 
@@ -573,11 +433,23 @@ def _send_via_resend(
     }
     if html_body:
         params["html"] = html_body
+    # reply_to=None inherits config.reply_to; reply_to="" explicitly suppresses it.
+    if reply_to is None:
+        effective_reply_to = config.reply_to
+    elif reply_to == "":
+        effective_reply_to = None
+    else:
+        effective_reply_to = reply_to
+    if effective_reply_to:
+        params["reply_to"] = effective_reply_to
 
     try:
-        with _sdk_lock:
-            resend.api_key = config.api_key
-            resp = resend.Emails.send(params)
+        _ensure_thread_scoped_resend_client()
+        _resend_ctx.api_key = config.api_key
+        _resend_ctx.timeout = config.timeout
+        _resend_ctx.last_transport_exception = None
+
+        resp = resend.Emails.send(params)
 
         msg_id = _extract_resend_message_id(resp)
         if not msg_id:
@@ -587,16 +459,78 @@ def _send_via_resend(
         logger.info("Email accepted for delivery by Resend provider.")
         return True
 
-    except EmailDeliveryError:
+    except (EmailConfigurationError, EmailDeliveryError):
         raise
+    except (TimeoutError, requests.exceptions.Timeout):
+        logger.error("Resend request timed out after %.1f seconds.", config.timeout)
+        raise EmailDeliveryError("Email delivery timed out.") from None
     except resend.exceptions.ResendError as e:
         err_type = getattr(e, "error_type", None) or type(e).__name__
-        code = getattr(e, "code", None)
-        logger.error("Resend delivery failed with provider error: type=%s, code=%s", err_type, code)
+        status_code = _parse_resend_status_code(e)
+
+        if status_code == 401:
+            logger.error("Resend authentication failed: API key rejected (HTTP 401, type=%s).", err_type)
+            raise EmailDeliveryError("Email delivery failed: authentication rejected.") from None
+
+        if status_code == 403:
+            logger.error("Resend authorization failed: sender or API key forbidden (HTTP 403, type=%s).", err_type)
+            raise EmailDeliveryError("Email delivery failed: sender authorization rejected.") from None
+
+        if status_code == 429 or isinstance(e, resend.exceptions.RateLimitError):
+            retry_after = _extract_retry_after(e)
+            logger.error(
+                "Resend rate limit exceeded (HTTP 429, type=%s). Retry-After: %s",
+                err_type,
+                retry_after,
+            )
+            raise EmailDeliveryError("Email delivery rate limit exceeded.") from None
+
+        if err_type == "HttpClientError":
+            last_exc = getattr(_resend_ctx, "last_transport_exception", None)
+            if isinstance(last_exc, (requests.exceptions.Timeout, TimeoutError)):
+                logger.error("Resend request timed out after %.1f seconds.", config.timeout)
+                raise EmailDeliveryError("Email delivery timed out.") from None
+            if isinstance(last_exc, requests.exceptions.RequestException):
+                logger.error(
+                    "Resend network/transport error (type=%s, cause=%s).",
+                    err_type,
+                    type(last_exc).__name__,
+                )
+                raise EmailDeliveryError("Email delivery failed at transport level.") from None
+            raw_msg = str(getattr(e, "message", "") or e).lower()
+            if any(token in raw_msg for token in ("timeout", "timed out", "time out", "connecttimeout", "readtimeout")):
+                logger.error("Resend request timed out after %.1f seconds.", config.timeout)
+                raise EmailDeliveryError("Email delivery timed out.") from None
+            logger.error("Resend network/transport error (type=%s).", err_type)
+            raise EmailDeliveryError("Email delivery failed at transport level.") from None
+
+        if status_code is not None and 400 <= status_code < 500:
+            logger.error("Resend client error: HTTP %d, type=%s", status_code, err_type)
+            raise EmailDeliveryError("Email delivery failed.") from None
+
+        if status_code is not None and status_code >= 500:
+            logger.error("Resend service/upstream error: HTTP %d, type=%s", status_code, err_type)
+            raise EmailDeliveryError("Email delivery failed.") from None
+
+        logger.error("Resend delivery failed with provider error: type=%s, code=%s", err_type, status_code)
         raise EmailDeliveryError("Email delivery failed.") from None
+    except OSError as e:
+        logger.error("Resend network/transport error: %s", type(e).__name__)
+        raise EmailDeliveryError("Email delivery failed at transport level.") from None
     except Exception as e:
-        logger.error("Resend delivery failed with transport error: %s", type(e).__name__)
+        cause = getattr(e, "__cause__", None)
+        if isinstance(cause, (TimeoutError, requests.exceptions.Timeout)):
+            logger.error("Resend request timed out after %.1f seconds.", config.timeout)
+            raise EmailDeliveryError("Email delivery timed out.") from None
+        if isinstance(cause, (requests.exceptions.RequestException, OSError)):
+            logger.error("Resend network/transport error (cause=%s).", type(cause).__name__)
+            raise EmailDeliveryError("Email delivery failed at transport level.") from None
+        logger.error("Resend delivery failed with unexpected transport error: %s", type(e).__name__)
         raise EmailDeliveryError("Email delivery failed.") from None
+    finally:
+        _resend_ctx.api_key = None
+        _resend_ctx.timeout = None
+        _resend_ctx.last_transport_exception = None
 
 
 def send_email(
@@ -606,13 +540,13 @@ def send_email(
     html_body: Optional[str] = None,
     *,
     recipient: Optional[str] = None,
+    reply_to: Optional[str] = None,
     **kwargs: Any,
 ) -> bool:
     """
-    Public, provider-neutral email sending interface for AcademixHive.
+    Public transactional email sending interface for AcademixHive.
 
-    Dispatches an email to the specified recipient using the configured provider
-    (Sendliberty REST API by default, or Resend API if configured).
+    Dispatches an email to the specified recipient via the Resend API.
 
     Security Guarantees:
     - Never logs recipient addresses, subject lines, bodies, OTPs, or API keys.
@@ -630,8 +564,10 @@ def send_email(
     :param to_email: Recipient email address
     :param subject: Email subject line
     :param text_body: Plain-text email body (always required)
-    :param html_body: Optional HTML email body
+    :param html_body: Optional HTML email body (must be None or str)
     :param recipient: Keyword-only recipient email alias (for caller compatibility)
+    :param reply_to: Optional per-message reply-to override (`None` inherits `RESEND_REPLY_TO`,
+        empty/blank string explicitly suppresses configured `RESEND_REPLY_TO`)
     :return: True if accepted by the provider for delivery
     :raises EmailConfigurationError: If required configuration or parameters are missing/invalid
     :raises EmailDeliveryError: If transmission fails at the transport level
@@ -641,47 +577,71 @@ def send_email(
         unexpected = ", ".join(sorted(kwargs.keys()))
         raise EmailConfigurationError(f"Unsupported keyword argument(s): {unexpected}")
 
-    # Recipient argument resolution and conflict detection
-    if to_email is not None and recipient is not None:
-        clean_to = str(to_email).strip().lower()
-        clean_rec = str(recipient).strip().lower()
-        if clean_to != clean_rec:
+    # Recipient argument resolution and conflict detection (validate types before comparison)
+    clean_to_input = (
+        _validate_email_address(to_email, "Recipient email (to_email)")
+        if to_email is not None
+        else None
+    )
+    clean_recipient_input = (
+        _validate_email_address(recipient, "Recipient email (to_email)")
+        if recipient is not None
+        else None
+    )
+    if clean_to_input is not None and clean_recipient_input is not None:
+        if clean_to_input.lower() != clean_recipient_input.lower():
             raise EmailConfigurationError("Conflicting recipient arguments provided (to_email and recipient).")
 
-    target_email = to_email if to_email is not None else recipient
-    clean_to_email = _validate_email_address(target_email, "Recipient email (to_email)")
+    clean_to_email = (
+        clean_to_input
+        if clean_to_input is not None
+        else _validate_email_address(clean_recipient_input, "Recipient email (to_email)")
+    )
 
     # Subject validation
     clean_subject = _validate_subject(subject)
 
     # Plain-text body validation
-    if not text_body or not isinstance(text_body, str) or not text_body.strip():
+    if text_body is None or not isinstance(text_body, str) or "\x00" in text_body or not text_body.strip():
         raise EmailConfigurationError("Email plain-text body (text_body) is required.")
     clean_text_body = text_body.strip()
 
-    # HTML body normalization
-    clean_html_body = html_body.strip() if html_body and isinstance(html_body, str) and html_body.strip() else None
-
-    # Configuration loading and provider selection
-    provider = _resolve_email_provider()
-
-    if provider == "sendliberty":
-        sl_config = _load_sendliberty_config()
-        return _send_via_sendliberty(
-            to_email=clean_to_email,
-            subject=clean_subject,
-            text_body=clean_text_body,
-            html_body=clean_html_body,
-            config=sl_config,
-        )
-    elif provider == "resend":
-        resend_config = _load_resend_config()
-        return _send_via_resend(
-            to_email=clean_to_email,
-            subject=clean_subject,
-            text_body=clean_text_body,
-            html_body=clean_html_body,
-            config=resend_config,
-        )
+    # HTML body validation (must be None or str; blank strings omit HTML cleanly)
+    if html_body is None:
+        clean_html_body = None
+    elif not isinstance(html_body, str):
+        raise EmailConfigurationError("Email HTML body (html_body) must be a string.")
+    elif "\x00" in html_body:
+        raise EmailConfigurationError("Email HTML body (html_body) must not contain NUL bytes.")
     else:
-        raise EmailConfigurationError(f"Unsupported email provider: {provider}")
+        clean_html_body = html_body.strip() or None
+
+    # Reply-to validation:
+    # - None -> inherit RESEND_REPLY_TO
+    # - "" / whitespace (no CR/LF/control chars) -> explicitly suppress RESEND_REPLY_TO
+    # - non-empty string -> validate & override
+    if reply_to is None:
+        clean_reply_to: Optional[str] = None
+    elif not isinstance(reply_to, str):
+        raise EmailConfigurationError("Reply-to email (reply_to) must be a string.")
+    elif has_crlf_or_control_chars(reply_to):
+        raise EmailConfigurationError(
+            "Reply-to email (reply_to) must not contain newline or carriage return characters."
+            if ("\r" in reply_to or "\n" in reply_to)
+            else "Reply-to email (reply_to) must not contain control characters."
+        )
+    elif reply_to.strip() == "":
+        clean_reply_to = ""
+    else:
+        clean_reply_to = _validate_email_address(reply_to, "Reply-to email (reply_to)")
+
+    # Configuration loading and Resend dispatch
+    resend_config = _load_resend_config()
+    return _send_via_resend(
+        to_email=clean_to_email,
+        subject=clean_subject,
+        text_body=clean_text_body,
+        html_body=clean_html_body,
+        config=resend_config,
+        reply_to=clean_reply_to,
+    )

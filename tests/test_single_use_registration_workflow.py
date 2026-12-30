@@ -1192,6 +1192,78 @@ class TestSingleUseRegistrationWorkflow(unittest.TestCase):
             self.assertEqual(res_sub.status_code, 400)
             self.assertEqual(res_sub.get_json()["error"], expected_msg)
 
+    def test_11_applicant_otp_dynamic_expiry_and_post_commit_email_failure_logging(self):
+        """
+        Verify applicant verification email derives expiry text dynamically from
+        VERIFICATION_CODE_EXPIRES_MINUTES, approval & resend remain atomic/persisted
+        on EmailDeliveryError, and failure logs emit IDs rather than raw email PII.
+        """
+        from app.integrations.ses import EmailDeliveryError
+
+        gen = SchoolAccessCodeService.generate_access_code(self.sa_alpha, expires_in_days=7)
+        app_email = "principal_email_failure_audit@school.edu"
+
+        orig_expiry = self.app.config.get("VERIFICATION_CODE_EXPIRES_MINUTES")
+        self.app.config["VERIFICATION_CODE_EXPIRES_MINUTES"] = 20
+        try:
+            with patch("app.services.auth.verification_service.send_email") as mock_vc_send:
+                mock_vc_send.return_value = True
+                self.assertTrue(
+                    SchoolRegistrationService.send_applicant_verification_code(
+                        applicant_email=app_email,
+                        access_code=gen["code"],
+                    )
+                )
+                kwargs = mock_vc_send.call_args[1]
+                self.assertIn("20 minutes", kwargs["text_body"])
+                self.assertIn("20 minutes", kwargs["html_body"])
+        finally:
+            if orig_expiry is not None:
+                self.app.config["VERIFICATION_CODE_EXPIRES_MINUTES"] = orig_expiry
+            else:
+                self.app.config.pop("VERIFICATION_CODE_EXPIRES_MINUTES", None)
+
+        tok = self._mint_token_direct(app_email, gen["id"])
+        app_obj = SchoolRegistrationService.submit_application({
+            "school_name": "Resilience Audit Academy",
+            "school_email": "school_resilience_audit@school.edu",
+            "school_phone": "08012345678",
+            "school_address": "10 Audit Street",
+            "applicant_name": "Adaeze Obi",
+            "applicant_email": app_email,
+            "applicant_phone": "08087654321",
+            "verification_token": tok,
+            "access_code": gen["code"],
+        })
+
+        # Post-commit email failure on approve_application leaves provisioning intact & omits PII from logs
+        with patch(
+            "app.services.auth.school_registration_service.send_email",
+            side_effect=EmailDeliveryError("Email delivery rate limit exceeded."),
+        ):
+            with self.assertLogs("app.services.auth.school_registration_service", level="WARNING") as app_logs:
+                res_app = SchoolRegistrationService.approve_application(self.sa_alpha, app_obj.id)
+            self.assertTrue(res_app["approval_committed"])
+            self.assertFalse(res_app["email_sent"])
+            self.assertTrue(res_app["metadata_persisted"])
+            self.assertEqual(res_app["email_error"], "Email delivery failed.")
+            self.assertIsNotNone(res_app["school"].id)
+            self.assertIsNotNone(res_app["principal"].id)
+            log_text = " ".join(app_logs.output)
+            self.assertIn(f"application_id={app_obj.id}", log_text)
+            self.assertNotIn(app_email, log_text)
+
+            # Credential resend failure preserves password update & omits PII from logs
+            with self.assertLogs("app.services.auth.school_registration_service", level="WARNING") as res_logs:
+                res_resend = SchoolRegistrationService.resend_credentials(self.sa_alpha, app_obj.id)
+            self.assertTrue(res_resend["password_updated"])
+            self.assertFalse(res_resend["email_sent"])
+            self.assertTrue(res_resend["metadata_persisted"])
+            self.assertEqual(res_resend["email_error"], "Email delivery failed.")
+            resend_log_text = " ".join(res_logs.output)
+            self.assertIn(f"application_id={app_obj.id}", resend_log_text)
+            self.assertNotIn(app_email, resend_log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,6 @@
 import hashlib
 import html
 import logging
-import re
 import secrets
 import string
 from datetime import datetime, timezone
@@ -14,8 +13,9 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
 
+from app.config import has_crlf_or_control_chars, is_valid_email_syntax
 from app.extensions import db
-from app.integrations.ses import EmailDeliveryError, send_email
+from app.integrations.ses import EmailConfigurationError, EmailDeliveryError, send_email
 from app.models.role import Role
 from app.models.school import School
 from app.models.school_access_code import (
@@ -51,7 +51,6 @@ class SchoolRegistrationService:
     7. Issuer-only credential resend for unactivated Principal accounts.
     """
 
-    EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     ROLE_PRINCIPAL: str = "PRINCIPAL"
     DEFAULT_PAGE_SIZE: int = 20
     MAX_PAGE_SIZE: int = 100
@@ -103,29 +102,48 @@ class SchoolRegistrationService:
 
     @classmethod
     def _normalize_email(cls, email: str, field_name: str = "Email") -> str:
-        if not email or not isinstance(email, str) or not email.strip():
+        if email is None or not isinstance(email, str):
             raise ValueError(f"{field_name} is required.")
+        if has_crlf_or_control_chars(email):
+            raise ValueError(
+                f"{field_name} must not contain newline, carriage return, or control characters."
+            )
         normalized = email.strip().lower()
-        if not cls.EMAIL_REGEX.match(normalized) or len(normalized) > 255:
+        if not normalized:
+            raise ValueError(f"{field_name} is required.")
+        if not is_valid_email_syntax(normalized):
             raise ValueError(f"Valid {field_name.lower()} is required.")
         return normalized
 
     @classmethod
     def _validate_required_string(
-        cls, value: Any, field_name: str, max_length: int = 255
+        cls,
+        value: Any,
+        field_name: str,
+        max_length: int = 255,
+        allow_newlines: bool = False,
     ) -> str:
-        if not value or not isinstance(value, str) or not value.strip():
+        if value is None or not isinstance(value, str):
             raise ValueError(f"{field_name} is required.")
+        check_val = value.replace("\r", "").replace("\n", "") if allow_newlines else value
+        if has_crlf_or_control_chars(check_val):
+            raise ValueError(f"{field_name} contains invalid control characters.")
         cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{field_name} is required.")
         if len(cleaned) > max_length:
             raise ValueError(f"{field_name} must not exceed {max_length} characters.")
         return cleaned
 
     @classmethod
     def _validate_phone(cls, phone: Any, field_name: str = "Phone number") -> str:
-        if not phone or not isinstance(phone, str) or not phone.strip():
+        if phone is None or not isinstance(phone, str):
             raise ValueError(f"{field_name} is required.")
+        if has_crlf_or_control_chars(phone):
+            raise ValueError(f"{field_name} contains invalid control characters.")
         cleaned = phone.strip()
+        if not cleaned:
+            raise ValueError(f"{field_name} is required.")
         if len(cleaned) > 30:
             raise ValueError(f"{field_name} must not exceed 30 characters.")
         return cleaned
@@ -216,12 +234,21 @@ class SchoolRegistrationService:
         except BadSignature:
             raise ValueError("Invalid verification token.")
 
+        vc_id = payload.get("vc_id") if isinstance(payload, dict) else None
+        email = payload.get("email") if isinstance(payload, dict) else None
+        access_code_id = payload.get("access_code_id") if isinstance(payload, dict) else None
+
         if (
             not isinstance(payload, dict)
             or payload.get("purpose") != "school_registration_email_verified"
-            or not isinstance(payload.get("vc_id"), int)
-            or not isinstance(payload.get("email"), str)
-            or not isinstance(payload.get("access_code_id"), int)
+            or isinstance(vc_id, bool)
+            or not isinstance(vc_id, int)
+            or vc_id <= 0
+            or not isinstance(email, str)
+            or not email.strip()
+            or isinstance(access_code_id, bool)
+            or not isinstance(access_code_id, int)
+            or access_code_id <= 0
         ):
             raise ValueError("Invalid verification token payload.")
         return payload
@@ -270,18 +297,21 @@ class SchoolRegistrationService:
         SchoolAccessCodeService.validate_public_access_code(access_code)
         normalized_email = cls._normalize_email(applicant_email, "Applicant email")
 
+        expiry_minutes = VerificationService._resolve_expiration_minutes()
+        expiry_unit = "minute" if expiry_minutes == 1 else "minutes"
+
         subject = "AcademixHive School Registration Verification Code"
         text_body = (
             "Hello,\n\n"
             "Your AcademixHive school registration verification code is: {code}\n\n"
-            "This code will expire in 15 minutes.\n\n"
+            f"This code will expire in {expiry_minutes} {expiry_unit}.\n\n"
             "If you did not initiate this school registration request, please ignore this email.\n"
         )
         html_body = (
             "<h2>AcademixHive School Registration</h2>\n"
             "<p>Hello,</p>\n"
             "<p>Your AcademixHive school registration verification code is: <strong>{code}</strong></p>\n"
-            "<p>This code will expire in 15 minutes.</p>\n"
+            f"<p>This code will expire in {expiry_minutes} {expiry_unit}.</p>\n"
             "<p>If you did not initiate this school registration request, please ignore this email.</p>\n"
         )
 
@@ -289,6 +319,7 @@ class SchoolRegistrationService:
             email=normalized_email,
             purpose=VerificationPurpose.SCHOOL_REGISTRATION,
             school_id=None,
+            expires_in_minutes=expiry_minutes,
             exact_scope=True,
             subject=subject,
             text_body=text_body,
@@ -920,12 +951,31 @@ class SchoolRegistrationService:
                 html_body=email_html,
             )
             email_sent = True
+        except EmailConfigurationError as e:
+            logger.error(
+                "Credential email configuration error on approval (application_id=%s, user_id=%s, error_category=%s).",
+                app_id_num,
+                principal_snapshot.id,
+                type(e).__name__,
+            )
+            delivery_error_str = "Email service configuration error."
+            public_email_error = "Email delivery failed due to configuration error."
         except EmailDeliveryError as e:
-            logger.warning("Credential email delivery failed for %s: %s", recipient_email, e)
+            logger.warning(
+                "Credential email delivery failed on approval (application_id=%s, user_id=%s, error_category=%s).",
+                app_id_num,
+                principal_snapshot.id,
+                type(e).__name__,
+            )
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
-        except Exception:
-            logger.exception("Unexpected error sending credential email to %s", recipient_email)
+        except Exception as e:
+            logger.exception(
+                "Unexpected error sending credential email on approval (application_id=%s, user_id=%s, error_category=%s).",
+                app_id_num,
+                principal_snapshot.id,
+                type(e).__name__,
+            )
             delivery_error_str = "Unexpected error during credential email delivery."
             public_email_error = "Email delivery failed due to an unexpected error."
 
@@ -946,9 +996,10 @@ class SchoolRegistrationService:
             except Exception:
                 pass
             logger.error(
-                "Failed to persist credential email delivery metadata for application %s. Error: %s",
+                "Failed to persist credential email delivery metadata on approval "
+                "(application_id=%s, error_category=%s).",
                 app_id_num,
-                meta_exc,
+                type(meta_exc).__name__,
             )
 
         return {
@@ -979,7 +1030,12 @@ class SchoolRegistrationService:
         """
         actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(application_id, "application ID")
-        clean_reason = cls._validate_required_string(rejection_reason, "Rejection reason", 5000)
+        clean_reason = cls._validate_required_string(
+            rejection_reason,
+            "Rejection reason",
+            5000,
+            allow_newlines=True,
+        )
 
         try:
             application = (
@@ -1179,12 +1235,28 @@ class SchoolRegistrationService:
                 html_body=email_html,
             )
             email_sent = True
+        except EmailConfigurationError as e:
+            logger.error(
+                "Credential resend email configuration error (application_id=%s, error_category=%s).",
+                app_id_num,
+                type(e).__name__,
+            )
+            delivery_error_str = "Email service configuration error."
+            public_email_error = "Email delivery failed due to configuration error."
         except EmailDeliveryError as e:
-            logger.warning("Credential resend email delivery failed for %s: %s", recipient_email, e)
+            logger.warning(
+                "Credential resend email delivery failed (application_id=%s, error_category=%s).",
+                app_id_num,
+                type(e).__name__,
+            )
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
-        except Exception:
-            logger.exception("Unexpected error resending credential email to %s", recipient_email)
+        except Exception as e:
+            logger.exception(
+                "Unexpected error resending credential email (application_id=%s, error_category=%s).",
+                app_id_num,
+                type(e).__name__,
+            )
             delivery_error_str = "Unexpected error during credential email delivery."
             public_email_error = "Email delivery failed due to an unexpected error."
 
@@ -1205,9 +1277,10 @@ class SchoolRegistrationService:
             except Exception:
                 pass
             logger.error(
-                "Failed to persist credential email delivery metadata for application %s on resend. Error: %s",
+                "Failed to persist credential email delivery metadata on resend "
+                "(application_id=%s, error_category=%s).",
                 app_id_num,
-                meta_exc,
+                type(meta_exc).__name__,
             )
 
         return {
