@@ -74,6 +74,18 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
         cls.ctx.push()
 
         def _enable_sqlite_fk(dbapi_conn, _conn_record):
+            dbapi_conn.create_function(
+                "btrim",
+                1,
+                lambda val: val.strip() if isinstance(val, str) else val,
+                deterministic=True,
+            )
+            dbapi_conn.create_function(
+                "btrim",
+                2,
+                lambda val, chars: val.strip(chars) if isinstance(val, str) else val,
+                deterministic=True,
+            )
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.close()
@@ -99,6 +111,8 @@ class TestHistoricalGradingScaleSnapshots(unittest.TestCase):
                 statement = f"{statement} WHERE is_active = 1"
             elif "CREATE UNIQUE INDEX uq_academic_term_one_active_per_session " in statement and "WHERE" not in statement:
                 statement = f"{statement} WHERE is_active = 1"
+            elif "CREATE UNIQUE INDEX uq_student_term_placement_enrollment_term_current " in statement and "WHERE" not in statement:
+                statement = f"{statement} WHERE is_current = 1"
             return statement, parameters
 
         cls._fk_listener = _enable_sqlite_fk

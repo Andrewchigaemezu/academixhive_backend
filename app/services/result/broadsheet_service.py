@@ -46,10 +46,11 @@ class BroadsheetService:
         detail_level: Optional[str] = "summary",
     ) -> Dict[str, Any]:
         """
-        Retrieves and transforms Master Sheet data into a tabular Broadsheet matrix:
+        Retrieves and transforms Master Sheet pipeline data into a tabular Broadsheet matrix:
         1. Validates requested detail_level ('summary' or 'full').
-        2. Reuses MasterSheetService.get_master_sheet_data() to enforce authorization,
-           scope validation, and active computation run verification.
+        2. Reuses MasterSheetService's shared pipeline enforcing `view_broadsheets` + `view_results`,
+           school ownership/tenant isolation, computation-run integrity, and complete
+           Scratch Card coverage before exposing any results.
         3. Formats columns with stable subject identifiers and display_order.
         4. Transposes student results into rows with stable subject-keyed score maps
            and column-ordered score lists.
@@ -60,12 +61,13 @@ class BroadsheetService:
         """
         valid_detail = cls.validate_detail_level(detail_level)
 
-        master_data = MasterSheetService.get_master_sheet_data(
+        master_data = MasterSheetService._assemble_report_data(
             calling_user=calling_user,
             school_class_id=school_class_id,
             academic_term_id=academic_term_id,
             school_id=school_id,
             academic_session_id=academic_session_id,
+            required_permission=MasterSheetService.PERMISSION_VIEW_BROADSHEETS,
         )
 
         columns = [

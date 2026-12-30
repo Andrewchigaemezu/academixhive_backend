@@ -807,6 +807,340 @@ class TestScratchCardRoutes(unittest.TestCase):
                 "An unexpected error occurred while processing the request.",
             )
 
+    # =========================================================================
+    # 5. Registration-Number Presence Across All Authorized Contracts & RBAC
+    # =========================================================================
+
+    def test_15_registration_number_and_metadata_contracts_across_all_routes(self):
+        """
+        Verifies student registration_number, class/session/term labels, and PIN exposure
+        rules across generation, bulk, roster, school, list, detail, replace, revoke, and
+        both reprint modes (including similar-name students with distinct registration numbers).
+        """
+        headers = self._auth_header(self.token_super_admin)
+
+        sim_s1 = Student(
+            school_id=self.school_a.id,
+            registration_number="SCR/SIM/001",
+            surname="Okafor",
+            first_name="Chidi",
+            gender="Male",
+            date_of_birth=date(2011, 2, 10),
+            is_active=True,
+        )
+        sim_s2 = Student(
+            school_id=self.school_a.id,
+            registration_number="SCR/SIM/002",
+            surname="Okafor",
+            first_name="Chidi",
+            gender="Male",
+            date_of_birth=date(2011, 2, 11),
+            is_active=True,
+        )
+        db.session.add_all([sim_s1, sim_s2])
+        db.session.flush()
+
+        sim_e1 = StudentEnrollment(
+            student_id=sim_s1.id,
+            academic_session_id=self.session_a.id,
+            enrollment_date=date(2025, 9, 1),
+            status="active",
+        )
+        sim_e2 = StudentEnrollment(
+            student_id=sim_s2.id,
+            academic_session_id=self.session_a.id,
+            enrollment_date=date(2025, 9, 1),
+            status="active",
+        )
+        db.session.add_all([sim_e1, sim_e2])
+        db.session.flush()
+
+        sim_p1 = StudentTermPlacement(
+            student_enrollment_id=sim_e1.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a_1a.id,
+            placement_date=date(2025, 9, 1),
+            is_current=True,
+        )
+        sim_p2 = StudentTermPlacement(
+            student_enrollment_id=sim_e2.id,
+            academic_term_id=self.term_a1.id,
+            school_class_id=self.class_a_1b.id,
+            placement_date=date(2025, 9, 1),
+            is_current=True,
+        )
+        db.session.add_all([sim_p1, sim_p2])
+        db.session.commit()
+
+        sim_s1_id, sim_s2_id = sim_s1.id, sim_s2.id
+        expected_regs = {
+            self.student_a1.id: self.student_a1.registration_number,
+            self.student_a2.id: self.student_a2.registration_number,
+            sim_s1_id: "SCR/SIM/001",
+            sim_s2_id: "SCR/SIM/002",
+        }
+
+        try:
+            # 1. Individual generation
+            r_single = self.client.post(
+                "/api/scratch-cards",
+                json={
+                    "school_id": self.school_a.id,
+                    "student_id": sim_s1_id,
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_single.status_code, 201)
+            single_body = r_single.get_json()
+            self.assertEqual(single_body["card"]["registration_number"], "SCR/SIM/001")
+            self.assertEqual(single_body["card"]["student_name"], "Okafor Chidi")
+            self.assertEqual(single_body["card"]["school_name"], self.school_a.name)
+            self.assertEqual(single_body["card"]["class_name"], "JSS 1 A")
+            self.assertEqual(single_body["card"]["session_name"], "2025/2026")
+            self.assertEqual(single_body["card"]["term_name"], "First Term")
+            self.assertEqual(len(single_body["pin"]), 12)
+            self.assertNotIn("pin_fingerprint", single_body["card"])
+
+            ScratchCard.query.filter_by(school_id=self.school_a.id).delete(synchronize_session=False)
+            db.session.commit()
+
+            # 2. Bulk generation (requested order + exact registration_number per similar-name student)
+            r_bulk = self.client.post(
+                "/api/scratch-cards/bulk",
+                json={
+                    "school_id": self.school_a.id,
+                    "student_ids": [sim_s2_id, self.student_a1.id, sim_s1_id],
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_bulk.status_code, 201)
+            bulk_items = r_bulk.get_json()["items"]
+            self.assertEqual(
+                [(it["card"]["student_id"], it["card"]["registration_number"]) for it in bulk_items],
+                [
+                    (sim_s2_id, "SCR/SIM/002"),
+                    (self.student_a1.id, "SCR/A/001"),
+                    (sim_s1_id, "SCR/SIM/001"),
+                ],
+            )
+            for it in bulk_items:
+                self.assertEqual(len(it["pin"]), 12)
+                self.assertNotIn("pin_fingerprint", it["card"])
+
+            ScratchCard.query.filter_by(school_id=self.school_a.id).delete(synchronize_session=False)
+            db.session.commit()
+
+            # 3. Class-roster generation (JSS 1 A -> student_a1, student_a2, sim_s1)
+            r_roster = self.client.post(
+                "/api/scratch-cards/roster",
+                json={
+                    "school_id": self.school_a.id,
+                    "school_class_id": self.class_a_1a.id,
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_roster.status_code, 201)
+            roster_items = r_roster.get_json()["items"]
+            self.assertEqual(len(roster_items), 3)
+            for it in roster_items:
+                sid = it["card"]["student_id"]
+                self.assertEqual(it["card"]["registration_number"], expected_regs[sid])
+                self.assertEqual(it["card"]["school_class_id"], self.class_a_1a.id)
+                self.assertEqual(len(it["pin"]), 12)
+
+            # 4. Whole-school generation (generates remaining eligible sim_s2 in JSS 1 B)
+            r_school = self.client.post(
+                "/api/scratch-cards/school",
+                json={
+                    "school_id": self.school_a.id,
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_school.status_code, 201)
+            school_items = r_school.get_json()["items"]
+            self.assertEqual(len(school_items), 1)
+            self.assertEqual(school_items[0]["card"]["student_id"], sim_s2_id)
+            self.assertEqual(school_items[0]["card"]["registration_number"], "SCR/SIM/002")
+            self.assertEqual(school_items[0]["card"]["class_name"], "JSS 1 B")
+            self.assertEqual(len(school_items[0]["pin"]), 12)
+
+            # 5. Listing preserves registration_number and excludes PIN/fingerprint
+            r_list = self.client.get(
+                f"/api/scratch-cards?school_id={self.school_a.id}",
+                headers=headers,
+            )
+            self.assertEqual(r_list.status_code, 200)
+            listed = r_list.get_json()
+            self.assertEqual(len(listed), 4)
+            for c_meta in listed:
+                self.assertEqual(c_meta["registration_number"], expected_regs[c_meta["student_id"]])
+                self.assertIn("created_by_name", c_meta)
+                self.assertNotIn("pin", c_meta)
+                self.assertNotIn("pin_fingerprint", c_meta)
+
+            # 6. Detail preserves registration_number and excludes PIN/fingerprint
+            sim_s2_card_id = school_items[0]["card"]["id"]
+            r_det = self.client.get(f"/api/scratch-cards/{sim_s2_card_id}", headers=headers)
+            self.assertEqual(r_det.status_code, 200)
+            det = r_det.get_json()
+            self.assertEqual(det["registration_number"], "SCR/SIM/002")
+            self.assertNotIn("pin", det)
+            self.assertNotIn("pin_fingerprint", det)
+
+            # 7. Reprint Mode A (explicit reversed card_ids ordering preserved)
+            all_ids = [c["id"] for c in listed]
+            reversed_ids = list(reversed(all_ids))
+            r_reprint_a = self.client.post(
+                "/api/scratch-cards/reprint",
+                json={"school_id": self.school_a.id, "card_ids": reversed_ids},
+                headers=headers,
+            )
+            self.assertEqual(r_reprint_a.status_code, 200)
+            rep_a_items = r_reprint_a.get_json()["items"]
+            self.assertEqual([it["card"]["id"] for it in rep_a_items], reversed_ids)
+            for it in rep_a_items:
+                self.assertEqual(
+                    it["card"]["registration_number"],
+                    expected_regs[it["card"]["student_id"]],
+                )
+                self.assertEqual(len(it["pin"]), 12)
+                self.assertNotIn("pin_fingerprint", it)
+                self.assertNotIn("pin_fingerprint", it["card"])
+
+            # 8. Reprint Mode B (session/term + class filter + pagination)
+            r_reprint_b = self.client.post(
+                "/api/scratch-cards/reprint",
+                json={
+                    "school_id": self.school_a.id,
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                    "school_class_id": self.class_a_1a.id,
+                    "page": 1,
+                    "per_page": 2,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_reprint_b.status_code, 200)
+            rep_b_p1 = r_reprint_b.get_json()["items"]
+            self.assertEqual(len(rep_b_p1), 2)
+            # Expected surname, first_name order for JSS 1 A: Adeyemi Bimbo, Chukwuma Emeka
+            self.assertEqual(
+                [it["card"]["registration_number"] for it in rep_b_p1],
+                ["SCR/A/001", "SCR/A/002"],
+            )
+
+            r_reprint_b2 = self.client.post(
+                "/api/scratch-cards/reprint",
+                json={
+                    "school_id": self.school_a.id,
+                    "academic_session_id": self.session_a.id,
+                    "academic_term_id": self.term_a1.id,
+                    "school_class_id": self.class_a_1a.id,
+                    "page": 2,
+                    "per_page": 2,
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_reprint_b2.status_code, 200)
+            rep_b_p2 = r_reprint_b2.get_json()["items"]
+            self.assertEqual(len(rep_b_p2), 1)
+            self.assertEqual(rep_b_p2[0]["card"]["registration_number"], "SCR/SIM/001")
+
+            # 9. Replace returns new replacement card ID + registration_number
+            r_replace = self.client.post(f"/api/scratch-cards/{sim_s2_card_id}/replace", headers=headers)
+            self.assertEqual(r_replace.status_code, 201)
+            rep_body = r_replace.get_json()
+            new_sim_s2_card_id = rep_body["card"]["id"]
+            self.assertNotEqual(new_sim_s2_card_id, sim_s2_card_id)
+            self.assertEqual(rep_body["card"]["registration_number"], "SCR/SIM/002")
+            self.assertEqual(rep_body["card"]["status"], ScratchCard.STATUS_ACTIVE)
+            self.assertEqual(len(rep_body["pin"]), 12)
+
+            # 10. Revoke returns registration_number without PIN
+            r_revoke = self.client.post(f"/api/scratch-cards/{new_sim_s2_card_id}/revoke", headers=headers)
+            self.assertEqual(r_revoke.status_code, 200)
+            rev_body = r_revoke.get_json()
+            self.assertEqual(rev_body["status"], ScratchCard.STATUS_REVOKED)
+            self.assertEqual(rev_body["registration_number"], "SCR/SIM/002")
+            self.assertNotIn("pin", rev_body)
+            self.assertNotIn("pin_fingerprint", rev_body)
+        finally:
+            db.session.rollback()
+            ScratchCard.query.filter_by(school_id=self.school_a.id).delete(synchronize_session=False)
+            StudentTermPlacement.query.filter(
+                StudentTermPlacement.student_enrollment_id.in_([sim_e1.id, sim_e2.id])
+            ).delete(synchronize_session=False)
+            StudentEnrollment.query.filter(
+                StudentEnrollment.id.in_([sim_e1.id, sim_e2.id])
+            ).delete(synchronize_session=False)
+            Student.query.filter(Student.id.in_([sim_s1_id, sim_s2_id])).delete(
+                synchronize_session=False
+            )
+            db.session.commit()
+
+    def test_16_authorization_matrix_preserved_after_eager_loading_changes(self):
+        """
+        Verifies owning platform SUPER_ADMIN succeeds while non-owning SUPER_ADMIN,
+        school-scoped malformed SUPER_ADMIN, PRINCIPAL, and ICT_ADMIN remain denied.
+        """
+        own_headers = self._auth_header(self.token_super_admin)
+        gen = self.client.post(
+            "/api/scratch-cards",
+            json={
+                "school_id": self.school_a.id,
+                "student_id": self.student_a1.id,
+                "academic_session_id": self.session_a.id,
+                "academic_term_id": self.term_a1.id,
+            },
+            headers=own_headers,
+        )
+        self.assertEqual(gen.status_code, 201)
+        card_id = gen.get_json()["card"]["id"]
+
+        for bad_tok in (
+            self.token_other_super_admin,
+            self.token_malformed_sa_a,
+            self.token_principal_a,
+            self.token_ict_admin_a,
+        ):
+            bad_h = self._auth_header(bad_tok)
+            self.assertEqual(
+                self.client.get(f"/api/scratch-cards?school_id={self.school_a.id}", headers=bad_h).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.get(f"/api/scratch-cards/{card_id}", headers=bad_h).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/scratch-cards/reprint",
+                    json={"school_id": self.school_a.id, "card_ids": [card_id]},
+                    headers=bad_h,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/scratch-cards/school",
+                    json={
+                        "school_id": self.school_a.id,
+                        "academic_session_id": self.session_a.id,
+                        "academic_term_id": self.term_a1.id,
+                    },
+                    headers=bad_h,
+                ).status_code,
+                403,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

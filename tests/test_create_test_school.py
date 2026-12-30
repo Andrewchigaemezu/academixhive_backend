@@ -5,21 +5,31 @@ SUPER_ADMIN precondition, idempotency, conflict, and non-mutation requirements.
 Never connects to 'academix_db' or executes scripts/create_test_school.py as a CLI.
 """
 
+import hashlib
 import os
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from app import create_app
 from app.config import Config
 from app.extensions import db
 from app.models.role import Role
 from app.models.school import School
+from app.models.school_access_code import (
+    SchoolAccessCode,
+    SchoolAccessCodeRedemption,
+    SchoolAccessCodeReservation,
+)
+from app.models.school_registration_application import SchoolRegistrationApplication
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.models.verification_code import VerificationCode
 from scripts import create_test_school as cts
 
 
@@ -102,7 +112,7 @@ class _FakeSession:
             return _Res(
                 self.execute_queue.pop(0)
                 if self.execute_queue
-                else [("g9b0c1d2e3f4",)]
+                else [("m5b6c7d8e9f0",)]
             )
         return _Res([])
 
@@ -298,13 +308,20 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
     # 6. Incorrect Alembic revision rejection
     def test_06_incorrect_alembic_revision_rejected(self):
         with patch.object(cts, "db", self.fake_db):
-            for bad_revs in ([], [("e7f8a9b0c1d2",)], [("rev1",), ("rev2",)]):
+            for bad_revs in (
+                [],
+                [("l4a5b6c7d8e9",)],
+                [("g9b0c1d2e3f4",)],
+                [("e7f8a9b0c1d2",)],
+                [("unknown_rev",)],
+                [("rev1",), ("rev2",)],
+            ):
                 self.fake_session.execute_queue = [bad_revs]
                 with self.assertRaises(cts.TestSchoolAbortError):
                     cts.verify_alembic_head()
 
-            self.fake_session.execute_queue = [[("g9b0c1d2e3f4",)]]
-            self.assertEqual(cts.verify_alembic_head(), "g9b0c1d2e3f4")
+            self.fake_session.execute_queue = [[("m5b6c7d8e9f0",)]]
+            self.assertEqual(cts.verify_alembic_head(), "m5b6c7d8e9f0")
 
     # 7. Missing SUPER_ADMIN rejection
     def test_07_missing_super_admin_rejected(self):
@@ -623,10 +640,7 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
         db.engine.dispose()
 
         # Verify expected migrated schema + clean seed SUPER_ADMIN id=1 in disposable DB
-        School.query.delete()
-        UserRole.query.delete()
-        User.query.delete()
-        db.session.commit()
+        cls._cleanup_pg_state(preserve_seed_super_admin=False)
         cls.sa_role = Role.query.filter_by(name="SUPER_ADMIN").first()
         assert cls.sa_role is not None
         db.session.execute(
@@ -638,20 +652,58 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
         db.session.execute(text("SELECT setval('users_id_seq', 1, true)"))
         db.session.add(UserRole(user_id=1, role_id=cls.sa_role.id, school_id=None))
         db.session.commit()
+        cls._assert_clean_seed_state()
+
+    @classmethod
+    def _cleanup_pg_state(cls, preserve_seed_super_admin: bool) -> None:
+        db.session.rollback()
+        SchoolAccessCodeRedemption.query.delete(synchronize_session=False)
+        SchoolAccessCodeReservation.query.delete(synchronize_session=False)
+        SchoolRegistrationApplication.query.delete(synchronize_session=False)
+        VerificationCode.query.delete(synchronize_session=False)
+        if preserve_seed_super_admin:
+            UserRole.query.filter(UserRole.user_id != 1).delete(synchronize_session=False)
+            # Delete school-bound users (e.g., created principal) first so School can be deleted,
+            # then delete School and SchoolAccessCode before deleting non-school users (e.g., other_user).
+            User.query.filter(User.id != 1, User.school_id.isnot(None)).delete(synchronize_session=False)
+            School.query.delete(synchronize_session=False)
+            SchoolAccessCode.query.delete(synchronize_session=False)
+            User.query.filter(User.id != 1).delete(synchronize_session=False)
+        else:
+            UserRole.query.delete(synchronize_session=False)
+            User.query.filter(User.school_id.isnot(None)).delete(synchronize_session=False)
+            School.query.delete(synchronize_session=False)
+            SchoolAccessCode.query.delete(synchronize_session=False)
+            User.query.delete(synchronize_session=False)
+        db.session.commit()
+
+    @classmethod
+    def _assert_clean_seed_state(cls) -> None:
+        assert School.query.count() == 0
+        assert SchoolAccessCode.query.count() == 0
+        assert SchoolRegistrationApplication.query.count() == 0
+        assert SchoolAccessCodeReservation.query.count() == 0
+        assert SchoolAccessCodeRedemption.query.count() == 0
+        assert VerificationCode.query.count() == 0
+        assert User.query.count() == 1
+        assert UserRole.query.count() == 1
 
     @classmethod
     def tearDownClass(cls):
         try:
-            db.session.rollback()
+            cls._cleanup_pg_state(preserve_seed_super_admin=True)
             db.session.remove()
             db.engine.dispose()
         finally:
             cls.app_context.pop()
 
     def setUp(self):
-        db.session.rollback()
-        School.query.delete()
-        db.session.commit()
+        self._cleanup_pg_state(preserve_seed_super_admin=True)
+        self._assert_clean_seed_state()
+
+    def tearDown(self):
+        self._cleanup_pg_state(preserve_seed_super_admin=True)
+        self._assert_clean_seed_state()
 
     def test_pg_create_idempotent_ownership_and_conflicts(self):
         with patch.object(cts, "EXPECTED_DB_NAME", self.test_db_name):
@@ -689,7 +741,8 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
             self.assertEqual(released_locks, 0)
             db.session.rollback()
 
-            # Case C: wrong owner aborts without mutating ownership
+            # Case C: composite FK prevents unilateral owner_id tampering; legitimate
+            # other-owner school with matching other-user access code triggers ownership abort.
             other_user = User(
                 school_id=None,
                 full_name="Other Owner",
@@ -700,13 +753,58 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
             )
             db.session.add(other_user)
             db.session.flush()
-            school = db.session.get(School, res1["school_id"])
-            school.owner_id = other_user.id
+            other_user_id = other_user.id
             db.session.commit()
+
+            # Verify DB constraint fk_schools_access_code_owner_match rejects mismatched owner update
+            school = db.session.get(School, res1["school_id"])
+            school.owner_id = other_user_id
+            with self.assertRaises(IntegrityError) as fk_ctx:
+                db.session.commit()
+            self.assertIn("fk_schools_access_code_owner_match", str(fk_ctx.exception).lower())
+            db.session.rollback()
+            self.assertEqual(db.session.get(School, res1["school_id"]).owner_id, 1)
+
+            # Reset Case A school provenance cleanly while preserving other_user & SUPER_ADMIN id=1,
+            # then seed a constraint-valid School legitimately owned by other_user.
+            SchoolAccessCodeRedemption.query.delete(synchronize_session=False)
+            SchoolAccessCodeReservation.query.delete(synchronize_session=False)
+            SchoolRegistrationApplication.query.delete(synchronize_session=False)
+            VerificationCode.query.delete(synchronize_session=False)
+            UserRole.query.filter(UserRole.user_id != 1).delete(synchronize_session=False)
+            User.query.filter(User.id.notin_([1, other_user_id])).delete(synchronize_session=False)
+            School.query.delete(synchronize_session=False)
+            SchoolAccessCode.query.delete(synchronize_session=False)
+            db.session.commit()
+
+            other_code = SchoolAccessCode(
+                code_hash=hashlib.sha256(b"OTHER-OWNER-CODE").hexdigest(),
+                code_prefix="ACX-OTHER",
+                issuer_id=other_user_id,
+                status=SchoolAccessCode.STATUS_REDEEMED,
+                redeemed_at=datetime.now(timezone.utc),
+            )
+            db.session.add(other_code)
+            db.session.flush()
+            other_school = School(
+                name=cts.TEST_SCHOOL_NAME,
+                email=cts.TEST_SCHOOL_EMAIL,
+                phone=cts.TEST_SCHOOL_PHONE,
+                address=cts.TEST_SCHOOL_ADDRESS,
+                is_active=True,
+                owner_id=other_user_id,
+                access_code_id=other_code.id,
+            )
+            db.session.add(other_school)
+            db.session.commit()
+            other_school_id = other_school.id
+            other_code_id = other_code.id
 
             with self.assertRaises(cts.TestSchoolAbortError):
                 cts.run_create_test_school(preflight=self.preflight)
-            self.assertEqual(db.session.get(School, res1["school_id"]).owner_id, other_user.id)
+            refreshed_other_school = db.session.get(School, other_school_id)
+            self.assertEqual(refreshed_other_school.owner_id, other_user_id)
+            self.assertEqual(refreshed_other_school.access_code_id, other_code_id)
 
             # Verify SUPER_ADMIN user 1 and its single UserRole remained unmodified
             sa_user = db.session.get(User, 1)
@@ -717,12 +815,6 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
             sa_urs = UserRole.query.filter_by(user_id=1).all()
             self.assertEqual(len(sa_urs), 1)
             self.assertIsNone(sa_urs[0].school_id)
-
-            # Cleanup extra user
-            school.owner_id = 1
-            db.session.commit()
-            db.session.delete(other_user)
-            db.session.commit()
 
 
 if __name__ == "__main__":

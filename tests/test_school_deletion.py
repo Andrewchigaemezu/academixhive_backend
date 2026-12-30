@@ -410,7 +410,7 @@ class TestSchoolDeletion(unittest.TestCase):
         card = ScratchCard(
             school_id=school.id,
             student_id=student.id,
-            school_class_id=sc.id,
+            school_class_id=s_class.id,
             academic_session_id=session.id,
             academic_term_id=term.id,
             pin=pin_raw,
@@ -2440,8 +2440,8 @@ class TestSchoolDeletion(unittest.TestCase):
         now = datetime.now(timezone.utc)
         existing_active = ScratchCard.query.filter_by(school_id=prov_school_id, status=ScratchCard.STATUS_ACTIVE).first()
         self.assertIsNotNone(existing_active)
-        existing_active.record_use(now - timedelta(minutes=2))
-        existing_active.record_use(now - timedelta(minutes=1))
+        existing_active.record_use(existing_active.created_at + timedelta(microseconds=1))
+        existing_active.record_use(existing_active.created_at + timedelta(microseconds=2))
         active_id = existing_active.id
 
         revoked_pin = ScratchCardService.generate_pin()

@@ -225,6 +225,13 @@ class TestAcademicTermService(unittest.TestCase):
     def tearDown(self):
         db.session.rollback()
         try:
+            db.session.query(ScratchCard).delete(synchronize_session=False)
+            db.session.query(StudentPsychomotorEvaluation).delete(synchronize_session=False)
+            db.session.query(FormTeacherAssignment).delete(synchronize_session=False)
+            db.session.query(SubjectTeacherAssignment).delete(synchronize_session=False)
+            db.session.query(ClassSubjectOffering).delete(synchronize_session=False)
+            db.session.query(ResultComputationRun).delete(synchronize_session=False)
+            db.session.query(ScoreEntrySuspension).delete(synchronize_session=False)
             db.session.query(StudentTermPlacement).delete(synchronize_session=False)
             db.session.query(StudentEnrollment).delete(synchronize_session=False)
             db.session.query(Student).delete(synchronize_session=False)
@@ -240,6 +247,7 @@ class TestAcademicTermService(unittest.TestCase):
             db.session.commit()
         except Exception:
             db.session.rollback()
+            raise
 
     def test_01_authoritative_school_authorization_and_tenant_isolation(self):
         """

@@ -26,6 +26,7 @@ from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
 from app.models.school_class import SchoolClass
+from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_subject_result import StudentSubjectResult
@@ -36,6 +37,7 @@ from app.models.subject_teacher_assignment import SubjectTeacherAssignment
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.scratch_card_service import ScratchCardService
 
 
 class TestResultAccessControls(unittest.TestCase):
@@ -717,6 +719,19 @@ class TestResultAccessControls(unittest.TestCase):
             cls.sr_1_math, cls.sr_1_eng, cls.sr_1_phy, cls.sr_1_chem,
             cls.sr_2_math, cls.sr_2_eng, cls.sr_2_phy, cls.sr_2_chem,
         ])
+        for stu in (cls.student_1, cls.student_2):
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=cls.school_a.id,
+                student_id=stu.id,
+                school_class_id=cls.class_a1.id,
+                academic_session_id=cls.session_a.id,
+                academic_term_id=cls.term_a1.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=cls.user_super_admin.id,
+            ))
         db.session.commit()
 
     @classmethod
@@ -1316,6 +1331,19 @@ class TestResultAccessControls(unittest.TestCase):
             remark="Very Good",
         )
         db.session.add_all([sr_other, sr_blank])
+        for stu in (st_with_other, st_blank_other):
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=stu.id,
+                school_class_id=self.class_a1.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
         db.session.commit()
 
         res = self.client.get(
@@ -1401,10 +1429,20 @@ class TestResultAccessControls(unittest.TestCase):
             academic_term_id=self.term_a1.id,
             school_class_id=self.class_a1.id,
             placement_date=date(2025, 9, 1),
-            is_current=False,  # Transferred out of class_a1
+            is_current=False,  # Transferred out of class_a1 in term_a1
         )
-        db.session.add(hist_place_old)
+        hist_place_term2 = StudentTermPlacement(
+            student_enrollment_id=hist_enr.id,
+            academic_term_id=self.term_a2.id,
+            school_class_id=self.class_a1.id,
+            placement_date=date(2026, 1, 10),
+            is_current=False,  # Historical/transferred placement in term_a2
+        )
+        db.session.add_all([hist_place_old, hist_place_term2])
         db.session.flush()
+
+        self.run_superseded_inactive.student_count = 1
+        self.run_unlocked_active.student_count = 1
 
         tr_sup = StudentTermResult(
             computation_run_id=self.run_superseded_inactive.id,
@@ -1438,7 +1476,7 @@ class TestResultAccessControls(unittest.TestCase):
             computation_run_id=self.run_unlocked_active.id,
             student_id=hist_student.id,
             student_enrollment_id=hist_enr.id,
-            student_term_placement_id=hist_place_old.id,
+            student_term_placement_id=hist_place_term2.id,
             total_score=65,
             divisor=1,
             average_score=Decimal("65.00"),
@@ -1461,6 +1499,19 @@ class TestResultAccessControls(unittest.TestCase):
             grade="B",
             remark="Very Good",
         ))
+        for term_obj in (self.term_a1, self.term_a2):
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=hist_student.id,
+                school_class_id=self.class_a1.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=term_obj.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
         db.session.commit()
 
         for admin_user in (self.user_principal_a, self.user_ict_admin_a, self.user_super_admin):

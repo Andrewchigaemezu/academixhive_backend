@@ -9,7 +9,10 @@ from app.services.result.result_computation_service import ResultComputationServ
 from app.services.result.result_configuration_service import (
     ResultConfigurationService,
 )
-from app.services.result.scratch_card_service import ScratchCardService
+from app.services.result.scratch_card_service import (
+    IncompleteScratchCardCoverageError,
+    ScratchCardService,
+)
 from app.services.result.student_psychomotor_evaluation_service import (
     StudentPsychomotorEvaluationService,
 )
@@ -24,6 +27,7 @@ __all__ = [
     "ReportExportService",
     "ResultComputationService",
     "ResultConfigurationService",
+    "IncompleteScratchCardCoverageError",
     "ScratchCardService",
     "StudentPsychomotorEvaluationService",
 ]

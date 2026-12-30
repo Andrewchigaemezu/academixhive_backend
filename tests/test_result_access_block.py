@@ -21,6 +21,7 @@ from app.models.role_permission import RolePermission
 from app.models.school import School
 from app.models.school_class import SchoolClass
 from app.models.school_result_configuration import SchoolResultConfiguration
+from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_subject_result import StudentSubjectResult
@@ -32,6 +33,7 @@ from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.auth.auth_service import AuthService
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.scratch_card_service import ScratchCardService
 
 
 class TestResultAccessBlock(unittest.TestCase):
@@ -1036,6 +1038,54 @@ class TestResultAccessBlock(unittest.TestCase):
             term_result_id=tr2.id,
             is_access_blocked=False,
         )
+
+        # Restricted access-block listing succeeds even before Scratch Cards exist
+        res_restricted = self.client.get(
+            f"/api/results/runs/{active_run.id}/access-block-students",
+            headers=self._auth_header(self.token_principal_a),
+        )
+        self.assertEqual(res_restricted.status_code, 200)
+        restricted_data = res_restricted.get_json()
+        self.assertEqual(set(restricted_data.keys()), {"students"})
+        for item in restricted_data["students"]:
+            self.assertEqual(
+                set(item.keys()),
+                {"student_term_result_id", "student_id", "name", "registration_number", "is_access_blocked"},
+            )
+        restricted_by_sid = {s["student_id"]: s for s in restricted_data["students"]}
+        self.assertEqual(restricted_by_sid[self.student_a1.id]["student_term_result_id"], tr1.id)
+        self.assertEqual(restricted_by_sid[self.student_a1.id]["name"], "Ade Alice")
+        self.assertTrue(restricted_by_sid[self.student_a1.id]["is_access_blocked"])
+        self.assertFalse(restricted_by_sid[self.student_a2.id]["is_access_blocked"])
+
+        # Protected /students endpoint enforces complete Scratch Card coverage until cards exist
+        res_blocked_cov = self.client.get(
+            f"/api/results/runs/{active_run.id}/students",
+            headers=self._auth_header(self.token_principal_a),
+        )
+        self.assertEqual(res_blocked_cov.status_code, 403)
+        self.assertEqual(res_blocked_cov.get_json()["code"], "SCRATCH_CARD_COVERAGE_INCOMPLETE")
+
+        run_student_ids = [
+            row[0]
+            for row in db.session.query(StudentTermResult.student_id)
+            .filter_by(computation_run_id=active_run.id)
+            .all()
+        ]
+        for stu_id in run_student_ids:
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=stu_id,
+                school_class_id=self.class_a.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
+        db.session.commit()
 
         res = self.client.get(
             f"/api/results/runs/{active_run.id}/students",

@@ -291,7 +291,8 @@ class TestStudentPsychomotorEvaluationServiceHardening(unittest.TestCase):
         teardown_isolated_schema(cls)
 
     def setUp(self):
-        # Clear identity map so any raw SQL updates from previous tests are refreshed cleanly
+        # Clear any aborted transaction and identity map before resetting fixtures
+        db.session.rollback()
         db.session.expire_all()
         StudentPsychomotorEvaluation.query.delete(synchronize_session=False)
         StudentTermPlacement.query.filter(
@@ -342,6 +343,9 @@ class TestStudentPsychomotorEvaluationServiceHardening(unittest.TestCase):
         pl2.is_current = True
 
         db.session.commit()
+
+    def tearDown(self):
+        db.session.rollback()
 
     def test_01_bool_context_and_parameter_ids_rejected(self):
         """Boolean IDs (including True == 1) and invalid types in params and row payloads raise ValueError."""
@@ -422,6 +426,10 @@ class TestStudentPsychomotorEvaluationServiceHardening(unittest.TestCase):
         self.assertIn("active enrollment", str(enr_ctx.exception).lower())
 
         enr1.status = "active"
+        db.session.commit()
+
+        # Database unique partial index uq_student_term_placement_enrollment_term_current
+        # enforces at most one is_current=True placement per (student_enrollment_id, academic_term_id).
         dup_place = StudentTermPlacement(
             student_enrollment_id=self.enr_1.id,
             academic_term_id=self.term_a1.id,
@@ -430,21 +438,44 @@ class TestStudentPsychomotorEvaluationServiceHardening(unittest.TestCase):
             is_current=True,
         )
         db.session.add(dup_place)
-        db.session.commit()
+        with self.assertRaises(IntegrityError) as db_dup_ctx:
+            db.session.commit()
+        self.assertIn(
+            "uq_student_term_placement_enrollment_term_current",
+            str(db_dup_ctx.exception).lower(),
+        )
+        db.session.rollback()
 
-        with self.assertRaises(ValueError) as pl_ctx:
-            StudentPsychomotorEvaluationService.bulk_save_psychomotor_evaluations(
-                calling_user=self.user_teacher_a.id,
-                school_id=self.school_a.id,
-                school_class_id=self.class_a1.id,
-                academic_term_id=self.term_a1.id,
-                evaluations=[{
-                    "student_id": self.student_1.id,
-                    "psychomotor_skill_id": self.skill_1.id,
-                    "rating": 3,
-                }],
-            )
-        self.assertIn("conflicting current term placements", str(pl_ctx.exception).lower())
+        current_count = StudentTermPlacement.query.filter_by(
+            student_enrollment_id=self.enr_1.id,
+            academic_term_id=self.term_a1.id,
+            is_current=True,
+        ).count()
+        self.assertEqual(current_count, 1)
+
+        # Service rejects evaluation when a student has no current placement for the term.
+        pl1 = db.session.get(StudentTermPlacement, self.place_1.id)
+        pl1.is_current = False
+        db.session.commit()
+        try:
+            with self.assertRaises(ValueError) as pl_ctx:
+                StudentPsychomotorEvaluationService.bulk_save_psychomotor_evaluations(
+                    calling_user=self.user_teacher_a.id,
+                    school_id=self.school_a.id,
+                    school_class_id=self.class_a1.id,
+                    academic_term_id=self.term_a1.id,
+                    evaluations=[{
+                        "student_id": self.student_1.id,
+                        "psychomotor_skill_id": self.skill_1.id,
+                        "rating": 3,
+                    }],
+                )
+            self.assertIn("current term placement", str(pl_ctx.exception).lower())
+        finally:
+            db.session.rollback()
+            pl1 = db.session.get(StudentTermPlacement, self.place_1.id)
+            pl1.is_current = True
+            db.session.commit()
 
     def test_04_sheet_releases_shared_locks_cleanly_after_return(self):
         """After get_psychomotor_evaluation_sheet returns, FOR UPDATE NOWAIT succeeds immediately."""

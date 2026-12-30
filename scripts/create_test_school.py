@@ -8,7 +8,7 @@ Safety & Policy:
     2. Strictly requires PostgreSQL targeting localhost/127.0.0.1/::1 and
        database name 'academix_db', verified before create_app() and re-verified
        at runtime via current_database() and loopback inet_server_addr().
-    3. Verifies Alembic revision head equals 'f8a9b0c1d2e3'.
+    3. Verifies Alembic revision head equals 'm5b6c7d8e9f0'.
     4. Resolves the verified platform-level SUPER_ADMIN (school_id=NULL, active,
        with global SUPER_ADMIN role) without hardcoding production user IDs or emails.
     5. Fails closed under READ COMMITTED + PostgreSQL pg_advisory_xact_lock.
@@ -47,7 +47,7 @@ from app.services.auth.verification_service import VerificationService
 
 EXPECTED_ENV = "development"
 EXPECTED_DB_NAME = "academix_db"
-EXPECTED_ALEMBIC_REVISION = "g9b0c1d2e3f4"
+EXPECTED_ALEMBIC_REVISION = "m5b6c7d8e9f0"
 DEFAULT_POSTGRES_PORT = 5432
 ALLOWED_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 TEST_SCHOOL_LOCK_KEY = 918273646

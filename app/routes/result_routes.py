@@ -7,6 +7,7 @@ from app.models.student_subject_result import StudentSubjectResult
 from app.models.student_term_result import StudentTermResult
 from app.services.auth.decorators import auth_required
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.scratch_card_service import IncompleteScratchCardCoverageError
 
 result_bp = Blueprint("result", __name__)
 
@@ -81,6 +82,45 @@ def serialize_term_result_access_block(term_result: StudentTermResult) -> dict:
         "computation_run_id": term_result.computation_run_id,
         "student_id": term_result.student_id,
         "is_access_blocked": term_result.is_access_blocked,
+    }
+
+
+def serialize_access_block_students(term_results: List[StudentTermResult]) -> dict:
+    """
+    Serializes minimal student identity and access-block state for administrative
+    access-blocking without exposing run metadata or any computed scores,
+    averages, positions, grades, or subject performance records.
+    """
+    students_payload = []
+    for tr in term_results:
+        student = getattr(tr, "student", None)
+        surname = student.surname if student is not None else None
+        first_name = student.first_name if student is not None else None
+        raw_other_name = student.other_name if student is not None else None
+        other_name = (
+            raw_other_name.strip() or None
+            if isinstance(raw_other_name, str)
+            else None
+        )
+        full_name_parts = [
+            p.strip()
+            for p in (surname, first_name, other_name)
+            if isinstance(p, str) and p.strip()
+        ]
+        combined_name = " ".join(full_name_parts) if full_name_parts else None
+
+        students_payload.append({
+            "student_term_result_id": tr.id,
+            "student_id": tr.student_id,
+            "name": combined_name,
+            "registration_number": (
+                student.registration_number if student is not None else None
+            ),
+            "is_access_blocked": tr.is_access_blocked,
+        })
+
+    return {
+        "students": students_payload,
     }
 
 
@@ -413,11 +453,34 @@ def get_run_results(run_id: int):
         return jsonify({"error": "Request body not allowed."}), 400
 
     try:
-        run, results_data = ResultComputationService.get_run_results(
+        run, results_data = ResultComputationService.get_protected_run_results(
             calling_user=g.current_user,
             run_id=run_id,
         )
         return jsonify(serialize_run_results(run, results_data)), 200
+    except IncompleteScratchCardCoverageError as e:
+        return jsonify(e.to_error_payload()), 403
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@result_bp.get("/results/runs/<int:run_id>/access-block-students")
+@auth_required
+def get_access_block_students(run_id: int):
+    if request.args:
+        return jsonify({"error": f"Invalid query parameters: {', '.join(sorted(request.args.keys()))}"}), 400
+
+    if request.get_data(cache=True).strip():
+        return jsonify({"error": "Request body not allowed."}), 400
+
+    try:
+        _run, term_results = ResultComputationService.get_access_block_students(
+            calling_user=g.current_user,
+            run_id=run_id,
+        )
+        return jsonify(serialize_access_block_students(term_results)), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except ValueError as e:

@@ -6,24 +6,65 @@ import string
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from flask import current_app, has_app_context
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.extensions import db
 from app.models.academic_session import AcademicSession
 from app.models.academic_term import AcademicTerm
+from app.models.result_computation_run import ResultComputationRun
 from app.models.school import School
 from app.models.school_class import SchoolClass
 from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_term_placement import StudentTermPlacement
+from app.models.student_term_result import StudentTermResult
 from app.models.user import User
 from app.models.user_role import UserRole
 from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
+
+
+class IncompleteScratchCardCoverageError(PermissionError):
+    """
+    Raised when a computed ResultComputationRun has one or more StudentTermResult rows
+    lacking an exact-context ACTIVE ScratchCard. Exposes only aggregate coverage counts
+    and never student PII, registration numbers, scores, or card credentials.
+    """
+
+    CODE: str = "SCRATCH_CARD_COVERAGE_INCOMPLETE"
+    DEFAULT_MESSAGE: str = (
+        "Access to this academic result is restricted because Scratch Card coverage is "
+        "incomplete for the selected academic context. All computed students must have an "
+        "active Scratch Card before results can be viewed or exported."
+    )
+
+    def __init__(
+        self,
+        total_students: int,
+        covered_students: int,
+        missing_students: int,
+        message: Optional[str] = None,
+    ) -> None:
+        super().__init__(message or self.DEFAULT_MESSAGE)
+        self.code = self.CODE
+        self.total_students = int(total_students)
+        self.covered_students = int(covered_students)
+        self.missing_students = int(missing_students)
+
+    def to_error_payload(self) -> Dict[str, Any]:
+        return {
+            "error": str(self),
+            "code": self.code,
+            "coverage": {
+                "total_students": self.total_students,
+                "covered_students": self.covered_students,
+                "missing_students": self.missing_students,
+            },
+        }
 
 
 class ScratchCardService:
@@ -599,7 +640,11 @@ class ScratchCardService:
 
         db.session.add_all(batch_cards)
         db.session.commit()
-        return batch_results
+        reloaded_by_id = cls._reload_cards_by_ids_with_relations([c.id for c in batch_cards])
+        return [
+            (reloaded_by_id.get(card.id, card), candidate_pin)
+            for card, candidate_pin in batch_results
+        ]
 
     @classmethod
     def _build_with_eager_relations(cls, query):
@@ -611,6 +656,45 @@ class ScratchCardService:
             joinedload(ScratchCard.academic_session),
             joinedload(ScratchCard.academic_term),
         )
+
+    @classmethod
+    def _build_with_selectin_relations(cls, query):
+        """
+        Loads serializer-required relationships via bounded IN queries without adding
+        LEFT OUTER JOIN clauses to FOR SHARE / FOR UPDATE ScratchCard locking queries.
+        """
+        return query.options(
+            selectinload(ScratchCard.created_by_user),
+            selectinload(ScratchCard.school),
+            selectinload(ScratchCard.student),
+            selectinload(ScratchCard.school_class),
+            selectinload(ScratchCard.academic_session),
+            selectinload(ScratchCard.academic_term),
+        )
+
+    @classmethod
+    def _reload_cards_by_ids_with_relations(cls, card_ids: List[int]) -> Dict[int, ScratchCard]:
+        """
+        Reloads committed ScratchCard rows with all serializer-required relationships
+        in bounded batch queries (never one query per card).
+        """
+        unique_ids = sorted({cid for cid in card_ids if cid is not None})
+        if not unique_ids:
+            return {}
+
+        reloaded_by_id: Dict[int, ScratchCard] = {}
+        chunk_size = 1000
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            rows = (
+                cls._build_with_eager_relations(db.session.query(ScratchCard))
+                .filter(ScratchCard.id.in_(chunk))
+                .order_by(ScratchCard.id.asc())
+                .all()
+            )
+            for card in rows:
+                reloaded_by_id[card.id] = card
+        return reloaded_by_id
 
     # =========================================================================
     # Individual Card Generation Workflow
@@ -756,12 +840,6 @@ class ScratchCardService:
                         db.session.rollback()
                         continue
                     card, pin = batch[0]
-                    card = (
-                        cls._build_with_eager_relations(
-                            db.session.query(ScratchCard).filter(ScratchCard.id == card.id)
-                        ).first()
-                        or card
-                    )
                     return card, pin
                 except IntegrityError as ie:
                     db.session.rollback()
@@ -1818,7 +1896,8 @@ class ScratchCardService:
                 try:
                     db.session.add(new_card)
                     db.session.commit()
-                    return new_card, candidate_pin
+                    reloaded_by_id = cls._reload_cards_by_ids_with_relations([new_card.id])
+                    return reloaded_by_id.get(new_card.id, new_card), candidate_pin
                 except IntegrityError as ie:
                     db.session.rollback()
                     if cls._is_active_scope_conflict(ie):
@@ -2327,8 +2406,9 @@ class ScratchCardService:
                     student_map = {s.id: s for s in locked_students}
 
                 cards_list = (
-                    db.session.query(ScratchCard)
-                    .populate_existing()
+                    cls._build_with_selectin_relations(
+                        db.session.query(ScratchCard).populate_existing()
+                    )
                     .filter(
                         ScratchCard.id.in_(sorted(validated_ids)),
                         ScratchCard.school_id == school.id,
@@ -2489,8 +2569,9 @@ class ScratchCardService:
             student_map = {s.id: s for s in locked_students}
 
             locked_cards = (
-                db.session.query(ScratchCard)
-                .populate_existing()
+                cls._build_with_selectin_relations(
+                    db.session.query(ScratchCard).populate_existing()
+                )
                 .filter(
                     ScratchCard.id.in_(sorted(candidate_card_ids)),
                     ScratchCard.school_id == school.id,
@@ -2548,3 +2629,72 @@ class ScratchCardService:
         except Exception:
             db.session.rollback()
             raise
+
+    # =========================================================================
+    # Complete-Coverage Result Visibility Verification
+    # =========================================================================
+
+    @classmethod
+    def ensure_run_scratch_card_coverage(
+        cls,
+        run: ResultComputationRun,
+    ) -> Tuple[int, int]:
+        """
+        Verifies via a single set-based indexed SQL EXISTS query that EVERY
+        StudentTermResult belonging to `run` has a qualifying ACTIVE ScratchCard
+        for the exact (school_id, student_id, school_class_id, academic_session_id,
+        academic_term_id) context with status == 'ACTIVE' and revoked_at IS NULL.
+
+        - Does NOT consider usage_count, first_used_at, or last_used_at.
+        - Does NOT load ScratchCard rows, PINs, or fingerprints into Python memory.
+        - Does NOT acquire row locks on ScratchCard or Student rows.
+        - Includes access-blocked StudentTermResult rows in the required coverage set.
+        - Raises IncompleteScratchCardCoverageError (a PermissionError subclass -> HTTP 403)
+          if even one StudentTermResult lacks a qualifying ACTIVE ScratchCard.
+
+        Returns (total_students, covered_students) when coverage is complete.
+        """
+        if run is None or not isinstance(run, ResultComputationRun):
+            raise ValueError("Valid ResultComputationRun is required for coverage check.")
+
+        run_id = cls._validate_id(run.id, "computation run ID")
+        school_id = cls._validate_id(run.school_id, "school ID")
+        school_class_id = cls._validate_id(run.school_class_id, "school class ID")
+        academic_session_id = cls._validate_id(run.academic_session_id, "academic session ID")
+        academic_term_id = cls._validate_id(run.academic_term_id, "academic term ID")
+
+        active_card_exists = (
+            db.session.query(ScratchCard.id)
+            .filter(
+                ScratchCard.school_id == school_id,
+                ScratchCard.student_id == StudentTermResult.student_id,
+                ScratchCard.school_class_id == school_class_id,
+                ScratchCard.academic_session_id == academic_session_id,
+                ScratchCard.academic_term_id == academic_term_id,
+                ScratchCard.status == ScratchCard.STATUS_ACTIVE,
+                ScratchCard.revoked_at.is_(None),
+            )
+            .correlate(StudentTermResult)
+            .exists()
+        )
+
+        total_students, covered_students = (
+            db.session.query(
+                func.count(StudentTermResult.id),
+                func.coalesce(func.sum(case((active_card_exists, 1), else_=0)), 0),
+            )
+            .filter(StudentTermResult.computation_run_id == run_id)
+            .one()
+        )
+
+        total_count = int(total_students or 0)
+        covered_count = int(covered_students or 0)
+        missing_count = max(0, total_count - covered_count)
+        if missing_count > 0:
+            raise IncompleteScratchCardCoverageError(
+                total_students=total_count,
+                covered_students=covered_count,
+                missing_students=missing_count,
+            )
+
+        return total_count, covered_count

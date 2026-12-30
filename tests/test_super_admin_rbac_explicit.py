@@ -212,13 +212,23 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             password_hash=hashed_password,
             is_active=True,
         )
-        db.session.add_all([cls.user_principal_a, cls.user_principal_b, cls.user_teacher_a])
+        # ICT Admin A (School Alpha)
+        cls.user_ict_a = User(
+            full_name="RBAC ICT Admin Alpha",
+            email="ict_alpha_rbac@test.com",
+            phone="08099111005",
+            school_id=cls.school_a.id,
+            password_hash=hashed_password,
+            is_active=True,
+        )
+        db.session.add_all([cls.user_principal_a, cls.user_principal_b, cls.user_teacher_a, cls.user_ict_a])
         db.session.flush()
 
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
         db.session.add(UserRole(user_id=cls.user_principal_a.id, role_id=cls.role_principal.id, school_id=cls.school_a.id))
         db.session.add(UserRole(user_id=cls.user_principal_b.id, role_id=cls.role_principal.id, school_id=cls.school_b.id))
         db.session.add(UserRole(user_id=cls.user_teacher_a.id, role_id=cls.role_teacher.id, school_id=cls.school_a.id))
+        db.session.add(UserRole(user_id=cls.user_ict_a.id, role_id=cls.role_ict_admin.id, school_id=cls.school_a.id))
         db.session.flush()
 
         # 4. Academic Structure for School Alpha
@@ -1058,7 +1068,7 @@ class TestSuperAdminRBACExplicit(unittest.TestCase):
             academic_term_id=self.term_a.id,
         )
         self.assertIsNotNone(card.id)
-        self.assertEqual(card.school_class_id, self.class_a.id)
+        self.assertEqual(card.school_class_id, self.class_a1.id)
         self.assertEqual(len(pin), 12)
 
         cards = ScratchCardService.list_scratch_cards(

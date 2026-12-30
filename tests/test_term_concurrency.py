@@ -801,7 +801,7 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
         - Simultaneous create_term requests with the same term_number must allow only one creation.
         - Simultaneous create_term requests with case/whitespace-equivalent names must allow only one creation.
         """
-        app = create_app("testing")
+        app = self.app
         conc_session = AcademicSession(
             school_id=self.school_a.id,
             name="2028/2029 Concurrent Dup Session",
@@ -875,11 +875,11 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
 
             t3 = threading.Thread(
                 target=_create_same_name,
-                args=(2, "Special Concurrent Term", date(2029, 1, 5), date(2029, 4, 1)),
+                args=(2, "Conc Test Term", date(2029, 1, 5), date(2029, 4, 1)),
             )
             t4 = threading.Thread(
                 target=_create_same_name,
-                args=(3, "  special concurrent term ", date(2029, 4, 15), date(2029, 7, 15)),
+                args=(3, "  conc test term ", date(2029, 4, 15), date(2029, 7, 15)),
             )
             t3.start()
             t4.start()
@@ -904,13 +904,13 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
         academic session must serialize cleanly without deadlocks or unique-index
         violations and leave strictly one active term.
         """
-        app = create_app("testing")
+        app = self.app
         act_session = AcademicSession(
             school_id=self.school_a.id,
             name="2029/2030 Concurrent Act Session",
             start_date=date(2029, 9, 1),
             end_date=date(2030, 7, 20),
-            is_active=True,
+            is_active=False,
         )
         db.session.add(act_session)
         db.session.flush()
@@ -983,7 +983,7 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
         post-commit state must remain strictly consistent (either the term was deleted
         with zero assignments, or the assignment exists and term deletion was rejected).
         """
-        app = create_app("testing")
+        app = self.app
         race_session = AcademicSession(
             school_id=self.school_a.id,
             name="2030/2031 Delete Race Session",
@@ -1091,7 +1091,7 @@ class TestTermConcurrencyAndAuth(unittest.TestCase):
         - Two threads concurrently updating different terms in the same session to
           case/whitespace-equivalent names must allow only one update.
         """
-        app = create_app("testing")
+        app = self.app
         upd_session = AcademicSession(
             school_id=self.school_a.id,
             name="2031/2032 Concurrent Update Session",

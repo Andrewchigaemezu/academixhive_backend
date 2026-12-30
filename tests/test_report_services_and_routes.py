@@ -21,6 +21,7 @@ from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.school import School
 from app.models.school_class import SchoolClass
+from app.models.scratch_card import ScratchCard
 from app.models.student import Student
 from app.models.student_enrollment import StudentEnrollment
 from app.models.student_subject_result import StudentSubjectResult
@@ -33,6 +34,7 @@ from app.services.auth.auth_service import AuthService
 from app.services.result.broadsheet_service import BroadsheetService
 from app.services.result.master_sheet_service import MasterSheetService
 from app.services.result.result_computation_service import ResultComputationService
+from app.services.result.scratch_card_service import ScratchCardService
 
 
 class TestReportServicesAndRoutes(unittest.TestCase):
@@ -541,6 +543,21 @@ class TestReportServicesAndRoutes(unittest.TestCase):
             db.session.flush()
             cls.created_run_ids.append(cls.run_empty.id)
 
+            # Issue ACTIVE Scratch Cards for primary test cohort (required by complete-coverage policy)
+            for stu in (cls.stu_1, cls.stu_2, cls.stu_3):
+                pin = ScratchCardService.generate_pin()
+                db.session.add(ScratchCard(
+                    school_id=cls.school_a.id,
+                    student_id=stu.id,
+                    school_class_id=cls.class_a1.id,
+                    academic_session_id=cls.session_a.id,
+                    academic_term_id=cls.term_a1.id,
+                    pin=pin,
+                    pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                    status=ScratchCard.STATUS_ACTIVE,
+                    created_by=cls.user_super_admin.id,
+                ))
+
             db.session.commit()
 
         except Exception:
@@ -1046,6 +1063,19 @@ class TestReportServicesAndRoutes(unittest.TestCase):
                 db.session.flush()
                 self.created_sr_ids.append(sr.id)
 
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=stu.id,
+                school_class_id=class_large.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
+
         db.session.commit()
 
         # Test Master Sheet
@@ -1313,6 +1343,18 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         db.session.add(conc_sr)
         db.session.flush()
         self.created_sr_ids.append(conc_sr.id)
+        conc_pin = ScratchCardService.generate_pin()
+        db.session.add(ScratchCard(
+            school_id=self.school_a.id,
+            student_id=conc_student.id,
+            school_class_id=conc_class.id,
+            academic_session_id=self.session_a.id,
+            academic_term_id=self.term_a1.id,
+            pin=conc_pin,
+            pin_fingerprint=ScratchCardService.generate_pin_fingerprint(conc_pin),
+            status=ScratchCard.STATUS_ACTIVE,
+            created_by=self.user_super_admin.id,
+        ))
         db.session.commit()
 
         # Part 1: Deterministic Lock Coordination
@@ -1854,6 +1896,19 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         db.session.add_all([sr_zero, sr_missing])
         db.session.flush()
         self.created_sr_ids.extend([sr_zero.id, sr_missing.id])
+        for stu in (stu_zero, stu_missing):
+            pin = ScratchCardService.generate_pin()
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=stu.id,
+                school_class_id=class_zeros.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+                pin=pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
         db.session.commit()
 
         res = MasterSheetService.get_master_sheet_data(
@@ -2608,6 +2663,10 @@ class TestReportServicesAndRoutes(unittest.TestCase):
 
         run_mock = MagicMock(spec=ResultComputationRun)
         run_mock.id = self.run_published.id
+        run_mock.school_id = self.school_a.id
+        run_mock.academic_session_id = self.session_a.id
+        run_mock.academic_term_id = self.term_a1.id
+        run_mock.school_class_id = self.class_a1.id
         run_mock.computation_version = 1
         run_mock.status = ResultComputationRun.STATUS_PUBLISHED
         run_mock.is_active = True
@@ -2617,10 +2676,17 @@ class TestReportServicesAndRoutes(unittest.TestCase):
         run_mock.created_at = self.run_published.created_at
         run_mock.published_at = self.run_published.published_at
 
-        with patch.object(
-            ResultComputationService,
-            "get_run_results",
-            return_value=(run_mock, [(tr_mock, [sr_dec, sr_dec_missing])]),
+        with (
+            patch.object(
+                ResultComputationService,
+                "get_run_results",
+                return_value=(run_mock, [(tr_mock, [sr_dec, sr_dec_missing])]),
+            ),
+            patch.object(
+                ResultComputationService,
+                "validate_run_integrity",
+                return_value=1,
+            ),
         ):
             # Master sheet retrieves successfully with Decimal scores
             data = MasterSheetService.get_master_sheet_data(

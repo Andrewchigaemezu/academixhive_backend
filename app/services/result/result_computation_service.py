@@ -1,9 +1,9 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, List, Optional, Set, Tuple, Union
-from sqlalchemy import func
+from sqlalchemy import and_, case, func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import aliased, joinedload
 
 from app.extensions import db
 from app.models.academic_session import AcademicSession
@@ -30,6 +30,7 @@ from app.services.academic.score_entry_control_lock_service import ScoreEntryCon
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.result.result_configuration_service import ResultConfigurationService
+from app.services.result.scratch_card_service import ScratchCardService
 
 
 class ResultComputationService:
@@ -1189,6 +1190,251 @@ class ResultComputationService:
         ]
 
         return run, results_data
+
+    @classmethod
+    def validate_run_integrity(
+        cls,
+        run: ResultComputationRun,
+        expected_school_id: Optional[int] = None,
+        expected_school_class_id: Optional[int] = None,
+        expected_term_id: Optional[int] = None,
+        expected_session_id: Optional[int] = None,
+    ) -> int:
+        """
+        Shared set-based integrity validator for ResultComputationRun and its complete
+        stored StudentTermResult population:
+        1. Verifies run metadata matches the expected school/class/term/session scope.
+        2. Verifies the referenced AcademicSession, SchoolClass, and AcademicTerm rows
+           exist and consistently belong to the run's school and session.
+        3. Verifies via a single primary-key OUTER JOIN aggregate query that:
+           - Total stored StudentTermResult rows equal run.student_count.
+           - Every StudentTermResult references a Student in run.school_id,
+             a matching StudentEnrollment in run.academic_session_id (same school & student),
+             and a matching StudentTermPlacement in run.school_class_id & run.academic_term_id
+             (same enrollment, school, and session).
+        Raises ValueError without disclosing student identities on any inconsistency.
+        """
+        if run is None or not isinstance(run, ResultComputationRun):
+            raise ValueError("Valid ResultComputationRun is required for integrity validation.")
+
+        cls._validate_positive_int(run.id, "computation run ID")
+        cls._validate_positive_int(run.school_id, "school ID")
+        cls._validate_positive_int(run.school_class_id, "school class ID")
+        cls._validate_positive_int(run.academic_term_id, "academic term ID")
+        cls._validate_positive_int(run.academic_session_id, "academic session ID")
+
+        if (
+            run.student_count is None
+            or isinstance(run.student_count, bool)
+            or not isinstance(run.student_count, int)
+            or run.student_count < 0
+        ):
+            raise ValueError(
+                f"Inconsistent computation data: Run ID {run.id} has invalid student_count."
+            )
+
+        target_school_id = expected_school_id if expected_school_id is not None else run.school_id
+        target_class_id = (
+            expected_school_class_id if expected_school_class_id is not None else run.school_class_id
+        )
+        target_term_id = expected_term_id if expected_term_id is not None else run.academic_term_id
+        target_session_id = (
+            expected_session_id if expected_session_id is not None else run.academic_session_id
+        )
+
+        if (
+            run.school_id != target_school_id
+            or run.school_class_id != target_class_id
+            or run.academic_session_id != target_session_id
+            or run.academic_term_id != target_term_id
+        ):
+            raise ValueError(
+                f"Inconsistent computation data: Run ID {run.id} metadata does not match "
+                f"the authorized school, academic session, academic term, or school class."
+            )
+
+        run_scope_ok = (
+            db.session.query(SchoolClass.id)
+            .join(AcademicSession, AcademicSession.id == target_session_id)
+            .join(AcademicTerm, AcademicTerm.id == target_term_id)
+            .filter(
+                SchoolClass.id == target_class_id,
+                AcademicSession.school_id == target_school_id,
+                SchoolClass.school_id == target_school_id,
+                SchoolClass.academic_session_id == target_session_id,
+                AcademicTerm.academic_session_id == target_session_id,
+            )
+            .first()
+        )
+        if run_scope_ok is None:
+            raise ValueError(
+                f"Inconsistent computation data: Run ID {run.id} academic hierarchy "
+                f"does not match the run school, session, term, or class."
+            )
+
+        enrollment_session = aliased(AcademicSession)
+
+        valid_record_predicate = and_(
+            Student.id.isnot(None),
+            Student.school_id == target_school_id,
+            StudentEnrollment.id.isnot(None),
+            StudentEnrollment.student_id == StudentTermResult.student_id,
+            StudentEnrollment.academic_session_id == target_session_id,
+            enrollment_session.id.isnot(None),
+            enrollment_session.school_id == target_school_id,
+            StudentTermPlacement.id.isnot(None),
+            StudentTermPlacement.student_enrollment_id == StudentTermResult.student_enrollment_id,
+            StudentTermPlacement.school_class_id == target_class_id,
+            StudentTermPlacement.academic_term_id == target_term_id,
+            SchoolClass.id.isnot(None),
+            SchoolClass.school_id == target_school_id,
+            SchoolClass.academic_session_id == target_session_id,
+            AcademicTerm.id.isnot(None),
+            AcademicTerm.academic_session_id == target_session_id,
+        )
+
+        total_rows, valid_rows = (
+            db.session.query(
+                func.count(StudentTermResult.id),
+                func.coalesce(func.sum(case((valid_record_predicate, 1), else_=0)), 0),
+            )
+            .outerjoin(Student, Student.id == StudentTermResult.student_id)
+            .outerjoin(
+                StudentEnrollment,
+                StudentEnrollment.id == StudentTermResult.student_enrollment_id,
+            )
+            .outerjoin(
+                enrollment_session,
+                enrollment_session.id == StudentEnrollment.academic_session_id,
+            )
+            .outerjoin(
+                StudentTermPlacement,
+                StudentTermPlacement.id == StudentTermResult.student_term_placement_id,
+            )
+            .outerjoin(
+                SchoolClass,
+                SchoolClass.id == StudentTermPlacement.school_class_id,
+            )
+            .outerjoin(
+                AcademicTerm,
+                AcademicTerm.id == StudentTermPlacement.academic_term_id,
+            )
+            .filter(StudentTermResult.computation_run_id == run.id)
+            .one()
+        )
+
+        total_count = int(total_rows or 0)
+        if total_count != run.student_count:
+            raise ValueError(
+                f"Inconsistent computation data: Run ID {run.id} specifies student_count={run.student_count}, "
+                f"but found {total_count} student term result records."
+            )
+
+        invalid_count = total_count - int(valid_rows or 0)
+        if invalid_count > 0:
+            raise ValueError(
+                f"Inconsistent computation data: Run ID {run.id} contains {invalid_count} "
+                f"student term result record(s) with inconsistent student, enrollment, or placement scope."
+            )
+
+        return total_count
+
+    @classmethod
+    def get_protected_run_results(
+        cls,
+        calling_user: Union[User, int],
+        run_id: int,
+    ) -> Tuple[ResultComputationRun, List[Tuple[StudentTermResult, List[StudentSubjectResult]]]]:
+        """
+        User-facing computed result retrieval for GET /api/results/runs/<run_id>/students.
+        Follows the enforced sequence:
+        1. Resolve and authorize caller (via get_run_results()).
+        2. Enforce run-access and teacher-scope restrictions (via get_run_results()).
+        3. Validate run metadata, academic hierarchy, and complete stored StudentTermResult
+           population integrity across all students in the run.
+        4. Enforce complete ACTIVE Scratch Card coverage across every StudentTermResult
+           in the run (including all students even when filtered for Subject Teachers).
+        5. Return (run, results_data).
+        """
+        run, results_data = cls.get_run_results(
+            calling_user=calling_user,
+            run_id=run_id,
+        )
+        cls.validate_run_integrity(run=run)
+        ScratchCardService.ensure_run_scratch_card_coverage(run)
+        return run, results_data
+
+    @classmethod
+    def get_access_block_students(
+        cls,
+        calling_user: Union[User, int],
+        run_id: int,
+    ) -> Tuple[ResultComputationRun, List[StudentTermResult]]:
+        """
+        Restricted student identity and public-access-block lookup for the
+        ResultAccessBlockingTab workflow.
+        - Functions even when Scratch Cards have not yet been generated.
+        - Enforces administrative access (platform SUPER_ADMIN owner or school
+          PRINCIPAL/ICT_ADMIN), tenant/school isolation, `view_results`, and
+          `block_result_access` permissions.
+        - Never loads or returns scores, totals, averages, positions, grades,
+          or StudentSubjectResult records.
+        """
+        cls._validate_positive_int(run_id, "run_id")
+        run = (
+            db.session.query(ResultComputationRun)
+            .options(
+                joinedload(ResultComputationRun.computed_by_user),
+                joinedload(ResultComputationRun.published_by_user),
+                joinedload(ResultComputationRun.unlocked_by_user),
+            )
+            .filter(ResultComputationRun.id == run_id)
+            .first()
+        )
+        if not run:
+            raise ValueError(f"Result computation run with ID {run_id} not found.")
+
+        user, _ = cls._authorize_resource(calling_user, run.school_id, cls.PERMISSION_BLOCK_ACCESS)
+        if not AuthorizationService.has_permission_for_school(
+            user=user,
+            permission_name=cls.PERMISSION_VIEW,
+            school_id=run.school_id,
+        ):
+            raise PermissionError(
+                f"User does not have '{cls.PERMISSION_VIEW}' permission for this school."
+            )
+
+        if not AuthorizationService.is_super_admin(user):
+            admin_roles = {
+                role_name
+                for (role_name,) in (
+                    db.session.query(Role.name)
+                    .join(UserRole, UserRole.role_id == Role.id)
+                    .filter(
+                        UserRole.user_id == user.id,
+                        UserRole.school_id == run.school_id,
+                    )
+                    .all()
+                )
+            }
+            if not (admin_roles & {"PRINCIPAL", "ICT_ADMIN"}):
+                raise PermissionError(
+                    "User does not have an authorized role to manage result access blocking."
+                )
+
+        term_results = (
+            db.session.query(StudentTermResult)
+            .join(Student, Student.id == StudentTermResult.student_id)
+            .options(joinedload(StudentTermResult.student))
+            .filter(StudentTermResult.computation_run_id == run.id)
+            .order_by(
+                func.lower(Student.surname).asc(),
+                func.lower(Student.first_name).asc(),
+                Student.id.asc(),
+            )
+            .all()
+        )
+        return run, term_results
 
     @classmethod
     def check_score_mutation_lock(

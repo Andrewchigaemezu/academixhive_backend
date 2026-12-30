@@ -16,10 +16,12 @@ from app.models.student_term_result import StudentTermResult
 from app.models.subject import Subject
 from app.models.user import User
 from app.models.user_role import UserRole
+from app.services.academic.score_entry_control_lock_service import ScoreEntryControlLockService
 from app.services.auth.authorization_service import AuthorizationService
 from app.services.auth.target_school_resolver import TargetSchoolResolver
 from app.services.result.result_computation_service import ResultComputationService
 from app.services.result.result_configuration_service import ResultConfigurationService
+from app.services.result.scratch_card_service import ScratchCardService
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ class MasterSheetService:
     """
 
     PERMISSION_VIEW_MASTER_SHEETS: str = "view_master_sheets"
+    PERMISSION_VIEW_BROADSHEETS: str = "view_broadsheets"
     PERMISSION_VIEW_RESULTS: str = "view_results"
     ADMIN_ROLES: Set[str] = {"PRINCIPAL", "ICT_ADMIN"}
 
@@ -70,16 +73,19 @@ class MasterSheetService:
         cls,
         calling_user: Union[User, int],
         explicit_school_id: Optional[int] = None,
+        required_permission: Optional[str] = None,
     ) -> Tuple[User, School]:
         """
         Resolves caller identity and target school, enforcing tenant boundaries and RBAC permissions:
-        - SUPER_ADMIN requires an explicit school_id and must satisfy the platform view_results policy.
+        - SUPER_ADMIN requires an explicit school_id belonging to their owned schools and the
+          required report/result permissions.
         - School-bound users (PRINCIPAL, ICT_ADMIN) operate within their assigned school only;
           if explicit_school_id is passed, it must match calling_user.school_id.
         - Only SUPER_ADMIN, PRINCIPAL, and ICT_ADMIN are authorized to view administrative reports.
-        - PRINCIPAL and ICT_ADMIN must possess the view_master_sheets permission.
-        - Preserves the underlying view_results authorization requirement.
+        - Enforces `required_permission` (`view_master_sheets` for Master Sheet or
+          `view_broadsheets` for Broadsheet) as well as `view_results`.
         """
+        perm_to_check = required_permission or cls.PERMISSION_VIEW_MASTER_SHEETS
         user = TargetSchoolResolver.resolve_calling_user(calling_user)
         target_school = TargetSchoolResolver.resolve_target_school(
             calling_user=user,
@@ -105,9 +111,13 @@ class MasterSheetService:
 
         if not AuthorizationService.has_permission_for_school(
             user=user,
-            permission_name=cls.PERMISSION_VIEW_MASTER_SHEETS,
+            permission_name=perm_to_check,
             school_id=target_school.id,
         ):
+            if perm_to_check == cls.PERMISSION_VIEW_BROADSHEETS:
+                raise PermissionError(
+                    "User does not have permission to view broadsheets for this school."
+                )
             raise PermissionError(
                 "User does not have permission to view master sheets for this school."
             )
@@ -229,6 +239,28 @@ class MasterSheetService:
         return active_run
 
     @classmethod
+    def _validate_run_student_placement_integrity(
+        cls,
+        run: ResultComputationRun,
+        target_school_id: int,
+        school_class_id: int,
+        term_id: int,
+        session_id: int,
+    ) -> None:
+        """
+        Delegates to the shared ResultComputationService.validate_run_integrity()
+        validator so MasterSheet, Broadsheet, and protected result retrieval enforce
+        the exact same run-metadata, academic-hierarchy, and placement integrity rules.
+        """
+        ResultComputationService.validate_run_integrity(
+            run=run,
+            expected_school_id=target_school_id,
+            expected_school_class_id=school_class_id,
+            expected_term_id=term_id,
+            expected_session_id=session_id,
+        )
+
+    @classmethod
     def get_master_sheet_data(
         cls,
         calling_user: Union[User, int],
@@ -238,24 +270,45 @@ class MasterSheetService:
         academic_session_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Assembles authoritative Master Sheet data:
-        1. Resolves calling user and target school context.
+        Assembles authoritative Master Sheet data after enforcing `view_master_sheets`,
+        `view_results`, computation-run integrity, and complete Scratch Card coverage.
+        """
+        return cls._assemble_report_data(
+            calling_user=calling_user,
+            school_class_id=school_class_id,
+            academic_term_id=academic_term_id,
+            school_id=school_id,
+            academic_session_id=academic_session_id,
+            required_permission=cls.PERMISSION_VIEW_MASTER_SHEETS,
+        )
+
+    @classmethod
+    def _assemble_report_data(
+        cls,
+        calling_user: Union[User, int],
+        school_class_id: int,
+        academic_term_id: int,
+        school_id: Optional[int] = None,
+        academic_session_id: Optional[int] = None,
+        required_permission: str = PERMISSION_VIEW_MASTER_SHEETS,
+    ) -> Dict[str, Any]:
+        """
+        Shared read-only pipeline for Master Sheet and Broadsheet assembly:
+        1. Resolves calling user, target school, and required RBAC permission.
         2. Validates class, term, and session scoping and tenant ownership.
-        3. Locates and locks active ResultComputationRun under row-level shared lock (FOR SHARE).
-        4. Reuses ResultComputationService.get_run_results() for authoritative result rows.
-        5. Identifies subject offerings belonging strictly to this computation run.
-        6. Validates every offering against the intended School, Class, and Academic Term.
-        7. Orders subjects deterministically by ClassSubjectOffering.display_order.
-        8. Computes class highest, lowest, and average per subject from non-missing scores.
-        9. Preserves authoritative student totals (returning null when unavailable, not 0.0),
-           divisors, final averages, and null positions without ranking.
-        10. Preserves access-blocked students with is_access_blocked flag.
-        11. Represents missing scores explicitly without fabricating zeros.
+        3. Acquires canonical School shared lock before locking active ResultComputationRun (FOR SHARE).
+        4. Revalidates caller/school/permission under locked School state.
+        5. Reuses ResultComputationService.get_run_results() for full, unfiltered run rows.
+        6. Runs all existing run-completeness, offering, weight, and score integrity checks
+           against the complete original run BEFORE checking Scratch Card coverage.
+        7. Verifies complete Scratch Card coverage for every StudentTermResult in the run.
+        8. Computes class highest, lowest, and average per subject and assembles final payload.
         """
         try:
             user, target_school = cls._authorize_caller_and_school(
                 calling_user=calling_user,
                 explicit_school_id=school_id,
+                required_permission=required_permission,
             )
 
             school_class, term, session = cls._validate_academic_scope(
@@ -265,6 +318,14 @@ class MasterSheetService:
                 academic_session_id=academic_session_id,
             )
 
+            locked_school = ScoreEntryControlLockService.lock_school_shared(target_school.id)
+            fresh_user = db.session.get(User, user.id, populate_existing=True)
+            user, target_school = cls._authorize_caller_and_school(
+                calling_user=fresh_user,
+                explicit_school_id=locked_school.id if AuthorizationService.is_super_admin(fresh_user) else school_id,
+                required_permission=required_permission,
+            )
+
             active_run = cls._locate_active_computation_run(
                 target_school_id=target_school.id,
                 school_class_id=school_class.id,
@@ -272,7 +333,7 @@ class MasterSheetService:
                 academic_session_id=session.id,
             )
 
-            # 4. Authoritative result rows via ResultComputationService
+            # 4. Authoritative complete run rows via internal ResultComputationService helper
             run, results_data = ResultComputationService.get_run_results(
                 calling_user=user,
                 run_id=active_run.id,
@@ -407,6 +468,20 @@ class MasterSheetService:
                 run_ca_weight, run_exam_weight = ResultConfigurationService.get_effective_weights(
                     target_school.id
                 )
+
+            # Verify relational Student / Enrollment / Placement integrity for every
+            # StudentTermResult in the run BEFORE checking Scratch Card coverage.
+            cls._validate_run_student_placement_integrity(
+                run=run,
+                target_school_id=target_school.id,
+                school_class_id=school_class.id,
+                term_id=term.id,
+                session_id=session.id,
+            )
+
+            # Verify complete Scratch Card coverage only AFTER all run integrity and
+            # offering validations have passed against the full original run dataset.
+            ScratchCardService.ensure_run_scratch_card_coverage(run)
 
             # Subject-level statistics derived only from non-missing scores
             subject_scores_map: Dict[int, List[Union[int, float, Decimal]]] = {}

@@ -200,6 +200,9 @@ class TestScratchCardRoutesUnit(unittest.TestCase):
             student_obj
         ]
         mock_card_lock_query = MagicMock()
+        mock_card_lock_query.populate_existing.return_value.options.return_value = (
+            mock_card_lock_query.populate_existing.return_value
+        )
         mock_card_lock_query.populate_existing.return_value.filter.return_value.order_by.return_value.with_for_update.return_value.all.return_value = [
             active_card,
             revoked_card,

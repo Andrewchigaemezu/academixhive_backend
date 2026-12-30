@@ -717,6 +717,26 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         )
         self.assertEqual(res_pub.status_code, 200)
 
+        # Complete Scratch Card coverage required for reports, exports, and public redemption
+        raw_pin = "998877665544"
+        other_pin = ScratchCardService.generate_pin()
+        for stu_id, stu_pin in (
+            (self.student_a1.id, raw_pin),
+            (self.student_a2.id, other_pin),
+        ):
+            db.session.add(ScratchCard(
+                school_id=self.school_a.id,
+                student_id=stu_id,
+                school_class_id=self.class_a.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a.id,
+                pin=stu_pin,
+                pin_fingerprint=ScratchCardService.generate_pin_fingerprint(stu_pin),
+                status=ScratchCard.STATUS_ACTIVE,
+                created_by=self.user_super_admin.id,
+            ))
+        db.session.commit()
+
         # Master sheet JSON
         ms_res = self.client.get(
             f"/api/reports/master-sheet?school_class_id={self.class_a.id}&academic_term_id={self.term_a.id}",
@@ -764,21 +784,6 @@ class TestConfigurableCaExamAssessment(unittest.TestCase):
         self.assertEqual(bs_subj["ca_weight"], 50)
 
         # Public scratch-card check & PDF report card
-        raw_pin = "998877665544"
-        card = ScratchCard(
-            school_id=self.school_a.id,
-            student_id=self.student_a1.id,
-            school_class_id=self.class_a.id,
-            academic_session_id=self.session_a.id,
-            academic_term_id=self.term_a.id,
-            pin=raw_pin,
-            pin_fingerprint=ScratchCardService.generate_pin_fingerprint(raw_pin),
-            status=ScratchCard.STATUS_ACTIVE,
-            created_by=self.user_principal_a.id,
-        )
-        db.session.add(card)
-        db.session.commit()
-
         pub_res = self.client.post(
             "/api/public/results/redeem",
             json={

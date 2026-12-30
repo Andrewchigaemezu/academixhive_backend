@@ -321,6 +321,7 @@ class TestStudentPlacementService(unittest.TestCase):
     def tearDown(self):
         db.session.rollback()
         try:
+            db.session.query(ScratchCard).delete(synchronize_session=False)
             db.session.query(StudentSubjectScore).delete(synchronize_session=False)
             db.session.query(ResultComputationRun).delete(synchronize_session=False)
             db.session.query(StudentTermPlacement).delete(synchronize_session=False)
@@ -894,6 +895,13 @@ class TestStudentPlacementService(unittest.TestCase):
         Same-term transfer is blocked if an ACTIVE ScratchCard exists for the source term,
         and succeeds once the active ScratchCard is revoked without mutating the old card's school_class_id.
         """
+        self._seed_placement(
+            self.student_1_id,
+            self.sess_1_id,
+            self.term_1_1_id,
+            self.class_1a_id,
+        )
+
         card, _ = ScratchCardService.generate_scratch_card(
             calling_user=self.sa_a_id,
             school_id=self.school_a_id,

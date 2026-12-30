@@ -6,6 +6,8 @@ from tests.test_schema_isolation_helper import (
 import re
 import unittest
 from datetime import date
+from contextlib import contextmanager
+from sqlalchemy import event
 from werkzeug.security import generate_password_hash
 
 from app.extensions import db
@@ -1236,6 +1238,275 @@ class TestScratchCardPrintingWorkflow(unittest.TestCase):
             ScratchCard.query.filter(ScratchCard.school_id == self.school_a.id).count(),
             initial_count,
         )
+
+    @contextmanager
+    def _capture_select_queries(self):
+        selects = []
+
+        def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+            normalized = " ".join((statement or "").strip().split())
+            if normalized.upper().startswith("SELECT "):
+                selects.append(normalized)
+
+        event.listen(db.engine, "before_cursor_execute", _before_cursor_execute)
+        try:
+            yield selects
+        finally:
+            event.remove(db.engine, "before_cursor_execute", _before_cursor_execute)
+
+    def _seed_batch_students_for_n1(self, count: int = 8):
+        students = []
+        enrollments = []
+        placements = []
+        for idx in range(count):
+            cls_id = self.class_a.id if idx < (count // 2) else self.class_a2.id
+            st = Student(
+                school_id=self.school_a.id,
+                registration_number=f"N1/REG/{idx + 1:03d}",
+                surname="Okeke",
+                first_name=f"Ada{idx + 1:02d}",
+                gender="Female",
+                date_of_birth=date(2011, 1, 1 + idx),
+                is_active=True,
+            )
+            students.append(st)
+        db.session.add_all(students)
+        db.session.flush()
+
+        for st in students:
+            enrollments.append(
+                StudentEnrollment(
+                    student_id=st.id,
+                    academic_session_id=self.session_a.id,
+                    enrollment_date=date(2025, 9, 1),
+                    status="active",
+                )
+            )
+        db.session.add_all(enrollments)
+        db.session.flush()
+
+        for idx, enr in enumerate(enrollments):
+            cls_id = self.class_a.id if idx < (count // 2) else self.class_a2.id
+            placements.append(
+                StudentTermPlacement(
+                    student_enrollment_id=enr.id,
+                    academic_term_id=self.term_a1.id,
+                    school_class_id=cls_id,
+                    placement_date=date(2025, 9, 1),
+                    is_current=True,
+                )
+            )
+        db.session.add_all(placements)
+        db.session.commit()
+        return (
+            [s.id for s in students],
+            [e.id for e in enrollments],
+            [p.id for p in placements],
+        )
+
+    def _cleanup_batch_students_for_n1(self, student_ids, enrollment_ids, placement_ids):
+        db.session.rollback()
+        ScratchCard.query.filter(ScratchCard.school_id == self.school_a.id).delete(synchronize_session=False)
+        if placement_ids:
+            StudentTermPlacement.query.filter(
+                StudentTermPlacement.id.in_(placement_ids)
+            ).delete(synchronize_session=False)
+        if enrollment_ids:
+            StudentEnrollment.query.filter(
+                StudentEnrollment.id.in_(enrollment_ids)
+            ).delete(synchronize_session=False)
+        if student_ids:
+            Student.query.filter(Student.id.in_(student_ids)).delete(synchronize_session=False)
+        db.session.commit()
+
+    def test_22_generation_and_replace_serialize_without_lazy_queries(self):
+        """
+        Verifies bulk, roster, whole-school generation and replacement eagerly load all
+        serializer relationships so serializing N cards performs zero per-card SELECTs.
+        """
+        student_ids, enrollment_ids, placement_ids = self._seed_batch_students_for_n1(count=8)
+        expected_reg_by_sid = {sid: f"N1/REG/{i + 1:03d}" for i, sid in enumerate(student_ids)}
+
+        try:
+            # A. Bulk generation (8 cards) -> 0 SELECTs during metadata & printing serialization
+            bulk_results = ScratchCardService.generate_scratch_cards_bulk(
+                calling_user=self.user_super_admin.id,
+                school_id=self.school_a.id,
+                student_ids=student_ids,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+            )
+            self.assertEqual(len(bulk_results), 8)
+            with self._capture_select_queries() as ser_selects:
+                meta_list = [ScratchCardService.serialize_card_metadata(c) for c, _ in bulk_results]
+                print_list = [ScratchCardService.serialize_card_for_printing(c) for c, _ in bulk_results]
+            self.assertEqual(
+                ser_selects,
+                [],
+                f"Expected 0 lazy SELECTs serializing bulk generation cards, got: {ser_selects}",
+            )
+            self.assertEqual(
+                [(m["student_id"], m["registration_number"]) for m in meta_list],
+                [(sid, expected_reg_by_sid[sid]) for sid in student_ids],
+            )
+            self.assertEqual(
+                [(p["card"]["student_id"], p["card"]["registration_number"]) for p in print_list],
+                [(sid, expected_reg_by_sid[sid]) for sid in student_ids],
+            )
+
+            # B. Replacement returns reloaded replacement card -> 0 SELECTs during serialization
+            first_card_id = bulk_results[0][0].id
+            rep_card, rep_pin = ScratchCardService.replace_scratch_card(
+                calling_user=self.user_super_admin.id,
+                card_id=first_card_id,
+            )
+            self.assertNotEqual(rep_card.id, first_card_id)
+            with self._capture_select_queries() as rep_ser_selects:
+                rep_meta = ScratchCardService.serialize_card_metadata(rep_card)
+                rep_print = ScratchCardService.serialize_card_for_printing(rep_card)
+            self.assertEqual(rep_ser_selects, [])
+            self.assertEqual(rep_meta["registration_number"], expected_reg_by_sid[rep_card.student_id])
+            self.assertEqual(rep_print["card"]["registration_number"], expected_reg_by_sid[rep_card.student_id])
+            self.assertEqual(rep_print["pin"], rep_pin)
+
+            ScratchCard.query.filter(ScratchCard.school_id == self.school_a.id).delete(synchronize_session=False)
+            db.session.commit()
+
+            # C. Whole-school generation (10 active students across class_a & class_a2) -> 0 SELECTs during serialization
+            school_res = ScratchCardService.generate_scratch_cards_for_school(
+                calling_user=self.user_super_admin.id,
+                school_id=self.school_a.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+            )
+            self.assertEqual(school_res["generated_count"], 10)
+            with self._capture_select_queries() as school_ser_selects:
+                school_metas = [ScratchCardService.serialize_card_metadata(c) for c, _ in school_res["items"]]
+                school_prints = [ScratchCardService.serialize_card_for_printing(c) for c, _ in school_res["items"]]
+            self.assertEqual(school_ser_selects, [])
+            for m, p in zip(school_metas, school_prints):
+                if m["student_id"] in expected_reg_by_sid:
+                    self.assertEqual(m["registration_number"], expected_reg_by_sid[m["student_id"]])
+                    self.assertEqual(p["card"]["registration_number"], expected_reg_by_sid[m["student_id"]])
+
+            ScratchCard.query.filter(ScratchCard.school_id == self.school_a.id).delete(synchronize_session=False)
+            db.session.commit()
+
+            # D. Class-roster generation (4 students in class_a2) -> 0 SELECTs during serialization
+            roster_results = ScratchCardService.generate_scratch_cards_for_class_roster(
+                calling_user=self.user_super_admin.id,
+                school_id=self.school_a.id,
+                academic_session_id=self.session_a.id,
+                academic_term_id=self.term_a1.id,
+                school_class_id=self.class_a2.id,
+            )
+            self.assertEqual(len(roster_results), 4)
+            with self._capture_select_queries() as roster_ser_selects:
+                roster_metas = [ScratchCardService.serialize_card_metadata(c) for c, _ in roster_results]
+            self.assertEqual(roster_ser_selects, [])
+            for m in roster_metas:
+                self.assertEqual(m["registration_number"], expected_reg_by_sid[m["student_id"]])
+                self.assertEqual(m["class_name"], "JSS 1 Silver")
+        finally:
+            self._cleanup_batch_students_for_n1(student_ids, enrollment_ids, placement_ids)
+
+    def test_23_reprint_mode_a_and_b_use_bounded_queries_without_extra_table_locks(self):
+        """
+        With expired SQLAlchemy ORM state, verifies both Mode A (explicit card_ids) and
+        Mode B (criteria + pagination) execute bounded constant queries independent of N
+        and do not apply FOR SHARE / FOR UPDATE across joined relationship tables.
+        """
+        sa_id = self.user_super_admin.id
+        school_id = self.school_a.id
+        session_id = self.session_a.id
+        term_id = self.term_a1.id
+
+        student_ids, enrollment_ids, placement_ids = self._seed_batch_students_for_n1(count=8)
+        expected_reg_by_sid = {sid: f"N1/REG/{i + 1:03d}" for i, sid in enumerate(student_ids)}
+
+        try:
+            bulk_results = ScratchCardService.generate_scratch_cards_bulk(
+                calling_user=sa_id,
+                school_id=school_id,
+                student_ids=student_ids,
+                academic_session_id=session_id,
+                academic_term_id=term_id,
+            )
+            all_card_ids = [c.id for c, _ in bulk_results]
+            two_ids = list(reversed(all_card_ids[:2]))
+            eight_ids = list(reversed(all_card_ids))
+
+            # Mode A: Expire entire identity map before N=2 vs N=8 -> bounded query count
+            db.session.commit()
+            db.session.expire_all()
+            with self._capture_select_queries() as mode_a_small:
+                res_a2 = ScratchCardService.reprint_scratch_cards(
+                    calling_user=sa_id,
+                    school_id=school_id,
+                    card_ids=two_ids,
+                )
+            db.session.expire_all()
+            with self._capture_select_queries() as mode_a_large:
+                res_a8 = ScratchCardService.reprint_scratch_cards(
+                    calling_user=sa_id,
+                    school_id=school_id,
+                    card_ids=eight_ids,
+                )
+
+            self.assertEqual([it["card"]["id"] for it in res_a2], two_ids)
+            self.assertEqual([it["card"]["id"] for it in res_a8], eight_ids)
+            for it in res_a8:
+                self.assertEqual(
+                    it["card"]["registration_number"],
+                    expected_reg_by_sid[it["card"]["student_id"]],
+                )
+            self.assertEqual(
+                len(mode_a_large),
+                len(mode_a_small),
+                f"Mode A query count grew with card count ({len(mode_a_small)} vs {len(mode_a_large)}): {mode_a_large}",
+            )
+            for sql in mode_a_large:
+                if "FROM scratch_cards" in sql and ("FOR SHARE" in sql or "FOR UPDATE" in sql):
+                    self.assertNotIn("JOIN ", sql.upper())
+
+            # Mode B: Expire entire identity map before N=2 vs N=8 -> bounded query count
+            db.session.expire_all()
+            with self._capture_select_queries() as mode_b_small:
+                res_b2 = ScratchCardService.reprint_scratch_cards(
+                    calling_user=sa_id,
+                    school_id=school_id,
+                    academic_session_id=session_id,
+                    academic_term_id=term_id,
+                    page=1,
+                    per_page=2,
+                )
+            db.session.expire_all()
+            with self._capture_select_queries() as mode_b_large:
+                res_b8 = ScratchCardService.reprint_scratch_cards(
+                    calling_user=sa_id,
+                    school_id=school_id,
+                    academic_session_id=session_id,
+                    academic_term_id=term_id,
+                    page=1,
+                    per_page=8,
+                )
+
+            self.assertEqual(len(res_b2), 2)
+            self.assertEqual(len(res_b8), 8)
+            self.assertEqual(
+                [it["card"]["registration_number"] for it in res_b8],
+                [f"N1/REG/{i + 1:03d}" for i in range(8)],
+            )
+            self.assertEqual(
+                len(mode_b_large),
+                len(mode_b_small),
+                f"Mode B query count grew with card count ({len(mode_b_small)} vs {len(mode_b_large)}): {mode_b_large}",
+            )
+            for sql in mode_b_large:
+                if "FROM scratch_cards" in sql and ("FOR SHARE" in sql or "FOR UPDATE" in sql):
+                    self.assertNotIn("JOIN ", sql.upper())
+        finally:
+            self._cleanup_batch_students_for_n1(student_ids, enrollment_ids, placement_ids)
 
 
 if __name__ == "__main__":

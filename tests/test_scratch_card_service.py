@@ -1,6 +1,7 @@
 import hashlib
 import threading
-from datetime import date, datetime, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from tests.test_schema_isolation_helper import setup_isolated_schema, teardown_isolated_schema
@@ -3473,11 +3474,12 @@ class TestScratchCardService(unittest.TestCase):
             )
             self.assertEqual(card_a.school_class_id, self.class_alpha.id)
 
-            t_use_1 = datetime(2026, 2, 1, 9, 0, tzinfo=timezone.utc)
-            t_use_2 = datetime(2026, 2, 2, 10, 30, tzinfo=timezone.utc)
+            t_use_1 = card_a.created_at + timedelta(microseconds=1)
+            t_use_2 = card_a.created_at + timedelta(microseconds=2)
             card_a.record_use(used_at=t_use_1)
             card_a.record_use(used_at=t_use_2)
             db.session.commit()
+            time.sleep(0.01)
 
             # 2. Same-term transfer blocked while active card is unresolved
             with self.assertRaises(ValueError) as transfer_blocked:

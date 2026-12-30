@@ -8,6 +8,7 @@ from app.services.auth.decorators import auth_required
 from app.services.result.broadsheet_service import BroadsheetService
 from app.services.result.master_sheet_service import MasterSheetService
 from app.services.result.report_export_service import ReportExportService
+from app.services.result.scratch_card_service import IncompleteScratchCardCoverageError
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,12 @@ def _sanitize_filename_component(val: Optional[str], fallback: str) -> str:
     return cleaned or fallback
 
 
+def _permission_error_response(error: PermissionError):
+    if isinstance(error, IncompleteScratchCardCoverageError):
+        return jsonify(error.to_error_payload()), 403
+    return jsonify({"error": str(error)}), 403
+
+
 @report_bp.after_request
 def _apply_no_cache_headers(response):
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -125,7 +132,7 @@ def get_master_sheet():
         return jsonify(data), 200
 
     except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+        return _permission_error_response(e)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception:
@@ -189,7 +196,7 @@ def export_master_sheet():
         return response
 
     except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+        return _permission_error_response(e)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception:
@@ -228,7 +235,7 @@ def get_broadsheet():
         return jsonify(data), 200
 
     except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+        return _permission_error_response(e)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception:
@@ -295,7 +302,7 @@ def export_broadsheet():
         return response
 
     except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+        return _permission_error_response(e)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception:
