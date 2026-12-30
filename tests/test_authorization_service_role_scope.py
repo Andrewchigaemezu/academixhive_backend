@@ -65,14 +65,12 @@ class TestAuthorizationServiceRoleScope(unittest.TestCase):
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
             code_hash=hashlib.sha256(b"AUTHZ_SCOPE_CODE_A").hexdigest(),
-            code_prefix="ACX-AZSA",
             issuer_id=cls.platform_owner.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
             code_hash=hashlib.sha256(b"AUTHZ_SCOPE_CODE_B").hexdigest(),
-            code_prefix="ACX-AZSB",
             issuer_id=cls.platform_owner.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
@@ -329,7 +327,6 @@ class TestAuthorizationServiceRoleScope(unittest.TestCase):
 
         code_rev = SchoolAccessCode(
             code_hash=hashlib.sha256(b"AUTHZ_REV_CODE").hexdigest(),
-            code_prefix="ACX-AZREV",
             issuer_id=sa2.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),

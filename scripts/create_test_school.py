@@ -47,7 +47,7 @@ from app.services.auth.verification_service import VerificationService
 
 EXPECTED_ENV = "development"
 EXPECTED_DB_NAME = "academix_db"
-EXPECTED_ALEMBIC_REVISION = "m5b6c7d8e9f0"
+EXPECTED_ALEMBIC_REVISION = "n6c7d8e9f0a1"
 DEFAULT_POSTGRES_PORT = 5432
 ALLOWED_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 TEST_SCHOOL_LOCK_KEY = 918273646

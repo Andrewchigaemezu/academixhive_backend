@@ -98,7 +98,6 @@ class TestPasswordResetVerification(unittest.TestCase):
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
         cls.school_access_code = SchoolAccessCode(
-            code_prefix="TESTPWD1",
             code_hash=hashlib.sha256(b"TESTPWD1-RESET-CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -2025,7 +2024,6 @@ class TestPasswordResetVerification(unittest.TestCase):
         self.assertEqual(bind.dialect.name, "postgresql")
 
         other_code = SchoolAccessCode(
-            code_prefix="DEADLCK2",
             code_hash=hashlib.sha256(b"DEADLCK2-CODE").hexdigest(),
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

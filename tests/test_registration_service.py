@@ -58,14 +58,12 @@ class TestRegistrationService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-REGA",
             code_hash=hashlib.sha256(b"REG_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.sa.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-REGB",
             code_hash=hashlib.sha256(b"REG_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.sa.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

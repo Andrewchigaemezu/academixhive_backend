@@ -63,7 +63,6 @@ class TestMandatoryPasswordChange(unittest.TestCase):
         )
 
         cls.school_access_code = SchoolAccessCode(
-            code_prefix="TESTMPW1",
             code_hash=hashlib.sha256(b"TESTMPW1-MPWD-CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

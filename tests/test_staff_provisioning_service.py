@@ -87,14 +87,12 @@ class TestStaffProvisioningService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-SPSA",
             code_hash=hashlib.sha256(b"SPS_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.sa_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-SPSB",
             code_hash=hashlib.sha256(b"SPS_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.sa_b.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -589,7 +587,6 @@ class TestStaffProvisioningService(unittest.TestCase):
         # Concurrent SchoolService.delete_school vs provision_staff on a disposable school -> zero deadlocks
         now = datetime.now(timezone.utc)
         code_disp = SchoolAccessCode(
-            code_prefix="ACX-SPDS",
             code_hash=hashlib.sha256(b"SPS_DISPOSABLE").hexdigest(),
             issuer_id=self.sa_a_id,
             status=SchoolAccessCode.STATUS_REDEEMED,

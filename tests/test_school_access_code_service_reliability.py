@@ -680,42 +680,79 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
         app_after = db.session.get(SchoolRegistrationApplication, app_b.id)
         self.assertEqual(app_after.status, SchoolRegistrationApplication.STATUS_PENDING)
 
-    def test_09_code_prefix_masking_and_canonicalization(self):
+    def test_09_new_format_plaintext_retrieval_and_legacy_compatibility(self):
         """
-        Verify masked prefix exposes only non-secret prefix + last 4 chars, plaintext
-        is never returned by list/detail, and canonicalization normalizes whitespace/case
-        without altering internal hyphens.
+        Verify:
+        1. Newly generated codes match exact format ACADEMIXHIVE-XXXXXXYYYY (6 digits + 4 A-Z, leading zeros kept).
+        2. Plaintext `code` and SHA-256 `code_hash` are both persisted consistently without `code_prefix`.
+        3. Issuing Super Admin can retrieve plaintext via list/detail across all lifecycle statuses without mutating status.
+        4. Legacy hash-only codes (code=None) validate and redeem cleanly while reporting code_recoverable=False.
+        5. Lowercase/whitespace canonicalization validates cleanly without removing internal hyphen.
         """
         gen = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
         raw_code = gen["code"]
-        self.assertEqual(gen["code_prefix"], f"{SchoolAccessCodeService.CODE_PREFIX}-...{raw_code[-4:]}")
-        self.assertLessEqual(len(gen["code_prefix"]), 32)
-        # No random characters from the first 3 segments are exposed in code_prefix
-        first_three_segments = raw_code[len(SchoolAccessCodeService.CODE_PREFIX) + 1:-5]
-        self.assertNotIn(first_three_segments[:4], gen["code_prefix"])
+        self.assertRegex(raw_code, r"^ACADEMIXHIVE-[0-9]{6}[A-Z]{4}$")
+        self.assertNotIn("code_prefix", gen)
+        self.assertTrue(gen["code_recoverable"])
+
+        # Leading-zero preservation check
+        with patch.object(SchoolAccessCodeService, "_generate_secure_code", return_value="ACADEMIXHIVE-004821QZKM"):
+            lz_gen = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        self.assertEqual(lz_gen["code"], "ACADEMIXHIVE-004821QZKM")
 
         code_row = db.session.get(SchoolAccessCode, gen["id"])
+        self.assertEqual(code_row.code, raw_code)
         self.assertEqual(code_row.code_hash, SchoolAccessCodeService._hash_code(raw_code))
         self.assertEqual(code_row.code_hash, SchoolAccessCodeService._hash_code(f"  {raw_code.lower()}  "))
 
-        # List and detail never return plaintext code
+        # List and detail return plaintext `code` for owning Super Admin without altering status
         listed = [i for i in SchoolAccessCodeService.list_access_codes(self.super_admin_a)["items"] if i["id"] == gen["id"]][0]
-        self.assertNotIn("code", listed)
+        self.assertEqual(listed["code"], raw_code)
+        self.assertTrue(listed["code_recoverable"])
         self.assertNotIn("code_hash", listed)
+        self.assertNotIn("code_prefix", listed)
         detail = SchoolAccessCodeService.get_access_code(self.super_admin_a, gen["id"])
-        self.assertNotIn("code", detail)
+        self.assertEqual(detail["code"], raw_code)
+        self.assertTrue(detail["code_recoverable"])
         self.assertNotIn("code_hash", detail)
-        self.assertEqual(detail["code_prefix"], gen["code_prefix"])
+        self.assertNotIn("code_prefix", detail)
+        self.assertEqual(db.session.get(SchoolAccessCode, gen["id"]).status, SchoolAccessCode.STATUS_ACTIVE)
 
-        # Lowercase + surrounding whitespace validate cleanly
+        # Public validation validates without returning plaintext or prefix
         val_res = SchoolAccessCodeService.validate_public_access_code(f"  {raw_code.lower()}  ")
         self.assertTrue(val_res["valid"])
-        self.assertEqual(val_res["code_prefix"], gen["code_prefix"])
+        self.assertNotIn("code", val_res)
+        self.assertNotIn("code_prefix", val_res)
 
-        # Stripping internal hyphens is NOT accepted as matching the canonical code
         with self.assertRaises(ValueError) as ctx:
             SchoolAccessCodeService.validate_public_access_code(raw_code.replace("-", ""))
         self.assertEqual(str(ctx.exception), "Invalid or ineligible access code.")
+
+        # Legacy hash-only record (code=None) validates and serializes honestly
+        legacy_raw = "ACADEMIXHIVE-CDAM-HWNF-6BG6-FDLQ"
+        legacy_row = SchoolAccessCode(
+            code=None,
+            code_hash=SchoolAccessCodeService._hash_code(legacy_raw),
+            issuer_id=self.super_admin_a.id,
+            status=SchoolAccessCode.STATUS_ACTIVE,
+        )
+        db.session.add(legacy_row)
+        db.session.commit()
+
+        legacy_val = SchoolAccessCodeService.validate_public_access_code(legacy_raw)
+        self.assertTrue(legacy_val["valid"])
+        legacy_detail = SchoolAccessCodeService.get_access_code(self.super_admin_a, legacy_row.id)
+        self.assertIsNone(legacy_detail["code"])
+        self.assertFalse(legacy_detail["code_recoverable"])
+        legacy_list = [i for i in SchoolAccessCodeService.list_access_codes(self.super_admin_a)["items"] if i["id"] == legacy_row.id][0]
+        self.assertIsNone(legacy_list["code"])
+        self.assertFalse(legacy_list["code_recoverable"])
+
+        # Retrievable across RESERVED, REVOKED, REDEEMED, EXPIRED
+        SchoolAccessCodeService.revoke_access_code(self.super_admin_a, lz_gen["id"], "Audit check")
+        rev_detail = SchoolAccessCodeService.get_access_code(self.super_admin_a, lz_gen["id"])
+        self.assertEqual(rev_detail["status"], SchoolAccessCode.STATUS_REVOKED)
+        self.assertEqual(rev_detail["code"], "ACADEMIXHIVE-004821QZKM")
 
     @patch("app.services.auth.school_registration_service.send_email", return_value=True)
     def test_10_public_validation_prevents_state_enumeration_and_does_not_mutate(self, mock_email):
@@ -942,10 +979,9 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
             db.session.expire(rec)
             self.assertEqual(rec.status, SchoolAccessCode.STATUS_ACTIVE)
 
-        # 2. Two codes with identical masked code_prefix suffix coexist without collision
-        raw_1 = f"{SchoolAccessCodeService.CODE_PREFIX}-AAAA-BBBB-CCCC-XY79"
-        raw_2 = f"{SchoolAccessCodeService.CODE_PREFIX}-DDDD-EEEE-FFFF-XY79"
-        shared_prefix = f"{SchoolAccessCodeService.CODE_PREFIX}-...XY79"
+        # 2. Leading-zero codes persist verbatim and validate cleanly
+        raw_1 = "ACADEMIXHIVE-000001XYAB"
+        raw_2 = "ACADEMIXHIVE-000002XYCD"
 
         with patch.object(
             SchoolAccessCodeService,
@@ -955,14 +991,371 @@ class TestSchoolAccessCodeServiceReliability(unittest.TestCase):
             gen_1 = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
             gen_2 = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
 
-        self.assertEqual(gen_1["code_prefix"], shared_prefix)
-        self.assertEqual(gen_2["code_prefix"], shared_prefix)
+        self.assertEqual(gen_1["code"], raw_1)
+        self.assertEqual(gen_2["code"], raw_2)
         self.assertNotEqual(gen_1["id"], gen_2["id"])
 
         val_1 = SchoolAccessCodeService.validate_public_access_code(raw_1)
         val_2 = SchoolAccessCodeService.validate_public_access_code(raw_2)
-        self.assertEqual(val_1["code_prefix"], shared_prefix)
-        self.assertEqual(val_2["code_prefix"], shared_prefix)
+        self.assertTrue(val_1["valid"])
+        self.assertTrue(val_2["valid"])
+
+    def test_13_bulk_generation_atomicity_and_single_use_isolation(self):
+        """
+        Verify generate_access_codes_bulk():
+        1. Rolls back atomically leaving zero partial records on persistence error.
+        2. Retries cleanly on hash collision.
+        3. Produces independent single-use codes isolated to the issuing SUPER_ADMIN.
+        """
+        before_count = SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count()
+
+        with patch.object(db.session, "commit", side_effect=RuntimeError("Simulated bulk commit failure")):
+            with self.assertRaises(RuntimeError):
+                SchoolAccessCodeService.generate_access_codes_bulk(
+                    self.super_admin_a,
+                    count=4,
+                    expires_in_days=14,
+                )
+
+        self.assertEqual(
+            SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count(),
+            before_count,
+        )
+
+        # Retry on hash collision still commits all requested codes atomically
+        real_commit = db.session.commit
+        commit_calls = 0
+
+        def mock_collision_then_ok():
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                orig_exc = Exception(
+                    'duplicate key value violates unique constraint "uq_school_access_codes_code_hash"'
+                )
+                orig_exc.pgcode = "23505"
+                raise IntegrityError("INSERT INTO school_access_codes ...", [], orig_exc)
+            return real_commit()
+
+        with patch.object(db.session, "commit", side_effect=mock_collision_then_ok):
+            bulk_res = SchoolAccessCodeService.generate_access_codes_bulk(
+                self.super_admin_a,
+                count=3,
+                expires_in_days=30,
+            )
+
+        self.assertEqual(commit_calls, 2)
+        self.assertEqual(bulk_res["count"], 3)
+        self.assertEqual(len(bulk_res["items"]), 3)
+        self.assertEqual(
+            SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count(),
+            before_count + 3,
+        )
+
+        item_1, item_2, item_3 = bulk_res["items"]
+
+        # Issuer isolation: Super Admin B cannot inspect any of the bulk-generated codes
+        with self.assertRaises(ValueError):
+            SchoolAccessCodeService.get_access_code(self.super_admin_b, item_1["id"])
+
+        # Each bulk-generated code is strictly single-use and independent
+        vc_1 = self._setup_verification_code("bulk_school_1@donec.test")
+        tok_1 = SchoolRegistrationService.verify_applicant_email(
+            applicant_email="bulk_school_1@donec.test",
+            access_code=item_1["code"],
+            verification_code=vc_1,
+        )["verification_token"]
+        app_1 = SchoolRegistrationService.submit_application({
+            "school_name": "Bulk Code School One",
+            "school_email": "bulk_school_1@donec.test",
+            "school_phone": "08012340001",
+            "school_address": "1 Bulk Way",
+            "applicant_name": "Principal One",
+            "applicant_email": "bulk_school_1@donec.test",
+            "applicant_phone": "08012340001",
+            "verification_token": tok_1,
+            "access_code": item_1["code"],
+        })
+        with patch("app.services.auth.school_registration_service.send_email") as mock_send_email:
+            SchoolRegistrationService.approve_application(self.super_admin_a, app_1.id)
+        mock_send_email.assert_called_once()
+        db.session.expire_all()
+
+        self.assertEqual(
+            db.session.get(SchoolAccessCode, item_1["id"]).status,
+            SchoolAccessCode.STATUS_REDEEMED,
+        )
+        self.assertEqual(
+            db.session.get(SchoolAccessCode, item_2["id"]).status,
+            SchoolAccessCode.STATUS_ACTIVE,
+        )
+        self.assertEqual(
+            db.session.get(SchoolAccessCode, item_3["id"]).status,
+            SchoolAccessCode.STATUS_ACTIVE,
+        )
+
+        # Code 1 cannot be reused by a second application
+        vc_reuse = self._setup_verification_code("bulk_school_reuse@donec.test")
+        with self.assertRaises((ValueError, ConflictError)):
+            SchoolRegistrationService.verify_applicant_email(
+                applicant_email="bulk_school_reuse@donec.test",
+                access_code=item_1["code"],
+                verification_code=vc_reuse,
+            )
+
+    def test_14_bulk_transaction_ordering_serialization_rollback_and_validation(self):
+        """
+        Verify:
+        1. Type annotations (including List) resolve cleanly on SchoolAccessCodeService.
+        2. Flush and response serialization happen inside the transaction BEFORE commit.
+        3. Flush failure or serialization failure rolls back all newly created records without committing.
+        4. Hash collision on retry discards failed attempt data and returns only committed codes.
+        5. Invalid bulk quantities (booleans, <= 0, non-int, > 100) are rejected with ValueError.
+        6. Expiration is applied identically across all bulk-generated codes and persisted rows.
+        """
+        import typing
+
+        hints = typing.get_type_hints(SchoolAccessCodeService._persist_generated_codes)
+        self.assertIn("return", hints)
+
+        # Invalid quantities rejected with zero DB writes
+        before_count = SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count()
+        invalid_counts = [True, False, 0, -1, -50, 1.5, "3", None, SchoolAccessCodeService.MAX_BULK_GENERATION_COUNT + 1]
+        for bad_count in invalid_counts:
+            with self.assertRaises(ValueError) as ctx:
+                SchoolAccessCodeService.generate_access_codes_bulk(
+                    self.super_admin_a,
+                    count=bad_count,
+                )
+            self.assertIn("count must be an integer between 1 and", str(ctx.exception))
+        self.assertEqual(
+            SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count(),
+            before_count,
+        )
+
+        # Execution order: flush -> serialize all items -> commit
+        events = []
+        real_flush = db.session.flush
+        real_serialize = SchoolAccessCodeService._serialize_generated_code.__func__
+        real_commit = db.session.commit
+
+        def tracked_flush(*args, **kwargs):
+            events.append("flush")
+            return real_flush(*args, **kwargs)
+
+        def tracked_serialize(cls_arg, access_code, raw_code):
+            events.append(("serialize", access_code.id is not None, raw_code))
+            return real_serialize(cls_arg, access_code, raw_code)
+
+        def tracked_commit():
+            events.append("commit")
+            return real_commit()
+
+        with patch.object(db.session, "flush", side_effect=tracked_flush), patch.object(
+            SchoolAccessCodeService,
+            "_serialize_generated_code",
+            classmethod(tracked_serialize),
+        ), patch.object(db.session, "commit", side_effect=tracked_commit):
+            bulk_ordered = SchoolAccessCodeService.generate_access_codes_bulk(
+                self.super_admin_a,
+                count=3,
+                expires_in_days=21,
+            )
+
+        self.assertEqual(events[0], "flush")
+        self.assertEqual(len(events), 5)  # flush, 3 serializations, commit
+        for idx in (1, 2, 3):
+            self.assertEqual(events[idx][0], "serialize")
+            self.assertTrue(events[idx][1])  # id already assigned by flush() before serialize
+        self.assertEqual(events[4], "commit")
+
+        # Expiration consistency and issuer ownership across all response items and DB rows
+        expected_expiry = bulk_ordered["expires_at"]
+        self.assertIsNotNone(expected_expiry)
+        returned_ids = [item["id"] for item in bulk_ordered["items"]]
+        returned_codes = [item["code"] for item in bulk_ordered["items"]]
+        self.assertEqual(len(set(returned_ids)), 3)
+        self.assertEqual(len(set(returned_codes)), 3)
+        for item in bulk_ordered["items"]:
+            self.assertEqual(item["issuer_id"], self.super_admin_a.id)
+            self.assertEqual(item["expires_at"], expected_expiry)
+            row = db.session.get(SchoolAccessCode, item["id"])
+            self.assertIsNotNone(row)
+            self.assertEqual(row.issuer_id, self.super_admin_a.id)
+            self.assertEqual(
+                SchoolAccessCodeService._format_utc_iso(row.expires_at),
+                expected_expiry,
+            )
+
+        count_after_ordered = SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count()
+
+        # Serialization failure on 2nd item rolls back ALL flushed records without calling commit()
+        serialize_attempts = 0
+        commit_mock_called = 0
+
+        def fail_second_serialize(cls_arg, access_code, raw_code):
+            nonlocal serialize_attempts
+            serialize_attempts += 1
+            if serialize_attempts == 2:
+                raise RuntimeError("Simulated response serialization failure")
+            return real_serialize(cls_arg, access_code, raw_code)
+
+        def fail_if_committed():
+            nonlocal commit_mock_called
+            commit_mock_called += 1
+            return real_commit()
+
+        with patch.object(
+            SchoolAccessCodeService,
+            "_serialize_generated_code",
+            classmethod(fail_second_serialize),
+        ), patch.object(db.session, "commit", side_effect=fail_if_committed):
+            with self.assertRaises(RuntimeError) as ctx_ser:
+                SchoolAccessCodeService.generate_access_codes_bulk(
+                    self.super_admin_a,
+                    count=3,
+                    expires_in_days=10,
+                )
+            self.assertIn("Simulated response serialization failure", str(ctx_ser.exception))
+
+        self.assertEqual(commit_mock_called, 0)
+        db.session.expire_all()
+        self.assertEqual(
+            SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count(),
+            count_after_ordered,
+        )
+
+        # Flush IntegrityError collision retries cleanly and never returns codes from failed attempt
+        flush_attempts = 0
+        failed_batch_codes = [
+            f"{SchoolAccessCodeService.CODE_PREFIX}-000001FAIL",
+            f"{SchoolAccessCodeService.CODE_PREFIX}-000002FAIL",
+        ]
+        retry_batch_codes = [
+            f"{SchoolAccessCodeService.CODE_PREFIX}-000003GOOD",
+            f"{SchoolAccessCodeService.CODE_PREFIX}-000004GOOD",
+        ]
+
+        def flush_collision_first_attempt(*args, **kwargs):
+            nonlocal flush_attempts
+            flush_attempts += 1
+            if flush_attempts == 1:
+                orig_exc = Exception(
+                    'duplicate key value violates unique constraint "uq_school_access_codes_code_hash"'
+                )
+                orig_exc.pgcode = "23505"
+                raise IntegrityError("INSERT INTO school_access_codes ...", [], orig_exc)
+            return real_flush(*args, **kwargs)
+
+        with patch.object(
+            SchoolAccessCodeService,
+            "_generate_secure_code",
+            side_effect=failed_batch_codes + retry_batch_codes,
+        ), patch.object(db.session, "flush", side_effect=flush_collision_first_attempt):
+            retried_bulk = SchoolAccessCodeService.generate_access_codes_bulk(
+                self.super_admin_a,
+                count=2,
+                expires_in_days=7,
+            )
+
+        self.assertEqual(flush_attempts, 2)
+        self.assertEqual([i["code"] for i in retried_bulk["items"]], retry_batch_codes)
+        for bad_code in failed_batch_codes:
+            self.assertNotIn(bad_code, [i["code"] for i in retried_bulk["items"]])
+            self.assertIsNone(
+                SchoolAccessCode.query.filter_by(
+                    code_hash=SchoolAccessCodeService._hash_code(bad_code)
+                ).first()
+            )
+        for good_code in retry_batch_codes:
+            self.assertIsNotNone(
+                SchoolAccessCode.query.filter_by(
+                    code_hash=SchoolAccessCodeService._hash_code(good_code)
+                ).first()
+            )
+
+    def test_15_targeted_bulk_slot_regeneration_and_redeemed_code_visibility(self):
+        """
+        Verify:
+        1. Pre-check DB collision in bulk replaces ONLY colliding slots and retains non-colliding candidates.
+        2. Redeemed and RESERVED codes remain fully retrievable in plaintext for the issuing Super Admin.
+        """
+        existing = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
+        existing_code = existing["code"]
+        kept_code_1 = "ACADEMIXHIVE-000011KEEP"
+        kept_code_2 = "ACADEMIXHIVE-000022KEEP"
+        replacement_code = "ACADEMIXHIVE-000033REPL"
+
+        # 3-code bulk where candidate #2 collides with existing DB row:
+        # candidate #1 and #3 must be kept, and ONLY slot #2 is replaced by the 4th draw.
+        with patch.object(
+            SchoolAccessCodeService,
+            "_generate_secure_code",
+            side_effect=[kept_code_1, existing_code, kept_code_2, replacement_code],
+        ) as mock_gen:
+            bulk = SchoolAccessCodeService.generate_access_codes_bulk(
+                self.super_admin_a,
+                count=3,
+            )
+
+        self.assertEqual(mock_gen.call_count, 4)
+        returned_codes = [item["code"] for item in bulk["items"]]
+        self.assertEqual(returned_codes, [kept_code_1, kept_code_2, replacement_code])
+
+        # Verify RESERVED and REDEEMED still expose full plaintext to owner
+        vc = self._setup_verification_code("visibility_redeem@donec.test")
+        tok = SchoolRegistrationService.verify_applicant_email(
+            applicant_email="visibility_redeem@donec.test",
+            access_code=kept_code_1,
+            verification_code=vc,
+        )["verification_token"]
+        app = SchoolRegistrationService.submit_application({
+            "school_name": "Visibility School",
+            "school_email": "visibility_redeem@donec.test",
+            "school_phone": "08099990001",
+            "school_address": "10 Visibility Rd",
+            "applicant_name": "Visibility Principal",
+            "applicant_email": "visibility_redeem@donec.test",
+            "applicant_phone": "08099990001",
+            "verification_token": tok,
+            "access_code": kept_code_1,
+        })
+        res_item = SchoolAccessCodeService.get_access_code(self.super_admin_a, bulk["items"][0]["id"])
+        self.assertEqual(res_item["status"], SchoolAccessCode.STATUS_RESERVED)
+        self.assertEqual(res_item["code"], kept_code_1)
+
+        with patch("app.services.auth.school_registration_service.send_email"):
+            SchoolRegistrationService.approve_application(self.super_admin_a, app.id)
+        red_item = SchoolAccessCodeService.get_access_code(self.super_admin_a, bulk["items"][0]["id"])
+        self.assertEqual(red_item["status"], SchoolAccessCode.STATUS_REDEEMED)
+        self.assertEqual(red_item["code"], kept_code_1)
+
+    def test_16_concurrent_generation_uniqueness(self):
+        """Concurrent single and bulk generation calls commit distinct codes cleanly on PostgreSQL."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        admin_id = self.super_admin_a.id
+        schema_name = self.schema_name
+
+        def _worker(worker_idx: int):
+            with self.app.app_context():
+                db.session.execute(text(f"SET search_path TO {schema_name};"))
+                if worker_idx % 2 == 0:
+                    res = SchoolAccessCodeService.generate_access_codes_bulk(admin_id, count=5)
+                    return [item["code"] for item in res["items"]]
+                single = SchoolAccessCodeService.generate_access_code(admin_id)
+                return [single["code"]]
+
+        db.session.commit()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches = list(pool.map(_worker, range(6)))
+
+        all_codes = [c for batch in batches for c in batch]
+        # 3 bulk batches (3*5=15) + 3 singles (3) = 18 distinct codes
+        self.assertEqual(len(all_codes), 18)
+        self.assertEqual(len(set(all_codes)), 18)
+        for generated in all_codes:
+            self.assertRegex(generated, r"^ACADEMIXHIVE-[0-9]{6}[A-Z]{4}$")
 
 
 if __name__ == "__main__":

@@ -140,7 +140,6 @@ class TestSchoolAccessCodesAndOwnership(unittest.TestCase):
         cls.dummy_code = SchoolAccessCode(
             issuer_id=cls.super_admin_a.id,
             code_hash=hashlib.sha256(b"OWNERSHIP_DUMMY_CODE").hexdigest(),
-            code_prefix="ACX-OWN0",
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
         )

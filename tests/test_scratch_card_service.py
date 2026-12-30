@@ -112,21 +112,18 @@ class TestScratchCardService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_alpha = SchoolAccessCode(
-            code_prefix="ACX-SCA1",
             code_hash=hashlib.sha256(b"SC_TEST_ALPHA").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_beta = SchoolAccessCode(
-            code_prefix="ACX-SCB1",
             code_hash=hashlib.sha256(b"SC_TEST_BETA").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_gamma = SchoolAccessCode(
-            code_prefix="ACX-SCG1",
             code_hash=hashlib.sha256(b"SC_TEST_GAMMA").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -3879,7 +3876,6 @@ class TestScratchCardServiceConcurrencyAndSecurity(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code = SchoolAccessCode(
-            code_prefix="ACX-SCCC",
             code_hash=hashlib.sha256(b"SC_CONC_SCHOOL").hexdigest(),
             issuer_id=cls.sa_owner.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -4026,7 +4022,6 @@ class TestScratchCardServiceConcurrencyAndSecurity(unittest.TestCase):
         """
         now_utc = datetime.now(timezone.utc)
         code_temp = SchoolAccessCode(
-            code_prefix="ACX-TMP1",
             code_hash=hashlib.sha256(b"SC_CONC_TEMP_CODE").hexdigest(),
             issuer_id=self.sa_temp.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

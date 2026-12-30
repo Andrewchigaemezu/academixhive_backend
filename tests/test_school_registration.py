@@ -86,7 +86,6 @@ class TestSchoolRegistration(unittest.TestCase):
         # 2. Create dummy school linked to redeemed fixture access code & Super Admin owner
         cls.dummy_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"SCHOOL_REG_DUMMY_CODE").hexdigest(),
-            code_prefix="ACX-REG0",
             issuer_id=cls.super_admin_user.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
@@ -508,10 +507,11 @@ class TestSchoolRegistration(unittest.TestCase):
             "principal_email_verified",
             "principal_email_verified_at",
             "access_code_id",
-            "access_code_prefix",
             "created_at",
         }
         self.assertEqual(set(data.keys()), expected_public_fields)
+        self.assertNotIn("code", data)
+        self.assertNotIn("access_code_prefix", data)
         self.assertEqual(data["status"], "PENDING")
         self.assertTrue(data["principal_email_verified"])
         self.assertEqual(data["access_code_id"], code_info["id"])

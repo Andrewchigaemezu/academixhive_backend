@@ -1,8 +1,10 @@
 import hashlib
 import logging
+import re
 import secrets
+import string
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
@@ -34,31 +36,43 @@ class SchoolAccessCodeService:
     5. Row-level locking and revocation rules.
     """
 
-    CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 unambiguous chars
     CODE_PREFIX = "ACADEMIXHIVE"
+    NUMERIC_SUFFIX_LENGTH = 6
+    ALPHA_SUFFIX_LENGTH = 4
+    CODE_FORMAT_REGEX = re.compile(r"^ACADEMIXHIVE-[0-9]{6}[A-Z]{4}$")
     DEFAULT_PAGE_SIZE = 20
     MAX_PAGE_SIZE = 100
+    MAX_BULK_GENERATION_COUNT = 100
     MAX_REVOCATION_REASON_LENGTH = 1000
 
     @classmethod
-    def _is_code_hash_collision(cls, exc: IntegrityError) -> bool:
+    def _is_code_collision(cls, exc: IntegrityError) -> bool:
         """
         Determines whether an IntegrityError was caused by a unique constraint
-        collision on school_access_codes.code_hash across PostgreSQL and SQLite.
+        collision on school_access_codes.code_hash or school_access_codes.code
+        across PostgreSQL and SQLite.
         """
         orig = getattr(exc, "orig", None)
         if orig is not None:
             diag = getattr(orig, "diag", None)
             constraint_name = getattr(diag, "constraint_name", None)
             if constraint_name:
-                return constraint_name == "uq_school_access_codes_code_hash"
+                return constraint_name in (
+                    "uq_school_access_codes_code_hash",
+                    "uq_school_access_codes_code",
+                )
 
             pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
             if pgcode is not None:
                 if str(pgcode) != "23505":
                     return False
                 err_text = (str(exc) + " " + str(orig)).lower()
-                return "uq_school_access_codes_code_hash" in err_text or "code_hash" in err_text
+                return (
+                    "uq_school_access_codes_code_hash" in err_text
+                    or "uq_school_access_codes_code" in err_text
+                    or "code_hash" in err_text
+                    or "(code)=" in err_text
+                )
 
         err_text = str(exc).lower()
         if orig is not None:
@@ -75,12 +89,19 @@ class SchoolAccessCodeService:
 
         return (
             "uq_school_access_codes_code_hash" in err_text
+            or "uq_school_access_codes_code" in err_text
             or "school_access_codes.code_hash" in err_text
+            or "school_access_codes.code" in err_text
             or (
                 ("table school_access_codes" in err_text or "into school_access_codes" in err_text)
-                and "code_hash" in err_text
+                and ("code_hash" in err_text or "code" in err_text)
             )
         )
+
+    @classmethod
+    def _is_code_hash_collision(cls, exc: IntegrityError) -> bool:
+        """Backward-compatible alias retained for collision classification."""
+        return cls._is_code_collision(exc)
 
     @classmethod
     def _require_super_admin(cls, calling_user: Union[User, int]) -> User:
@@ -109,11 +130,19 @@ class SchoolAccessCodeService:
 
     @classmethod
     def _generate_secure_code(cls) -> str:
-        chunks = [
-            "".join(secrets.choice(cls.CODE_ALPHABET) for _ in range(4))
-            for _ in range(4)
-        ]
-        return f"{cls.CODE_PREFIX}-{'-'.join(chunks)}"
+        """
+        Generates a cryptographically secure access code in exact format:
+        ACADEMIXHIVE-<6 digits (leading zeros preserved)><4 uppercase A-Z letters>.
+        Theoretical space: 10^6 * 26^4 = 456,976,000,000 combinations.
+        """
+        digits_part = f"{secrets.randbelow(10 ** cls.NUMERIC_SUFFIX_LENGTH):0{cls.NUMERIC_SUFFIX_LENGTH}d}"
+        letters_part = "".join(
+            secrets.choice(string.ascii_uppercase) for _ in range(cls.ALPHA_SUFFIX_LENGTH)
+        )
+        generated = f"{cls.CODE_PREFIX}-{digits_part}{letters_part}"
+        if not cls.CODE_FORMAT_REGEX.fullmatch(generated):
+            raise RuntimeError("Generated access code failed format validation.")
+        return generated
 
     @classmethod
     def _validate_id(cls, value: Any, name: str = "ID") -> int:
@@ -226,8 +255,8 @@ class SchoolAccessCodeService:
         Publicly validates whether an access code exists and is currently eligible
         (ACTIVE, unrevoked, unexpired, active SUPER_ADMIN issuer).
         - Read-only: NEVER reserves, mutates, or redeems the code.
-        - Never exposes issuer details, hashes, or underlying failure states
-          (non-existent, revoked, expired, reserved, redeemed, inactive/demoted issuer).
+        - Never exposes plaintext codes, issuer details, hashes, or underlying failure
+          states (non-existent, revoked, expired, reserved, redeemed, inactive/demoted issuer).
         """
         canonical = cls._canonicalize_code(raw_code)
         code_hash = cls._hash_code(canonical)
@@ -240,26 +269,19 @@ class SchoolAccessCodeService:
 
         return {
             "valid": True,
-            "code_prefix": code.code_prefix,
             "status": cls._effective_status(code),
             "expires_at": cls._format_utc_iso(code.expires_at),
         }
 
     @classmethod
-    def generate_access_code(
+    def _resolve_expiration(
         cls,
-        calling_user: Union[User, int],
         expires_in_days: Optional[int] = None,
         expires_at: Optional[datetime] = None,
-    ) -> Dict[str, Any]:
-        """
-        Generates a single-use School Access Code for the authenticated SUPER_ADMIN.
-        Plaintext code is returned ONLY ONCE in the response and never persisted.
-        """
-        actor = cls._require_super_admin(calling_user)
-
-        resolved_expires_at: Optional[datetime] = None
-        now = datetime.now(timezone.utc)
+        now: Optional[datetime] = None,
+    ) -> Optional[datetime]:
+        """Validates relative or absolute expiration and normalizes to UTC."""
+        reference_now = now or datetime.now(timezone.utc)
 
         if expires_in_days is not None and expires_at is not None:
             raise ValueError("Provide either 'expires_in_days' or 'expires_at', not both.")
@@ -271,72 +293,244 @@ class SchoolAccessCodeService:
                 or expires_in_days <= 0
             ):
                 raise ValueError("expires_in_days must be a positive integer.")
-            resolved_expires_at = now + timedelta(days=expires_in_days)
-        elif expires_at is not None:
+            try:
+                return reference_now + timedelta(days=expires_in_days)
+            except OverflowError as exc:
+                raise ValueError("expires_in_days is too large.") from exc
+
+        if expires_at is not None:
             if not isinstance(expires_at, datetime):
                 raise ValueError("expires_at must be a valid datetime.")
             if expires_at.tzinfo is None:
                 normalized_dt = expires_at.replace(tzinfo=timezone.utc)
             else:
                 normalized_dt = expires_at.astimezone(timezone.utc)
-            if normalized_dt <= now:
+            if normalized_dt <= reference_now:
                 raise ValueError("expires_at must be in the future.")
-            resolved_expires_at = normalized_dt
+            return normalized_dt
 
+        return None
+
+    @classmethod
+    def _serialize_generated_code(
+        cls,
+        access_code: SchoolAccessCode,
+        raw_code: str,
+    ) -> Dict[str, Any]:
+        """Serializes a newly created single-use code with its stored plaintext value."""
+        return {
+            "id": access_code.id,
+            "code": raw_code,
+            "code_recoverable": True,
+            "issuer_id": access_code.issuer_id,
+            "status": access_code.status,
+            "expires_at": cls._format_utc_iso(access_code.expires_at),
+            "created_at": cls._format_utc_iso(access_code.created_at),
+        }
+
+    @classmethod
+    def _persist_generated_codes(
+        cls,
+        actor: User,
+        count: int,
+        resolved_expires_at: Optional[datetime],
+    ) -> List[Dict[str, Any]]:
+        """
+        Atomically creates `count` distinct single-use access codes.
+        Pre-checks collide on targeted slots (replacing only colliding entries)
+        and flushes + serializes responses before committing, with full rollback
+        and bounded retry handling on concurrent database unique collisions.
+        """
         max_attempts = 5
         for attempt in range(max_attempts):
-            raw_code = cls._generate_secure_code()
-            code_hash = cls._hash_code(raw_code)
+            candidates: List[tuple[str, str]] = []
+            seen_hashes = set()
+            exhausted = False
 
             try:
-                existing = SchoolAccessCode.query.filter_by(code_hash=code_hash).first()
-                if existing:
+                for _slot_round in range(max_attempts):
+                    extra_draws = 0
+                    while len(candidates) < count:
+                        raw_code = cls._generate_secure_code()
+                        code_hash = cls._hash_code(raw_code)
+                        if code_hash in seen_hashes:
+                            extra_draws += 1
+                            if extra_draws >= max_attempts:
+                                exhausted = True
+                                break
+                            continue
+                        seen_hashes.add(code_hash)
+                        candidates.append((raw_code, code_hash))
+
+                    if exhausted:
+                        break
+
+                    if count == 1:
+                        raw_single, hash_single = candidates[0]
+                        existing = (
+                            SchoolAccessCode.query.filter_by(code_hash=hash_single).first()
+                            or SchoolAccessCode.query.filter_by(code=raw_single).first()
+                        )
+                        if not existing:
+                            break
+                        candidates = []
+                    else:
+                        candidate_hashes = [code_hash for _, code_hash in candidates]
+                        candidate_codes = [raw_code for raw_code, _ in candidates]
+                        conflicting_rows = (
+                            db.session.query(
+                                SchoolAccessCode.code_hash,
+                                SchoolAccessCode.code,
+                            )
+                            .filter(
+                                or_(
+                                    SchoolAccessCode.code_hash.in_(candidate_hashes),
+                                    SchoolAccessCode.code.in_(candidate_codes),
+                                )
+                            )
+                            .all()
+                        )
+                        if not conflicting_rows:
+                            break
+                        colliding_hashes = {row[0] for row in conflicting_rows if row[0] is not None}
+                        colliding_codes = {row[1] for row in conflicting_rows if row[1] is not None}
+                        candidates = [
+                            (raw_c, c_hash)
+                            for raw_c, c_hash in candidates
+                            if c_hash not in colliding_hashes and raw_c not in colliding_codes
+                        ]
+
+                if exhausted or len(candidates) < count:
+                    if attempt == max_attempts - 1:
+                        raise RuntimeError("Unable to generate a unique access code. Please try again.")
                     continue
 
-                # Reveal only the non-secret prefix tag and trailing 4 characters
-                code_prefix = f"{cls.CODE_PREFIX}-...{raw_code[-4:]}"
+                created_records: List[tuple[SchoolAccessCode, str]] = []
+                for raw_code, code_hash in candidates:
+                    access_code = SchoolAccessCode(
+                        code=raw_code,
+                        code_hash=code_hash,
+                        issuer_id=actor.id,
+                        status=SchoolAccessCode.STATUS_ACTIVE,
+                        expires_at=resolved_expires_at,
+                    )
+                    db.session.add(access_code)
+                    created_records.append((access_code, raw_code))
 
-                access_code = SchoolAccessCode(
-                    code_hash=code_hash,
-                    code_prefix=code_prefix,
-                    issuer_id=actor.id,
-                    status=SchoolAccessCode.STATUS_ACTIVE,
-                    expires_at=resolved_expires_at,
-                )
-                db.session.add(access_code)
+                db.session.flush()
+                serialized_items = [
+                    cls._serialize_generated_code(access_code, raw_code)
+                    for access_code, raw_code in created_records
+                ]
                 db.session.commit()
-                return {
-                    "id": access_code.id,
-                    "code": raw_code,  # RETURNED ONLY ONCE
-                    "code_prefix": access_code.code_prefix,
-                    "issuer_id": access_code.issuer_id,
-                    "status": access_code.status,
-                    "expires_at": cls._format_utc_iso(access_code.expires_at),
-                    "created_at": cls._format_utc_iso(access_code.created_at),
-                    "security_notice": (
-                        "Save this single-use access code now. For security, it is stored as a cryptographic hash "
-                        "and cannot be displayed again. If lost, revoke this code and generate a new one."
-                    ),
-                }
+                return serialized_items
             except IntegrityError as exc:
                 db.session.rollback()
-                if cls._is_code_hash_collision(exc):
+                if cls._is_code_collision(exc):
                     logger.warning(
-                        "Access code hash collision on attempt %d/%d; retrying generation.",
+                        "Access code uniqueness collision during %s (attempt=%d/%d, error_class=%s); retrying generation.",
+                        "generate_access_codes",
                         attempt + 1,
                         max_attempts,
+                        type(exc).__name__,
                     )
                     if attempt == max_attempts - 1:
                         raise RuntimeError("Unable to generate a unique access code. Please try again.") from exc
                     continue
-                logger.error("Non-collision IntegrityError during access code generation: %s", exc)
+                logger.error(
+                    "Access code generation integrity failure (operation=%s, attempt=%d/%d, error_class=%s).",
+                    "generate_access_codes",
+                    attempt + 1,
+                    max_attempts,
+                    type(exc).__name__,
+                )
                 raise
             except Exception as exc:
                 db.session.rollback()
-                logger.error("Unexpected error during access code generation: %s", exc)
+                logger.error(
+                    "Access code generation unexpected failure (operation=%s, attempt=%d/%d, error_class=%s).",
+                    "generate_access_codes",
+                    attempt + 1,
+                    max_attempts,
+                    type(exc).__name__,
+                )
                 raise
 
         raise RuntimeError("Unable to generate a unique access code. Please try again.")
+
+    @classmethod
+    def generate_access_code(
+        cls,
+        calling_user: Union[User, int],
+        expires_in_days: Optional[int] = None,
+        expires_at: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Generates a single-use School Access Code for the authenticated SUPER_ADMIN.
+        Stores both the plaintext code (for issuer retrieval) and SHA-256 hash.
+        """
+        actor = cls._require_super_admin(calling_user)
+        resolved_expires_at = cls._resolve_expiration(
+            expires_in_days=expires_in_days,
+            expires_at=expires_at,
+        )
+        items = cls._persist_generated_codes(
+            actor=actor,
+            count=1,
+            resolved_expires_at=resolved_expires_at,
+        )
+        return {
+            **items[0],
+            "security_notice": (
+                "Share this single-use access code securely with the authorized school applicant. "
+                "You can view or copy this code anytime from your Super Admin access-code management dashboard."
+            ),
+        }
+
+    @classmethod
+    def generate_access_codes_bulk(
+        cls,
+        calling_user: Union[User, int],
+        count: Any,
+        expires_in_days: Optional[int] = None,
+        expires_at: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Atomically generates multiple independent single-use School Access Codes
+        for the authenticated SUPER_ADMIN in a single database transaction.
+        """
+        actor = cls._require_super_admin(calling_user)
+
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+            or count > cls.MAX_BULK_GENERATION_COUNT
+        ):
+            raise ValueError(
+                f"count must be an integer between 1 and {cls.MAX_BULK_GENERATION_COUNT}."
+            )
+
+        resolved_expires_at = cls._resolve_expiration(
+            expires_in_days=expires_in_days,
+            expires_at=expires_at,
+        )
+        issuer_id = actor.id
+        items = cls._persist_generated_codes(
+            actor=actor,
+            count=count,
+            resolved_expires_at=resolved_expires_at,
+        )
+        return {
+            "count": len(items),
+            "issuer_id": issuer_id,
+            "expires_at": cls._format_utc_iso(resolved_expires_at),
+            "items": items,
+            "security_notice": (
+                "Share each single-use access code securely with its intended school applicant. "
+                "All generated codes remain retrievable from your Super Admin access-code management dashboard."
+            ),
+        }
 
     @classmethod
     def list_access_codes(
@@ -348,7 +542,11 @@ class SchoolAccessCodeService:
     ) -> Dict[str, Any]:
         """
         Lists single-use access codes issued by the authenticated SUPER_ADMIN.
-        Never exposes plaintext codes, hashes, or codes issued by other Super Admins.
+        - Complete plaintext codes (`code`) are returned for records belonging to the
+          authenticated issuing SUPER_ADMIN across all lifecycle statuses.
+        - Legacy hash-only records with NULL `code` return `code=None` and
+          `code_recoverable=False`.
+        - Cryptographic hashes (`code_hash`) and other issuers' codes are never exposed.
         """
         actor = cls._require_super_admin(calling_user)
 
@@ -413,7 +611,8 @@ class SchoolAccessCodeService:
         serialized_items = [
             {
                 "id": code.id,
-                "code_prefix": code.code_prefix,
+                "code": code.code,
+                "code_recoverable": code.code is not None,
                 "issuer_id": code.issuer_id,
                 "status": cls._effective_status(code, now),
                 "expires_at": cls._format_utc_iso(code.expires_at),
@@ -442,8 +641,10 @@ class SchoolAccessCodeService:
         code_id: int,
     ) -> Dict[str, Any]:
         """
-        Retrieves detailed lifecycle metadata, reservation audit, and redemption record
-        for an access code issued by the calling Super Admin.
+        Retrieves detailed lifecycle metadata, recoverable plaintext code (or
+        `code=None` and `code_recoverable=False` for legacy hash-only records),
+        reservation audit, and redemption record for an access code issued by the
+        authenticated SUPER_ADMIN. Never exposes `code_hash` or other issuers' codes.
         """
         actor = cls._require_super_admin(calling_user)
         valid_id = cls._validate_id(code_id, "access code ID")
@@ -487,7 +688,8 @@ class SchoolAccessCodeService:
 
         return {
             "id": code.id,
-            "code_prefix": code.code_prefix,
+            "code": code.code,
+            "code_recoverable": code.code is not None,
             "issuer_id": code.issuer_id,
             "status": cls._effective_status(code, now),
             "expires_at": cls._format_utc_iso(code.expires_at),
@@ -573,7 +775,6 @@ class SchoolAccessCodeService:
 
         return {
             "id": code.id,
-            "code_prefix": code.code_prefix,
             "status": code.status,
             "revoked_at": cls._format_utc_iso(code.revoked_at),
             "revocation_reason": code.revocation_reason,

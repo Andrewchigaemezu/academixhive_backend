@@ -124,7 +124,6 @@ class TestSchoolAccessCodeRedemptionRelationships(unittest.TestCase):
         now = datetime.now(timezone.utc)
         code = SchoolAccessCode(
             code_hash=f"rel_hash_{suffix}".ljust(64, "a")[:64],
-            code_prefix=f"ACADEMIX-{suffix}",
             issuer_id=self.super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,

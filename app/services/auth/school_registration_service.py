@@ -70,7 +70,6 @@ class SchoolRegistrationService:
         "principal_email_verified",
         "principal_email_verified_at",
         "access_code_id",
-        "access_code_prefix",
         "created_at",
     )
     ADMIN_SERIALIZED_FIELDS: tuple = PUBLIC_SERIALIZED_FIELDS + (
@@ -371,7 +370,6 @@ class SchoolRegistrationService:
         return {
             "verified": True,
             "applicant_email": normalized_email,
-            "access_code_prefix": code_obj.code_prefix,
             "verification_token": token,
             "expires_in_seconds": cls.VERIFICATION_TOKEN_MAX_AGE_SECONDS,
         }
@@ -970,10 +968,9 @@ class SchoolRegistrationService:
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
         except Exception as e:
-            logger.exception(
-                "Unexpected error sending credential email on approval (application_id=%s, user_id=%s, error_category=%s).",
+            logger.error(
+                "Unexpected error sending credential email on approval (application_id=%s, error_category=%s).",
                 app_id_num,
-                principal_snapshot.id,
                 type(e).__name__,
             )
             delivery_error_str = "Unexpected error during credential email delivery."
@@ -1252,7 +1249,7 @@ class SchoolRegistrationService:
             delivery_error_str = "Email delivery failed at transport level."
             public_email_error = "Email delivery failed."
         except Exception as e:
-            logger.exception(
+            logger.error(
                 "Unexpected error resending credential email (application_id=%s, error_category=%s).",
                 app_id_num,
                 type(e).__name__,
@@ -1304,7 +1301,7 @@ class SchoolRegistrationService:
         """
         Consistent serializer for SchoolRegistrationApplication model or dict snapshots.
         - Never exposes plaintext codes, code hashes, verification secrets, or passwords.
-        - Always returns access_code_id and access_code_prefix consistently.
+        - Always returns access_code_id consistently.
         """
         if isinstance(application, dict):
             allowed_fields = (
@@ -1320,7 +1317,6 @@ class SchoolRegistrationService:
             return data
 
         access_code_obj = getattr(application, "access_code", None)
-        access_code_prefix = getattr(access_code_obj, "code_prefix", None)
         access_code_status = getattr(access_code_obj, "status", None)
         issuing_super_admin_id = getattr(access_code_obj, "issuer_id", None)
 
@@ -1339,7 +1335,6 @@ class SchoolRegistrationService:
                 application.principal_email_verified_at
             ),
             "access_code_id": application.access_code_id,
-            "access_code_prefix": access_code_prefix,
             "created_at": cls._format_utc_iso(application.created_at),
         }
 

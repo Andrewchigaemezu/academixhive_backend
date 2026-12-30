@@ -107,7 +107,6 @@ class TestSchoolDeletion(unittest.TestCase):
         # 3. Control school (must NEVER be deleted) with valid access code & owner
         cls.control_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"CONTROL_DELETION_ACCESS_CODE").hexdigest(),
-            code_prefix="ACX-CTRL",
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
@@ -172,7 +171,6 @@ class TestSchoolDeletion(unittest.TestCase):
         # 1. Access Code & School
         school_code = SchoolAccessCode(
             code_hash=hashlib.sha256(f"DEL_CODE_{suffix}".encode("utf-8")).hexdigest(),
-            code_prefix=f"ACX-{suffix[:8]}",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
@@ -1040,7 +1038,6 @@ class TestSchoolDeletion(unittest.TestCase):
         """A bare school with no sessions, terms, classes, subjects, or students is deleted cleanly."""
         bare_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"BARE_DEL_CODE").hexdigest(),
-            code_prefix="ACX-BARE",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
@@ -1077,7 +1074,6 @@ class TestSchoolDeletion(unittest.TestCase):
         today = date.today()
         partial_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"PARTIAL_DEL_CODE").hexdigest(),
-            code_prefix="ACX-PART",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
@@ -2055,7 +2051,6 @@ class TestSchoolDeletion(unittest.TestCase):
 
         pending_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"PROV_VC_38_CODE").hexdigest(),
-            code_prefix="ACX-PV38",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_RESERVED,
             reserved_at=datetime.now(timezone.utc),
@@ -2206,7 +2201,6 @@ class TestSchoolDeletion(unittest.TestCase):
 
         bad_issued_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"ISSUER_GUARD_40").hexdigest(),
-            code_prefix="ACX-IG40",
             issuer_id=target_principal_id,
             status=SchoolAccessCode.STATUS_ACTIVE,
         )
@@ -2395,7 +2389,6 @@ class TestSchoolDeletion(unittest.TestCase):
         tgt = self._create_populated_test_school("rev_guard_42")
         bad_revoked_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"REVOKER_GUARD_42").hexdigest(),
-            code_prefix="ACX-RG42",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REVOKED,
             revoked_at=datetime.now(timezone.utc),
@@ -2831,7 +2824,6 @@ class TestSchoolDeletion(unittest.TestCase):
 
         code47 = SchoolAccessCode(
             code_hash=hashlib.sha256(b"AUTH_REVOCATION_CODE_47").hexdigest(),
-            code_prefix="ACX-AR47",
             issuer_id=sa2.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
@@ -2999,7 +2991,6 @@ class TestSchoolDeletion(unittest.TestCase):
 
         rej_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"REJ_PROV_CODE_48").hexdigest(),
-            code_prefix="ACX-RP48",
             issuer_id=self.user_super_admin.id,
             status=SchoolAccessCode.STATUS_ACTIVE,
         )

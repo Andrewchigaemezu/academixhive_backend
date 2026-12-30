@@ -94,7 +94,6 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
     def _make_code(self, issuer: User, suffix: str, status=SchoolAccessCode.STATUS_ACTIVE) -> SchoolAccessCode:
         code = SchoolAccessCode(
             code_hash=f"hash_{suffix}".ljust(64, "0")[:64],
-            code_prefix=f"ACADEMIX-{suffix}",
             issuer_id=issuer.id,
             status=status,
         )
@@ -139,8 +138,15 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
         self.assertNotIn("max_uses", ac_cols)
         self.assertNotIn("times_redeemed", ac_cols)
         self.assertNotIn("last_redeemed_at", ac_cols)
+        self.assertNotIn("code_prefix", ac_cols)
+        self.assertIn("code", ac_cols)
+        self.assertIn("code_hash", ac_cols)
         self.assertIn("reserved_at", ac_cols)
         self.assertIn("redeemed_at", ac_cols)
+
+        unique_names = {c.name for c in SchoolAccessCode.__table__.constraints if hasattr(c, "columns")}
+        self.assertIn("uq_school_access_codes_code", unique_names)
+        self.assertIn("uq_school_access_codes_code_hash", unique_names)
 
         school_mapper = inspect(School)
         self.assertIn("redemption", school_mapper.relationships)
@@ -157,8 +163,8 @@ class TestSchoolAccessCodeModel(unittest.TestCase):
 
     def test_02_is_eligible_single_use_states(self):
         code = SchoolAccessCode(
+            code="ACADEMIXHIVE-004821QZKM",
             code_hash="e" * 64,
-            code_prefix="ACADEMIX-ELIG",
             issuer_id=1,
             status=SchoolAccessCode.STATUS_ACTIVE,
             expires_at=datetime.now(timezone.utc) + timedelta(days=1),

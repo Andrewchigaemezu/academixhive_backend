@@ -87,14 +87,12 @@ class TestSchoolLifecycle(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         cls.code_active_school = SchoolAccessCode(
-            code_prefix="ACX-LC1",
             code_hash=hashlib.sha256(b"SCHOOL_LIFECYCLE_ACTIVE_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         cls.code_target_school = SchoolAccessCode(
-            code_prefix="ACX-LC2",
             code_hash=hashlib.sha256(b"SCHOOL_LIFECYCLE_TARGET_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

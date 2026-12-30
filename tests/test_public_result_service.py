@@ -103,7 +103,6 @@ class TestPublicResultService(unittest.TestCase):
         db.session.add(UserRole(user_id=cls.user_super_admin.id, role_id=cls.role_super_admin.id, school_id=None))
 
         pub_code = SchoolAccessCode(
-            code_prefix="ACX-PUBS",
             code_hash=hashlib.sha256(b"PUBLIC_TEST_SCHOOL_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

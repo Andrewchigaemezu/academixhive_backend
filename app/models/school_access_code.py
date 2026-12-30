@@ -20,8 +20,8 @@ class SchoolAccessCode(db.Model):
     }
 
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    code = db.Column(db.String(32), nullable=True)
     code_hash = db.Column(db.String(64), nullable=False)
-    code_prefix = db.Column(db.String(32), nullable=False)
     issuer_id = db.Column(
         db.Integer,
         db.ForeignKey("users.id", name="fk_school_access_codes_issuer_id", ondelete="RESTRICT"),
@@ -52,6 +52,7 @@ class SchoolAccessCode(db.Model):
     )
 
     __table_args__ = (
+        db.UniqueConstraint("code", name="uq_school_access_codes_code"),
         db.UniqueConstraint("code_hash", name="uq_school_access_codes_code_hash"),
         db.UniqueConstraint("id", "issuer_id", name="uq_school_access_codes_id_issuer"),
         db.CheckConstraint(

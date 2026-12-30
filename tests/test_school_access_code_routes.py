@@ -130,7 +130,6 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         cls.dummy_code = SchoolAccessCode(
             issuer_id=cls.super_admin_a.id,
             code_hash=hashlib.sha256(b"ROUTE_DUMMY_CODE").hexdigest(),
-            code_prefix="ACX-ROUT",
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),
         )
@@ -837,11 +836,17 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertIn(code_a["id"], item_ids_a)
         self.assertNotIn(code_b["id"], item_ids_a)
 
-        # Plaintext code and stored hash are NEVER exposed
+        # Stored plaintext code is returned to owning Super Admin, hash is NEVER exposed, code_prefix removed
+        self.assertIn("no-store", resp_a.headers.get("Cache-Control", ""))
         for item in data_a["items"]:
-            self.assertNotIn("code", item)
+            self.assertIn("code", item)
+            self.assertIn("code_recoverable", item)
             self.assertNotIn("code_hash", item)
-            self.assertIn("code_prefix", item)
+            self.assertNotIn("code_prefix", item)
+        matched_a = [item for item in data_a["items"] if item["id"] == code_a["id"]][0]
+        self.assertEqual(matched_a["code"], code_a["code"])
+        self.assertTrue(matched_a["code_recoverable"])
+        self.assertRegex(matched_a["code"], r"^ACADEMIXHIVE-[0-9]{6}[A-Z]{4}$")
 
         # 2. Super Admin B sees code_b, not code_a
         resp_b = self.client.get(
@@ -974,20 +979,23 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
         self.assertIn("Content-Type must be application/json", resp_plain.get_json()["error"])
 
     def test_20_get_access_code_detail_security_and_isolation(self):
-        """Detail endpoint strictly enforces issuer isolation and never exposes hash or code."""
+        """Detail endpoint strictly enforces issuer isolation, returns owner's plaintext code, and hides hashes."""
         code_a = SchoolAccessCodeService.generate_access_code(self.super_admin_a)
         code_id = code_a["id"]
 
-        # 1. Super Admin A retrieves their own code detail
+        # 1. Super Admin A retrieves their own code detail including recoverable plaintext
         resp = self.client.get(
             f"/api/admin/school-access-codes/{code_id}",
             headers=self._headers(self.token_super_admin_a),
         )
         self.assertEqual(resp.status_code, 200)
+        self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
         data = resp.get_json()
         self.assertEqual(data["id"], code_id)
-        self.assertNotIn("code", data)
+        self.assertEqual(data["code"], code_a["code"])
+        self.assertTrue(data["code_recoverable"])
         self.assertNotIn("code_hash", data)
+        self.assertNotIn("code_prefix", data)
         self.assertIn("redemption", data)
         self.assertIn("reservations", data)
 
@@ -1077,6 +1085,193 @@ class TestSchoolAccessCodeRoutes(unittest.TestCase):
             data_rev = resp_rev_db.get_json()
             self.assertNotIn("sensitive internal trace", str(data_rev))
             self.assertNotIn("12345", str(data_rev))
+
+    # =========================================================================
+    # 6. Bulk Single-Use Access Code Generation Endpoint Tests
+    # =========================================================================
+
+    def test_22_bulk_generate_success_with_and_without_expiration(self):
+        """POST /api/admin/school-access-codes/bulk creates independent single-use codes atomically."""
+        initial_count = SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count()
+
+        resp_no_exp = self.client.post(
+            "/api/admin/school-access-codes/bulk",
+            headers=self._headers(self.token_super_admin_a),
+            json={"count": 3},
+        )
+        self.assertEqual(resp_no_exp.status_code, 201)
+        data_no_exp = resp_no_exp.get_json()
+        self.assertEqual(data_no_exp["count"], 3)
+        self.assertEqual(data_no_exp["issuer_id"], self.super_admin_a.id)
+        self.assertIsNone(data_no_exp["expires_at"])
+        self.assertIn("security_notice", data_no_exp)
+        self.assertEqual(len(data_no_exp["items"]), 3)
+
+        codes_1 = [item["code"] for item in data_no_exp["items"]]
+        self.assertEqual(len(set(codes_1)), 3)
+        for item in data_no_exp["items"]:
+            self.assertEqual(item["status"], "ACTIVE")
+            self.assertEqual(item["issuer_id"], self.super_admin_a.id)
+            self.assertIsNone(item["expires_at"])
+            self.assertNotIn("max_uses", item)
+            self.assertNotIn("times_redeemed", item)
+
+        resp_exp = self.client.post(
+            "/api/admin/school-access-codes/bulk",
+            headers=self._headers(self.token_super_admin_a),
+            json={"count": 2, "expires_in_days": 14},
+        )
+        self.assertEqual(resp_exp.status_code, 201)
+        data_exp = resp_exp.get_json()
+        self.assertEqual(data_exp["count"], 2)
+        self.assertIsNotNone(data_exp["expires_at"])
+        self.assertEqual(len(data_exp["items"]), 2)
+        for item in data_exp["items"]:
+            self.assertIsNotNone(item["expires_at"])
+
+        resp_null_exp = self.client.post(
+            "/api/admin/school-access-codes/bulk",
+            headers=self._headers(self.token_super_admin_a),
+            json={"count": 1, "expires_in_days": None},
+        )
+        self.assertEqual(resp_null_exp.status_code, 201)
+        self.assertIsNone(resp_null_exp.get_json()["expires_at"])
+
+        self.assertEqual(
+            SchoolAccessCode.query.filter_by(issuer_id=self.super_admin_a.id).count(),
+            initial_count + 6,
+        )
+
+    def test_23_bulk_generate_validation_and_security(self):
+        """Bulk generation rejects unauthorized users, invalid counts, max_uses, bad JSON, and query params."""
+        initial_total = SchoolAccessCode.query.count()
+
+        # Auth and RBAC
+        resp_unauth = self.client.post("/api/admin/school-access-codes/bulk", json={"count": 2})
+        self.assertEqual(resp_unauth.status_code, 401)
+
+        resp_teacher = self.client.post(
+            "/api/admin/school-access-codes/bulk",
+            headers=self._headers(self.token_teacher),
+            json={"count": 2},
+        )
+        self.assertEqual(resp_teacher.status_code, 403)
+
+        # Query parameters disallowed
+        resp_qp = self.client.post(
+            "/api/admin/school-access-codes/bulk?count=2",
+            headers=self._headers(self.token_super_admin_a),
+            json={"count": 2},
+        )
+        self.assertEqual(resp_qp.status_code, 400)
+
+        # Invalid Content-Type with body
+        resp_ct = self.client.post(
+            "/api/admin/school-access-codes/bulk",
+            headers={"Authorization": f"Bearer {self.token_super_admin_a}", "Content-Type": "text/plain"},
+            data='{"count": 2}',
+        )
+        self.assertEqual(resp_ct.status_code, 400)
+
+        # Missing count fails explicitly with clear 400 validation error
+        for missing_payload in ({}, {"expires_in_days": 7}):
+            resp_missing = self.client.post(
+                "/api/admin/school-access-codes/bulk",
+                headers=self._headers(self.token_super_admin_a),
+                json=missing_payload,
+            )
+            self.assertEqual(resp_missing.status_code, 400)
+            self.assertEqual(resp_missing.get_json(), {"error": "count is required."})
+
+        # Invalid payloads
+        invalid_payloads = [
+            {"count": 0},
+            {"count": -5},
+            {"count": True},
+            {"count": False},
+            {"count": "5"},
+            {"count": SchoolAccessCodeService.MAX_BULK_GENERATION_COUNT + 1},
+            {"count": 2, "expires_in_days": 0},
+            {"count": 2, "expires_in_days": False},
+            {"count": 2, "max_uses": 5},
+            {"count": 2, "expires_at": "2030-01-01T00:00:00Z"},
+            {"count": 2, "unexpected": "x"},
+        ]
+        for payload in invalid_payloads:
+            resp = self.client.post(
+                "/api/admin/school-access-codes/bulk",
+                headers=self._headers(self.token_super_admin_a),
+                json=payload,
+            )
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for payload {payload}")
+
+        # Malformed / invalid UTF-8 / duplicate keys / absent body
+        for raw_body in (None, b"", b"{", b"\xff\xfe\xfd", b'{"count": 2, "count": 3}'):
+            resp = self.client.post(
+                "/api/admin/school-access-codes/bulk",
+                headers=self._headers(self.token_super_admin_a),
+                data=raw_body,
+            )
+            self.assertEqual(resp.status_code, 400)
+
+        self.assertEqual(SchoolAccessCode.query.count(), initial_total)
+
+        with patch.object(
+            SchoolAccessCodeService,
+            "generate_access_codes_bulk",
+            side_effect=RuntimeError("Retry exhaustion"),
+        ):
+            resp_err = self.client.post(
+                "/api/admin/school-access-codes/bulk",
+                headers=self._headers(self.token_super_admin_a),
+                json={"count": 2},
+            )
+            self.assertEqual(resp_err.status_code, 500)
+            self.assertEqual(
+                resp_err.get_json(),
+                {"error": "Unable to generate unique access codes. Please try again."},
+            )
+
+    def test_24_unexpected_json_processing_exception_propagates_to_central_handler(self):
+        """Unexpected programming/runtime errors during JSON decoding must not return misleading HTTP 400."""
+        initial_total = SchoolAccessCode.query.count()
+        real_json_loads = json.loads
+
+        def fail_on_route_parse_type_error(*args, **kwargs):
+            if "object_pairs_hook" in kwargs:
+                raise TypeError("Unexpected internal parser bug")
+            return real_json_loads(*args, **kwargs)
+
+        def fail_on_route_parse_runtime_error(*args, **kwargs):
+            if "object_pairs_hook" in kwargs:
+                raise RuntimeError("Unexpected decoder runtime fault")
+            return real_json_loads(*args, **kwargs)
+
+        with patch(
+            "app.routes.school_access_code_routes.json.loads",
+            side_effect=fail_on_route_parse_type_error,
+        ):
+            resp_single = self.client.post(
+                "/api/admin/school-access-codes",
+                headers=self._headers(self.token_super_admin_a),
+                json={"expires_in_days": 7},
+            )
+            self.assertEqual(resp_single.status_code, 500)
+            self.assertNotIn("Unexpected internal parser bug", str(resp_single.get_json()))
+
+        with patch(
+            "app.routes.school_access_code_routes.json.loads",
+            side_effect=fail_on_route_parse_runtime_error,
+        ):
+            resp_bulk = self.client.post(
+                "/api/admin/school-access-codes/bulk",
+                headers=self._headers(self.token_super_admin_a),
+                json={"count": 3, "expires_in_days": 14},
+            )
+            self.assertEqual(resp_bulk.status_code, 500)
+            self.assertNotIn("Unexpected decoder runtime fault", str(resp_bulk.get_json()))
+
+        self.assertEqual(SchoolAccessCode.query.count(), initial_total)
 
 
 if __name__ == "__main__":

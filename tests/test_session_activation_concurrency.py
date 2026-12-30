@@ -91,14 +91,12 @@ class TestSessionActivationConcurrency(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-SESSA",
             code_hash=hashlib.sha256(b"SESS_CONC_SCHOOL_A").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-SESSB",
             code_hash=hashlib.sha256(b"SESS_CONC_SCHOOL_B").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

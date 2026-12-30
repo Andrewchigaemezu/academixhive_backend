@@ -95,14 +95,12 @@ class TestClassSubjectOfferingService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         cls.code_a = SchoolAccessCode(
-            code_prefix="ACX-CSOA",
             code_hash=hashlib.sha256(b"CSO_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.sa_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         cls.code_b = SchoolAccessCode(
-            code_prefix="ACX-CSOB",
             code_hash=hashlib.sha256(b"CSO_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.sa_b.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

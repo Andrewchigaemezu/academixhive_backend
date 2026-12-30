@@ -33,22 +33,21 @@ def _parse_optional_json_object(allowed_fields: set) -> dict:
     if not request.is_json:
         raise ValueError("Content-Type must be application/json.")
 
+    class _DuplicateJsonFieldError(ValueError):
+        pass
+
     def _detect_duplicate_pairs(pairs):
         d = {}
         for k, v in pairs:
             if k in d:
-                raise ValueError(f"Duplicate field: '{k}'")
+                raise _DuplicateJsonFieldError(f"Duplicate field: '{k}'")
             d[k] = v
         return d
 
     try:
         decoded = raw_data.decode("utf-8")
         data = json.loads(decoded, object_pairs_hook=_detect_duplicate_pairs)
-    except ValueError as e:
-        if str(e).startswith("Duplicate field:"):
-            raise
-        raise ValueError("Request body must be a valid JSON object.")
-    except Exception:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("Request body must be a valid JSON object.")
 
     if not isinstance(data, dict):
@@ -85,6 +84,14 @@ def _parse_pos_int_query_param(val: Optional[str], param_name: str) -> int:
         )
 
 
+def _no_store_json(payload: dict, status_code: int):
+    response = jsonify(payload)
+    response.status_code = status_code
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
 # =============================================================================
 # Super Admin Single-Use Access Code Endpoints
 # =============================================================================
@@ -99,7 +106,6 @@ def generate_access_code():
     Request Contract:
     - Accepts optional JSON object.
     - Allowed field: 'expires_in_days' (optional positive integer).
-    - Multi-use parameters ('max_uses') are disallowed.
     - Query parameters are not allowed.
     """
     try:
@@ -111,7 +117,7 @@ def generate_access_code():
             calling_user=g.current_user,
             expires_in_days=expires_in_days,
         )
-        return jsonify(result), 201
+        return _no_store_json(result, 201)
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except ConflictError as e:
@@ -119,8 +125,53 @@ def generate_access_code():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except RuntimeError as e:
-        logger.error("Access code generation exhausted collision retries: %s", e)
+        logger.error(
+            "Access code generation failed (operation=%s, error_class=%s).",
+            "generate_access_code",
+            type(e).__name__,
+        )
         return jsonify({"error": "Unable to generate a unique access code. Please try again."}), 500
+
+
+@school_access_code_bp.post("/admin/school-access-codes/bulk")
+@auth_required
+def generate_access_codes_bulk():
+    """
+    POST /api/admin/school-access-codes/bulk
+    Atomically generates multiple independent single-use School Access Codes.
+    Request Contract:
+    - Requires JSON object with 'count' (integer between 1 and 100).
+    - Optional field: 'expires_in_days' (positive integer or null).
+    - Query parameters are not allowed.
+    """
+    try:
+        _validate_no_query_params()
+        data = _parse_optional_json_object({"count", "expires_in_days"})
+        if "count" not in data:
+            raise ValueError("count is required.")
+
+        count = data["count"]
+        expires_in_days = data.get("expires_in_days")
+
+        result = SchoolAccessCodeService.generate_access_codes_bulk(
+            calling_user=g.current_user,
+            count=count,
+            expires_in_days=expires_in_days,
+        )
+        return _no_store_json(result, 201)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ConflictError as e:
+        return jsonify({"error": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except RuntimeError as e:
+        logger.error(
+            "Bulk access code generation failed (operation=%s, error_class=%s).",
+            "generate_access_codes_bulk",
+            type(e).__name__,
+        )
+        return jsonify({"error": "Unable to generate unique access codes. Please try again."}), 500
 
 
 @school_access_code_bp.get("/admin/school-access-codes")
@@ -164,7 +215,7 @@ def list_access_codes():
             page=page,
             per_page=per_page,
         )
-        return jsonify(result), 200
+        return _no_store_json(result, 200)
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except ValueError as e:
@@ -185,7 +236,7 @@ def get_access_code(code_id: int):
             calling_user=g.current_user,
             code_id=code_id,
         )
-        return jsonify(result), 200
+        return _no_store_json(result, 200)
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except ValueError as e:
@@ -218,7 +269,7 @@ def revoke_access_code(code_id: int):
             code_id=code_id,
             reason=reason,
         )
-        return jsonify(result), 200
+        return _no_store_json(result, 200)
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except ConflictError as e:

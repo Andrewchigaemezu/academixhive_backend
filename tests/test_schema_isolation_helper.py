@@ -306,7 +306,6 @@ def create_test_school(
     active_session = session or db.session
     token = secrets.token_hex(8)
     code = SchoolAccessCode(
-        code_prefix=f"ACX-{token[:8].upper()}",
         code_hash=hashlib.sha256(f"{email}:{token}".encode("utf-8")).hexdigest(),
         issuer_id=owner_id,
         status=SchoolAccessCode.STATUS_REDEEMED,

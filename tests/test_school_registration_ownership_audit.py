@@ -354,7 +354,6 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
         code_obj = SchoolAccessCode(
             code_hash=code_hash,
-            code_prefix="DONEC",
             issuer_id=self.user_super_admin_inactive.id,
             status=SchoolAccessCode.STATUS_ACTIVE,
         )
@@ -425,7 +424,6 @@ class TestSchoolRegistrationOwnershipAudit(unittest.TestCase):
         """A duplicate-school validation error during submission rolls back and leaves code ACTIVE."""
         seed_code = SchoolAccessCode(
             code_hash=hashlib.sha256(b"PRE_EXISTING_SCHOOL_SEED").hexdigest(),
-            code_prefix="ACX-SEED",
             issuer_id=self.user_super_admin_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=datetime.now(timezone.utc),

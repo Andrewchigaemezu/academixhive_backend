@@ -112,14 +112,12 @@ class TestClassServiceConcurrency(unittest.TestCase):
         # 2. Create single-use access codes owned by SUPER_ADMIN and isolated test schools
         now = datetime.now(timezone.utc)
         cls.access_code_a = SchoolAccessCode(
-            code_prefix="ACX-CLSA",
             code_hash=hashlib.sha256(b"CLASS_CONC_SCHOOL_A").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         cls.access_code_b = SchoolAccessCode(
-            code_prefix="ACX-CLSB",
             code_hash=hashlib.sha256(b"CLASS_CONC_SCHOOL_B").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

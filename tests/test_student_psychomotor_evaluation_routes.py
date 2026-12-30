@@ -71,14 +71,12 @@ class TestStudentPsychomotorEvaluationRoutes(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-PEVA",
             code_hash=hashlib.sha256(b"PSYEVAL_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-PEVB",
             code_hash=hashlib.sha256(b"PSYEVAL_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

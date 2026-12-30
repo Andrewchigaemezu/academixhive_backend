@@ -94,14 +94,12 @@ class TestStaffManagementService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-SMS1",
             code_hash=hashlib.sha256(b"SMS_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.sa_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-SMS2",
             code_hash=hashlib.sha256(b"SMS_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.sa_b.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -851,7 +849,6 @@ class TestStaffManagementService(unittest.TestCase):
         db.session.add(UserRole(user_id=sa_high.id, role_id=self.role_super_admin.id, school_id=None))
 
         code_disp = SchoolAccessCode(
-            code_prefix="ACX-DISP",
             code_hash=hashlib.sha256(b"SMS_DISPOSABLE_SCHOOL").hexdigest(),
             issuer_id=sa_high.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

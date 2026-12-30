@@ -124,14 +124,12 @@ class TestSchoolService(unittest.TestCase):
         # 3. Access codes & test schools: Alpha (owned by A), Beta (owned by B)
         now = datetime.now(timezone.utc)
         cls.code_alpha = SchoolAccessCode(
-            code_prefix="ACX-ALPH",
             code_hash=hashlib.sha256(b"SCHOOL_SVC_ALPHA_CODE").hexdigest(),
             issuer_id=cls.user_super_admin_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         cls.code_beta = SchoolAccessCode(
-            code_prefix="ACX-BETA",
             code_hash=hashlib.sha256(b"SCHOOL_SVC_BETA_CODE").hexdigest(),
             issuer_id=cls.user_super_admin_b.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -542,7 +540,6 @@ class TestSchoolService(unittest.TestCase):
         """delete_school(): authorized owner can permanently delete school within atomic transaction."""
         # Create a disposable target school owned by Super Admin A with valid access code
         del_code = SchoolAccessCode(
-            code_prefix="ACX-DISP",
             code_hash=hashlib.sha256(b"SCHOOL_SVC_DISP_CODE").hexdigest(),
             issuer_id=self.user_super_admin_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

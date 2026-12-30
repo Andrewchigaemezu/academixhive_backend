@@ -79,14 +79,12 @@ class TestStudentPsychomotorEvaluationServiceHardening(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-PESA",
             code_hash=hashlib.sha256(b"PSYEVAL_SVC_A").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-PESB",
             code_hash=hashlib.sha256(b"PSYEVAL_SVC_B").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

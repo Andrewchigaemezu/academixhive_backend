@@ -92,14 +92,12 @@ class TestFormTeacherService(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         cls.code_a = SchoolAccessCode(
-            code_prefix="ACX-FTSA",
             code_hash=hashlib.sha256(b"FTS_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.sa_a.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         cls.code_b = SchoolAccessCode(
-            code_prefix="ACX-FTSB",
             code_hash=hashlib.sha256(b"FTS_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.sa_b.id,
             status=SchoolAccessCode.STATUS_REDEEMED,

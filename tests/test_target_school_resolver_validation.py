@@ -73,28 +73,24 @@ class TestTargetSchoolResolverValidation(unittest.TestCase):
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
             code_hash=hashlib.sha256(b"TSR_VAL_CODE_A").hexdigest(),
-            code_prefix="ACX-TSRA",
             issuer_id=cls.sa_alpha.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_a_inact = SchoolAccessCode(
             code_hash=hashlib.sha256(b"TSR_VAL_CODE_AI").hexdigest(),
-            code_prefix="ACX-TSRAI",
             issuer_id=cls.sa_alpha.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
             code_hash=hashlib.sha256(b"TSR_VAL_CODE_B").hexdigest(),
-            code_prefix="ACX-TSRB",
             issuer_id=cls.sa_beta.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b_inact = SchoolAccessCode(
             code_hash=hashlib.sha256(b"TSR_VAL_CODE_BI").hexdigest(),
-            code_prefix="ACX-TSRBI",
             issuer_id=cls.sa_beta.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,

@@ -110,14 +110,12 @@ class TestPsychomotorSkillAuthorization(unittest.TestCase):
 
         now = datetime.now(timezone.utc)
         code_a = SchoolAccessCode(
-            code_prefix="ACX-PSYA",
             code_hash=hashlib.sha256(b"PSY_SCHOOL_A_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
             redeemed_at=now,
         )
         code_b = SchoolAccessCode(
-            code_prefix="ACX-PSYB",
             code_hash=hashlib.sha256(b"PSY_SCHOOL_B_CODE").hexdigest(),
             issuer_id=cls.user_super_admin.id,
             status=SchoolAccessCode.STATUS_REDEEMED,
@@ -801,7 +799,6 @@ class TestPsychomotorSkillAuthorization(unittest.TestCase):
 
             # Ownership transfer race aborts original SUPER_ADMIN
             code_xfer = SchoolAccessCode(
-                code_prefix="ACX-PSYX",
                 code_hash=hashlib.sha256(b"PSY_XFER_CODE").hexdigest(),
                 issuer_id=self.user_other_super_admin.id,
                 status=SchoolAccessCode.STATUS_REDEEMED,

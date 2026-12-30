@@ -112,7 +112,7 @@ class _FakeSession:
             return _Res(
                 self.execute_queue.pop(0)
                 if self.execute_queue
-                else [("m5b6c7d8e9f0",)]
+                else [("n6c7d8e9f0a1",)]
             )
         return _Res([])
 
@@ -320,8 +320,8 @@ class TestCreateTestSchoolSafetyAndLogic(unittest.TestCase):
                 with self.assertRaises(cts.TestSchoolAbortError):
                     cts.verify_alembic_head()
 
-            self.fake_session.execute_queue = [[("m5b6c7d8e9f0",)]]
-            self.assertEqual(cts.verify_alembic_head(), "m5b6c7d8e9f0")
+            self.fake_session.execute_queue = [[("n6c7d8e9f0a1",)]]
+            self.assertEqual(cts.verify_alembic_head(), "n6c7d8e9f0a1")
 
     # 7. Missing SUPER_ADMIN rejection
     def test_07_missing_super_admin_rejected(self):
@@ -779,7 +779,6 @@ class TestCreateTestSchoolPostgresIntegration(unittest.TestCase):
 
             other_code = SchoolAccessCode(
                 code_hash=hashlib.sha256(b"OTHER-OWNER-CODE").hexdigest(),
-                code_prefix="ACX-OTHER",
                 issuer_id=other_user_id,
                 status=SchoolAccessCode.STATUS_REDEEMED,
                 redeemed_at=datetime.now(timezone.utc),
